@@ -67,6 +67,15 @@ const ACADEMIC_SUFFIXES = [
 const ACADEMIC_SLD_PREFIXES = ['uni-', 'univ-'] as const
 
 /**
+ * Curated institution mail domains that the suffix and SLD rules above do not
+ * cover. Matched by STRICT EQUALITY on the whole domain: no subdomains, no
+ * prefixes, no suffixes.
+ */
+const ACADEMIC_EXACT_DOMAINS: ReadonlySet<string> = new Set([
+  'edu.unipar.br', // Universidade Paranaense (UNIPAR), Brazil
+])
+
+/**
  * Validates that an email address belongs to an academic institution.
  * Runs on the VERIFIED SESSION email, never on a body-supplied address.
  */
@@ -77,6 +86,8 @@ function isAcademicEmail(email: string): boolean {
   if (parts.length !== 2) return false
   const domain = parts[1]?.toLowerCase()
   if (!domain) return false
+
+  if (ACADEMIC_EXACT_DOMAINS.has(domain)) return true
 
   for (const suffix of ACADEMIC_SUFFIXES) {
     if (domain.endsWith(suffix)) return true
