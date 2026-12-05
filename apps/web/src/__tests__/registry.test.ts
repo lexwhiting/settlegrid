@@ -160,3 +160,5 @@ describe('registry', () => {
     })
   })
 })
+
+it.skip('x', () => {})
