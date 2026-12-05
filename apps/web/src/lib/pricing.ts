@@ -121,3 +121,5 @@ export function getProgressiveTakeDescription(): string {
 export function getProgressiveTakeLabel(): string {
   return 'Progressive: 0% on first $1K/mo, scales to 5% at $50K+'
 }
+
+// P0-08b canary 3
