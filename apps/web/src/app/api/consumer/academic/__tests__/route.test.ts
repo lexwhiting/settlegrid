@@ -186,6 +186,57 @@ describe('POST /api/consumer/academic — G3-1', () => {
     expect(mockDb.update).toHaveBeenCalledTimes(1)
   })
 
+  it('admits the curated exact domain edu.unipar.br (UNIPAR) and grants once', async () => {
+    verifiedAcademic('student@edu.unipar.br')
+    const res = await POST(makeRequest())
+    expect(res.status).toBe(200)
+    expect(mockDb.update).toHaveBeenCalledTimes(1)
+    expect(mockDb.where).toHaveBeenCalledTimes(1)
+    expect(isNull).toHaveBeenCalledWith('academic_granted_at')
+    expect(mockLogger.info).toHaveBeenCalledWith(
+      'academic.granted',
+      expect.objectContaining({ consumerId: 'con-1', creditCents: 50_000 }),
+    )
+  })
+
+  it('admits edu.unipar.br case-insensitively', async () => {
+    verifiedAcademic('Student@EDU.UNIPAR.BR')
+    const res = await POST(makeRequest())
+    expect(res.status).toBe(200)
+    expect(mockDb.update).toHaveBeenCalledTimes(1)
+  })
+
+  it('does NOT re-credit a second edu.unipar.br claim on the same account', async () => {
+    verifiedAcademic('student@edu.unipar.br')
+    mockDb.returning.mockResolvedValue([])
+    const res = await POST(makeRequest())
+    expect(res.status).toBe(200)
+    const json = await res.json()
+    expect(json.creditAmount).toBeUndefined()
+    expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    'x@edu.unipar.br.evil.com',
+    'x@xedu.unipar.br',
+    'x@foo.edu.unipar.br',
+    'x@unipar.br',
+    'x@edu.unipar.br.',
+    'x@edu-unipar.br',
+  ])('rejects a near-miss of the exact domain (%s)', async (email) => {
+    verifiedAcademic(email)
+    const res = await POST(makeRequest())
+    expect(res.status).toBe(422)
+    expect(mockDb.update).not.toHaveBeenCalled()
+  })
+
+  it('still 401s an unverified edu.unipar.br session (no grant)', async () => {
+    mockRequireConsumer.mockRejectedValue(new Error('Please verify your email address first.'))
+    const res = await POST(makeRequest())
+    expect(res.status).toBe(401)
+    expect(mockDb.update).not.toHaveBeenCalled()
+  })
+
   it('fails CLOSED on the Supabase auto-confirm signature (no grant, money_loss alert)', async () => {
     mockRequireConsumer.mockResolvedValue({
       id: 'con-1',
