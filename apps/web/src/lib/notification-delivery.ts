@@ -1,6 +1,9 @@
 /**
  * At-most-once delivery of a notification email per key (for example one warning per
- * level and month): never sent twice, whatever runs overlap, stall or die.
+ * level and month): never sent twice while its record lives, whatever runs overlap, stall
+ * or die. The record lives `recordTtlSecs` after its last write; pass `notAfterMs` to make
+ * the promise absolute for a bounded period: nothing is sent at or after that time, and the
+ * record is kept at least until then.
  *
  * `key` is both the record and the lock. A run takes it before sending, in one atomic
  * `SET NX` holding `sending:<token>:<time>`, so no other run can send while it exists.
@@ -36,10 +39,11 @@ export type SendOutcome = 'opted_out' | SendEmailResult
  * - `sent` / `opted_out`: done (recorded).
  * - `failed`: Resend refused it, nothing went out; a later run tries again.
  * - `delivered`: already sent, opted out or given up earlier.
- * - `busy`: another run is sending it.
+ * - `busy`: another run holds the key (or freed it a moment ago); nothing sent here, try later.
  * - `ambiguous`: it may or may not have gone out; recorded, never sent again (log it).
+ * - `expired`: it is at or past `notAfterMs`; nothing sent, nothing recorded.
  */
-export type DeliveryResult = 'sent' | 'opted_out' | 'failed' | 'delivered' | 'busy' | 'ambiguous'
+export type DeliveryResult = 'sent' | 'opted_out' | 'failed' | 'delivered' | 'busy' | 'ambiguous' | 'expired'
 
 /** A `sending` mark older than this belongs to a run that died (runs last seconds). */
 export const STALE_SENDING_MS = 60 * 60 * 1000
@@ -56,18 +60,33 @@ export async function deliverOnce(
   redis: DeliveryRedis,
   opts: {
     key: string
-    /** How long the record is kept (the period, plus a margin). */
+    /** How long the record is kept after its last write (the period, plus a margin). */
     recordTtlSecs: number
+    /**
+     * Optional cutoff (epoch ms): no send at or after it, and the record is kept at least
+     * until it, so the key can never be sent twice. Use the end of the key's period.
+     */
+    notAfterMs?: number
     render: () => DeliveryPayload
     /** Sends `payload` with the given Resend idempotency key. */
     send: (payload: DeliveryPayload, idempotencyKey: string) => Promise<SendOutcome>
   },
 ): Promise<DeliveryResult> {
-  const ttl = String(opts.recordTtlSecs)
+  const now = Date.now()
+  if (opts.notAfterMs !== undefined && now >= opts.notAfterMs) return 'expired'
+  // With a cutoff, every write keeps the record until at least the cutoff (the last send can
+  // only start before it), so it cannot expire while a resend is still possible.
+  const ttlSecs = opts.notAfterMs === undefined
+    ? opts.recordTtlSecs
+    : Math.max(opts.recordTtlSecs, Math.ceil((opts.notAfterMs - now) / 1000))
+  const ttl = String(ttlSecs)
   const payload = opts.render() // before taking the key: a failure here claims nothing
-  const mark = `sending:${randomUUID()}:${Date.now()}`
-  if ((await redis.set(opts.key, mark, { nx: true, ex: opts.recordTtlSecs })) === null) {
+  const mark = `sending:${randomUUID()}:${now}`
+  if ((await redis.set(opts.key, mark, { nx: true, ex: ttlSecs })) === null) {
     const current = await redis.get<string>(opts.key)
+    // Gone between SET NX and GET: another run's refused send freed it. Nothing went out
+    // from here; report busy so the caller tries again later, never `delivered`.
+    if (current === null) return 'busy'
     const since = typeof current === 'string' && current.startsWith('sending:') ? Number(current.split(':')[2]) : NaN
     if (Number.isNaN(since)) return 'delivered'
     if (Date.now() - since <= STALE_SENDING_MS) return 'busy'

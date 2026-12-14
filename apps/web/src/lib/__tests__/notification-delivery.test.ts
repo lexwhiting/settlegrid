@@ -1,6 +1,7 @@
 /**
- * deliverOnce: at most one email per key, whatever runs overlap, stall or die. A
- * refused send is retried; an uncertain one is recorded as ambiguous and never resent.
+ * deliverOnce: at most one email per key while its record lives (absolutely, with a
+ * cutoff), whatever runs overlap, stall or die. A refused send is retried; an uncertain
+ * one is recorded as ambiguous and never resent.
  * The Redis double honours NX and EX against a fake clock and runs only the exact
  * compare-and-set scripts (checked against a real Redis server), each atomically.
  */
@@ -197,5 +198,63 @@ describe('deliverOnce', () => {
     expect(await deliver(r, send)).toBe('busy')
     expect(send).not.toHaveBeenCalled()
     expect(r.value(KEY)).toMatch(/^sending:other-run:/)
+  })
+
+  it("a key freed between this run's SET NX and its GET is busy, not delivered, and a later run sends it", async () => {
+    const r = fakeRedis()
+    const other = `sending:other-run:${Date.now()}`
+    r.put(KEY, other, TTL)
+    // The other run's send is refused (not_sent) and it frees the key just after our SET NX lost.
+    const racy: DeliveryRedis = {
+      ...r.redis,
+      get: (async (k: string) => {
+        await r.redis.eval(DELETE_IF_OWNER, [k], [other])
+        return r.redis.get(k)
+      }) as DeliveryRedis['get'],
+    }
+    const send = sender('sent')
+    expect(await deliverOnce(racy, { key: KEY, recordTtlSecs: TTL, render: () => EMAIL, send })).toBe('busy')
+    expect(send).not.toHaveBeenCalled()
+    expect(r.value(KEY)).toBeUndefined()
+    expect(await deliver(r, send)).toBe('sent')
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('without a cutoff, the never-twice promise lasts only as long as the record', async () => {
+    const r = fakeRedis()
+    const send = sender('sent', 'sent')
+    expect(await deliverOnce(r.redis, { key: KEY, recordTtlSecs: 60, render: () => EMAIL, send })).toBe('sent')
+    vi.setSystemTime(Date.now() + 61_000)
+    expect(await deliverOnce(r.redis, { key: KEY, recordTtlSecs: 60, render: () => EMAIL, send })).toBe('sent')
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  it('with a cutoff, the record outlives a short TTL until the cutoff, and nothing is sent at or after it', async () => {
+    const r = fakeRedis()
+    const notAfterMs = Date.now() + 2 * HOUR_MS
+    const once = () => deliverOnce(r.redis, { key: KEY, recordTtlSecs: 60, notAfterMs, render: () => EMAIL, send })
+    const send = sender('sent', 'sent')
+    expect(await once()).toBe('sent')
+    expect(r.ttlSecs(KEY)).toBeGreaterThanOrEqual(2 * 60 * 60)
+    vi.setSystemTime(Date.now() + 90 * 60 * 1000)
+    expect(await once()).toBe('delivered')
+    vi.setSystemTime(notAfterMs)
+    expect(await once()).toBe('expired')
+    vi.setSystemTime(notAfterMs + 10 * HOUR_MS)
+    expect(await once()).toBe('expired')
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('a refused send before the cutoff frees the key; a run at or after the cutoff sends nothing', async () => {
+    const r = fakeRedis()
+    const notAfterMs = Date.now() + HOUR_MS
+    const send = sender('not_sent', 'sent')
+    const once = () => deliverOnce(r.redis, { key: KEY, recordTtlSecs: TTL, notAfterMs, render: () => EMAIL, send })
+    expect(await once()).toBe('failed')
+    expect(r.value(KEY)).toBeUndefined()
+    vi.setSystemTime(notAfterMs)
+    expect(await once()).toBe('expired')
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(r.value(KEY)).toBeUndefined()
   })
 })
