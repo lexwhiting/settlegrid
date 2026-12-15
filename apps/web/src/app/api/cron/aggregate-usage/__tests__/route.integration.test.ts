@@ -171,6 +171,9 @@ describe('cron aggregate-usage (pglite)', () => {
     expect(byDev[AT_80].eventKey).toBe('usage_alert')
     expect(byDev[AT_80].subject).toMatch(/80%/)
     expect(byDev[AT_100].subject).not.toMatch(/80%|90%/)
+    // 50,000 of a 50,000 limit: the limit is reached, not exceeded (honest claims)
+    expect(byDev[AT_100].subject).toMatch(/reached/)
+    expect(`${byDev[AT_100].subject} ${(byDev[AT_100] as unknown as { html: string }).html}`).not.toMatch(/exceed/i)
     expect([...holder.store.keys()].sort()).toEqual([
       `usage-alert:${AT_80}:2026-11:80`,
       `usage-alert:${AT_100}:2026-11:100`,

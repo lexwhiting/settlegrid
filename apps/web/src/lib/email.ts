@@ -1817,13 +1817,22 @@ export function usageExceededEmail(
   const opsFormatted = currentOps.toLocaleString()
   const limitFormatted = limit.toLocaleString()
   const when = month ? `in ${month}` : 'this month'
+  // Exactly at the limit is "reached", only above it is "exceeded" (honest claims)
+  const over = currentOps > limit
+  const subject = over
+    ? (month ? `You exceeded your ${month} operation limit` : "You've exceeded your monthly operation limit")
+    : (month ? `You reached your ${month} operation limit` : "You've reached your monthly operation limit")
+  const heading = over ? 'Monthly Limit Exceeded' : 'Monthly Limit Reached'
+  const intro = over ? 'have exceeded' : 'have reached'
+  const bannerTitle = over ? 'Limit exceeded' : 'Limit reached'
+  const relation = over ? `exceeding your ${limitFormatted} limit` : `reaching your ${limitFormatted} limit`
   return {
-    subject: sanitizeSubject(month ? `You exceeded your ${month} operation limit` : "You've exceeded your monthly operation limit"),
+    subject: sanitizeSubject(subject),
     html: baseEmailTemplate(
       `
-<h2 class="sg-heading" style="color:#1A1F3A;margin:0 0 16px;font-family:${FONT_STACK}">Monthly Limit Exceeded</h2>
-<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Hi ${escapeHtml(name)}, your tools have exceeded the monthly operation limit on the <strong>${escapeHtml(tierName)}</strong> plan.</p>
-${alertBanner('error', 'Limit exceeded', `You have used ${opsFormatted} operations ${when}, exceeding your ${limitFormatted} limit.`)}
+<h2 class="sg-heading" style="color:#1A1F3A;margin:0 0 16px;font-family:${FONT_STACK}">${heading}</h2>
+<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Hi ${escapeHtml(name)}, your tools ${intro} the monthly operation limit on the <strong>${escapeHtml(tierName)}</strong> plan.</p>
+${alertBanner('error', bannerTitle, `You have used ${opsFormatted} operations ${when}, ${relation}.`)}
 <p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px"><strong>Your tools still work.</strong> SettleGrid uses soft limits, so your users will not experience any disruption. However, we recommend upgrading to ensure you have the capacity your tools need.</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0">
 ${dataRow('Current usage', `${opsFormatted} operations`)}
@@ -1833,7 +1842,7 @@ ${dataRow('Plan', tierName)}
 ${ctaButton('Upgrade Now', 'https://settlegrid.ai/dashboard/settings#plan', '#ef4444')}
 <p class="sg-muted" style="color:#9ca3af;font-size:12px;margin:16px 0 0">Your operations reset on the first of each month. Upgrading takes effect immediately.</p>
 `,
-      { preheader: `You've used ${opsFormatted} operations, exceeding your ${limitFormatted} monthly limit. Your tools still work.` }
+      { preheader: `You've used ${opsFormatted} operations ${when}, ${relation}. Your tools still work.` }
     ),
   }
 }
