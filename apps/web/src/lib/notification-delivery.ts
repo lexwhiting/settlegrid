@@ -2,8 +2,9 @@
  * At-most-once delivery of a notification email per key (for example one warning per
  * level and month): never sent twice while its record lives, whatever runs overlap, stall
  * or die. The record lives `recordTtlSecs` after its last write; pass `notAfterMs` to make
- * the promise absolute for a bounded period: nothing is sent at or after that time, and the
- * record is kept at least until then.
+ * the promise absolute for a bounded period: no send starts at or after that time (checked
+ * on entry and again once the key is held, just before the send call), and the record is
+ * kept at least until then. A send already started before the cutoff may finish after it.
  *
  * `key` is both the record and the lock. A run takes it before sending, in one atomic
  * `SET NX` holding `sending:<token>:<time>`, so no other run can send while it exists.
@@ -41,7 +42,8 @@ export type SendOutcome = 'opted_out' | SendEmailResult
  * - `delivered`: already sent, opted out or given up earlier.
  * - `busy`: another run holds the key (or freed it a moment ago); nothing sent here, try later.
  * - `ambiguous`: it may or may not have gone out; recorded, never sent again (log it).
- * - `expired`: it is at or past `notAfterMs`; nothing sent, nothing recorded.
+ * - `expired`: it is at or past `notAfterMs` (checked on entry and again just before the
+ *   send, after the key is taken); nothing sent, nothing recorded.
  */
 export type DeliveryResult = 'sent' | 'opted_out' | 'failed' | 'delivered' | 'busy' | 'ambiguous' | 'expired'
 
@@ -72,15 +74,17 @@ export async function deliverOnce(
     send: (payload: DeliveryPayload, idempotencyKey: string) => Promise<SendOutcome>
   },
 ): Promise<DeliveryResult> {
+  const pastCutoff = () => opts.notAfterMs !== undefined && Date.now() >= opts.notAfterMs
+  if (pastCutoff()) return 'expired'
+  const payload = opts.render() // before taking the key: a failure here claims nothing
+  // With a cutoff, every write keeps the record until at least the cutoff (computed when the
+  // key is set), and no send starts at or after it (checked again below, after the key is
+  // taken), so the record cannot expire while a send is still possible.
   const now = Date.now()
-  if (opts.notAfterMs !== undefined && now >= opts.notAfterMs) return 'expired'
-  // With a cutoff, every write keeps the record until at least the cutoff (the last send can
-  // only start before it), so it cannot expire while a resend is still possible.
   const ttlSecs = opts.notAfterMs === undefined
     ? opts.recordTtlSecs
     : Math.max(opts.recordTtlSecs, Math.ceil((opts.notAfterMs - now) / 1000))
   const ttl = String(ttlSecs)
-  const payload = opts.render() // before taking the key: a failure here claims nothing
   const mark = `sending:${randomUUID()}:${now}`
   if ((await redis.set(opts.key, mark, { nx: true, ex: ttlSecs })) === null) {
     const current = await redis.get<string>(opts.key)
@@ -93,6 +97,13 @@ export async function deliverOnce(
     // A run that died mid-send: given up once, so it is logged
     const taken = await redis.eval(SET_IF_OWNER, [opts.key], [current as string, 'ambiguous', ttl])
     return taken === 1 ? 'ambiguous' : 'busy'
+  }
+
+  // The cutoff again, now that the key is held: a run that stalled after the first check
+  // (rendering, or between taking the key and here) frees the key and sends nothing.
+  if (pastCutoff()) {
+    await redis.eval(DELETE_IF_OWNER, [opts.key], [mark])
+    return 'expired'
   }
 
   let outcome: SendOutcome

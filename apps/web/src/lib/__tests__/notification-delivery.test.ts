@@ -245,6 +245,34 @@ describe('deliverOnce', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
+  it('a run that stalls after taking the key until the cutoff frees the key and sends nothing', async () => {
+    const r = fakeRedis()
+    const notAfterMs = Date.now() + HOUR_MS
+    // The run takes the key, then stalls (a paused process) until the cutoff has passed.
+    const stalling: DeliveryRedis = {
+      ...r.redis,
+      set: (async (...args: Parameters<DeliveryRedis['set']>) => {
+        const res = await r.redis.set(...args)
+        vi.setSystemTime(notAfterMs + 1000)
+        return res
+      }) as DeliveryRedis['set'],
+    }
+    const send = sender('sent')
+    expect(await deliverOnce(stalling, { key: KEY, recordTtlSecs: 60, notAfterMs, render: () => EMAIL, send })).toBe('expired')
+    expect(send).not.toHaveBeenCalled()
+    expect(r.value(KEY)).toBeUndefined()
+  })
+
+  it('a run that stalls while rendering until the cutoff sends nothing', async () => {
+    const r = fakeRedis()
+    const notAfterMs = Date.now() + HOUR_MS
+    const send = sender('sent')
+    const slowRender = () => { vi.setSystemTime(notAfterMs); return EMAIL }
+    expect(await deliverOnce(r.redis, { key: KEY, recordTtlSecs: 60, notAfterMs, render: slowRender, send })).toBe('expired')
+    expect(send).not.toHaveBeenCalled()
+    expect(r.value(KEY)).toBeUndefined()
+  })
+
   it('a refused send before the cutoff frees the key; a run at or after the cutoff sends nothing', async () => {
     const r = fakeRedis()
     const notAfterMs = Date.now() + HOUR_MS
