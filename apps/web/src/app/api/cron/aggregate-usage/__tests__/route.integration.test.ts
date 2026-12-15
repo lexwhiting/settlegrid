@@ -98,6 +98,8 @@ const ENTERPRISE = 'd0000000-0000-4000-8000-000000000006' // enterprise, 50,000:
 const ACADEMIC = 'd0000000-0000-4000-8000-000000000007' // academic (500,000): 45,000 is 9%
 const LEGACY = 'd0000000-0000-4000-8000-000000000008' // legacy 'starter' = Builder (200,000): 45,000 is 22%
 const LATE = 'd0000000-0000-4000-8000-000000000009' // 39,000 this month (78%); crosses 80% at 23:55 on 30 Nov
+const ORG = 'a0000000-0000-4000-8000-000000000001' // has a member (CONSUMER) who made this month's calls
+const OTHER_ORG = 'a0000000-0000-4000-8000-000000000002' // control: no members, no calls
 let pg: PGlite
 
 async function calls(dev: string, n: number, at: string, isTest = false) {
@@ -145,11 +147,11 @@ beforeAll(async () => {
   await calls(LATE, 39_000, '2026-11-15T00:00:00Z')
 
   // An organization whose member made this month's calls: the paused phase wrote rows for it.
-  await pg.query(`INSERT INTO organizations (id) VALUES ('a0000000-0000-4000-8000-000000000001')`)
-  await pg.query(`INSERT INTO organization_members (org_id, user_id) VALUES ('a0000000-0000-4000-8000-000000000001', $1)`, [CONSUMER])
+  await pg.query('INSERT INTO organizations (id) VALUES ($1), ($2)', [ORG, OTHER_ORG])
+  await pg.query('INSERT INTO organization_members (org_id, user_id) VALUES ($1, $2)', [ORG, CONSUMER])
   await pg.query(`INSERT INTO cost_allocations (org_id, department_tag, period_start, period_end, total_cents, operation_count)
-    VALUES (gen_random_uuid(), 'default', '2026-11-01T00:00:00Z', '2026-12-01T00:00:00Z', 30, 3),
-           (gen_random_uuid(), 'default', '2026-11-01T00:00:00Z', '2026-12-01T00:00:00Z', 30, 3)`)
+    VALUES ($1, 'default', '2026-11-01T00:00:00Z', '2026-12-01T00:00:00Z', 30, 3),
+           ($2, 'default', '2026-11-01T00:00:00Z', '2026-12-01T00:00:00Z', 30, 3)`, [ORG, OTHER_ORG])
 }, 120_000)
 
 beforeEach(() => { holder.send.mockClear() })
@@ -257,6 +259,9 @@ describe('cron aggregate-usage (pglite)', () => {
       const sent = holder.send.mock.calls[0][0] as { subject: string; idempotencyKey: string }
       expect(sent.idempotencyKey).toBe(`usage-alert:${LATE}:2026-11:80`)
       expect(sent.subject).toContain('November 2026')
+      expect(sent.subject).toContain('81%') // 40,500 of 50,000: the real figure, not the 80% threshold
+      expect((sent as unknown as { html: string }).html).toContain('<strong>81%</strong>')
+      expect((sent as unknown as { html: string }).html).not.toContain('<strong>80%</strong>')
       holder.send.mockClear()
       await run()
       expect(holder.send).not.toHaveBeenCalled() // once only
@@ -347,7 +352,12 @@ describe('cron aggregate-usage (pglite)', () => {
   }, 60_000)
 
   it('leaves cost_allocations alone (paused), though an organization has members with calls', async () => {
-    const r = await pg.query<{ n: number }>('SELECT count(*)::int AS n FROM cost_allocations')
-    expect(r.rows[0].n).toBe(2)
+    const snapshot = async () =>
+      (await pg.query('SELECT * FROM cost_allocations ORDER BY org_id, id')).rows
+    const before = await snapshot()
+    // The active organization's row and the control's row are both there to be touched.
+    expect(before.map((r) => (r as { org_id: string }).org_id)).toEqual([ORG, OTHER_ORG])
+    await run()
+    expect(await snapshot()).toEqual(before) // nothing written, changed or deleted
   })
 })
