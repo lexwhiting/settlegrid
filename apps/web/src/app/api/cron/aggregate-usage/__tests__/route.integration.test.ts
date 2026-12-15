@@ -295,6 +295,33 @@ describe('cron aggregate-usage (pglite)', () => {
     }
   }, 60_000)
 
+  it("a run that crosses midnight never sends last month's totals as 'this month'; the catch-up sends them naming the month", async () => {
+    holder.store.clear()
+    vi.setSystemTime(new Date('2026-11-30T23:59:59.000Z')) // November's last run starts...
+    // ...and crosses midnight once it holds each delivery key
+    holder.afterSet = () => vi.setSystemTime(new Date('2026-12-01T00:00:01.000Z'))
+    try {
+      const body = await run()
+      expect(body.caughtUp).toBeUndefined() // November was the current month when it began
+      expect(holder.send).not.toHaveBeenCalled()
+      expect([...holder.store.keys()].filter((k) => k.startsWith('usage-alert:'))).toEqual([])
+    } finally {
+      holder.afterSet = null
+    }
+    try {
+      vi.setSystemTime(new Date('2026-12-01T00:50:00.000Z')) // December's first run: the catch-up
+      const next = await run()
+      expect(next.caughtUp).toBe('2026-11-01T00:00:00.000Z')
+      expect(holder.send).toHaveBeenCalled()
+      for (const [arg] of holder.send.mock.calls as [{ subject: string; html: string }][]) {
+        expect(arg.subject).toContain('November 2026')
+        expect(arg.html).not.toContain('this month')
+      }
+    } finally {
+      vi.setSystemTime(NOW)
+    }
+  }, 60_000)
+
   it("a send refused just before midnight is tried again after the rollover, under that month's key", async () => {
     holder.store.clear()
     holder.send.mockImplementation(async (a: { developerId: string }) => (a.developerId === AT_100 ? 'not_sent' : 'sent'))

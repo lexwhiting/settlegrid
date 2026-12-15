@@ -183,8 +183,11 @@ async function warnForMonth(
       const result = await deliverOnce(redis, {
         key: `usage-alert:${dev.id}:${monthKey}:${level}`,
         recordTtlSecs: RECORD_TTL_SECS,
-        // No send for this month's keys after its catch-up ends
-        notAfterMs: monthEnd.getTime() + CATCH_UP_MS,
+        // The email's wording ("this month" or the month's name) is fixed when it is built,
+        // so the cutoff matches it: a current-month email is never sent after the month ends
+        // (a run that crosses midnight sends nothing; the catch-up then sends it naming the
+        // month), and a catch-up email is never sent after the catch-up ends.
+        notAfterMs: pastMonth ? monthEnd.getTime() + CATCH_UP_MS : monthEnd.getTime(),
         render: () => ({ to: dev.email, ...email }),
         send: (payload, idempotencyKey) => sendNotificationEmailResult({
           developerId: dev.id,
