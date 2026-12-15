@@ -30,11 +30,11 @@ describe('notification events', () => {
     }
   })
 
-  it("doesn't offer the monthly summary or plan usage warnings in Settings while their senders are off", () => {
+  it('offers plan usage warnings in Settings (sender on) but not the monthly summary (sender off)', () => {
     const shown = SETTINGS_NOTIFICATION_EVENTS.map((e) => e.key)
     expect(shown).not.toContain('monthly_summary')
-    expect(shown).not.toContain('usage_alert')
-    // Still accepted, so a stored opt-out keeps applying when they are turned back on
+    expect(shown).toContain('usage_alert')
+    // Both still accepted, so a stored opt-out applies (for the summary, once it is back on)
     expect(NOTIFICATION_PREFERENCE_KEYS).toContain('monthly_summary')
     expect(NOTIFICATION_PREFERENCE_KEYS).toContain('usage_alert')
   })
