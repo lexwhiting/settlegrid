@@ -58,6 +58,8 @@ export async function GET(request: NextRequest) {
     // while it is still being caught up on
     const now = new Date()
     const periodStart = utcMonthStart(now)
+    const periodEnd = utcNextMonthStart(now)
+    const monthKey = utcMonthKey(now)
     const months = [periodStart]
     if (now.getTime() - periodStart.getTime() < CATCH_UP_MS) {
       months.unshift(utcMonthStart(new Date(periodStart.getTime() - 1)))
@@ -76,12 +78,16 @@ export async function GET(request: NextRequest) {
 
     logger.info('cron.aggregate_usage.completed', {
       period: periodStart.toISOString(),
+      periodEnd: periodEnd.toISOString(),
+      month: monthKey,
       ...(months.length > 1 ? { caughtUp: months[0].toISOString() } : {}),
       ...totals,
     })
 
     return successResponse({
       period: periodStart.toISOString(),
+      periodEnd: periodEnd.toISOString(),
+      month: monthKey,
       ...(months.length > 1 ? { caughtUp: months[0].toISOString() } : {}),
       ...totals,
     })
