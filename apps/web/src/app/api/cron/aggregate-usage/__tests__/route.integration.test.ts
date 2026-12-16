@@ -161,6 +161,19 @@ async function run() {
 const planOf = (v: string) => JSON.parse(v.slice(v.indexOf('|') + 1)) as unknown
 
 const sentTo = () => holder.send.mock.calls.map((c) => (c[0] as { developerId: string }).developerId)
+type Sent = { developerId: string; subject: string; html: string; idempotencyKey: string }
+/** The emails sent to one developer since the send mock was last cleared. */
+const sentFor = (dev: string) => (holder.send.mock.calls as [Sent][]).map(([a]) => a).filter((a) => a.developerId === dev)
+/** One developer's entry in a month's plan record, as {tier, limit}. */
+const planIn = (month: string, dev: string) =>
+  planOf((JSON.parse(holder.store.get(`usage-plan:${month}`) ?? '{}') as Record<string, string>)[dev])
+
+/** A developer on `tier` with one tool. */
+async function addDeveloper(id: string, tier: string, founder = false) {
+  await pg.query('INSERT INTO developers (id, email, name, tier, is_founding_member) VALUES ($1, $2, $3, $4, $5)', [id, `${id}@example.com`, 'Dev', tier, founder])
+  await pg.query('INSERT INTO tools (id, developer_id) VALUES (gen_random_uuid(), $1)', [id])
+}
+const setTier = (id: string, tier: string) => pg.query('UPDATE developers SET tier = $2 WHERE id = $1', [id, tier])
 
 beforeAll(async () => {
   vi.useFakeTimers({ toFake: ['Date'] })
@@ -190,10 +203,7 @@ beforeAll(async () => {
     [AT_80, 'standard', false], [AT_100, 'standard', false], [FOUNDER, 'standard', true],
     [LAST_MONTH, 'standard', false], [BUILDER, 'builder', false], [ENTERPRISE, 'enterprise', false],
     [ACADEMIC, 'academic', false], [LEGACY, 'starter', false], [LATE, 'standard', false],
-  ] as const) {
-    await pg.query('INSERT INTO developers (id, email, name, tier, is_founding_member) VALUES ($1, $2, $3, $4, $5)', [id, `${id}@example.com`, 'Dev', tier, founder])
-    await pg.query('INSERT INTO tools (id, developer_id) VALUES (gen_random_uuid(), $1)', [id])
-  }
+  ] as const) await addDeveloper(id, tier, founder)
   await calls(AT_80, 30_000, '2026-11-01T00:00:00Z') // the first instant of the UTC month counts
   await calls(AT_80, 10_000, '2026-11-21T23:00:00Z', true) // sandbox calls count, as on the usage page
   await calls(AT_100, 50_000, '2026-11-15T00:00:00Z')
@@ -426,19 +436,15 @@ describe('cron aggregate-usage (pglite)', () => {
 
   it("the catch-up judges a month against the plan the developer had in it, not today's plan; with no record of it, it sends nothing", async () => {
     holder.store.clear()
-    for (const [id, tier] of [[DOWN, 'builder'], [UP, 'standard'], [NO_RECORD, 'standard']] as const) {
-      await pg.query('INSERT INTO developers (id, email, name, tier, is_founding_member) VALUES ($1, $2, $3, $4, false)', [id, `${id}@example.com`, 'Dev', tier])
-      await pg.query('INSERT INTO tools (id, developer_id) VALUES (gen_random_uuid(), $1)', [id])
-    }
+    for (const [id, tier] of [[DOWN, 'builder'], [UP, 'standard'], [NO_RECORD, 'standard']] as const) await addDeveloper(id, tier)
     await calls(DOWN, 45_000, '2026-11-20T00:00:00Z')
     await calls(UP, 39_000, '2026-11-20T00:00:00Z')
     await calls(NO_RECORD, 46_000, '2026-11-20T00:00:00Z')
     try {
       vi.setSystemTime(new Date('2026-11-30T23:50:00.000Z')) // November's last run
       await run()
-      const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
-      expect(planOf(plans[DOWN])).toEqual({ tier: 'builder', limit: 200_000 })
-      expect(planOf(plans[UP])).toEqual({ tier: 'standard', limit: 50_000 })
+      expect(planIn('2026-11', DOWN)).toEqual({ tier: 'builder', limit: 200_000 })
+      expect(planIn('2026-11', UP)).toEqual({ tier: 'standard', limit: 50_000 })
       expect(sentTo()).not.toContain(DOWN) // 22% of Builder
       expect(sentTo()).not.toContain(UP) // 78%
       expect(sentTo()).toContain(NO_RECORD) // 92% this month: sent, under November's key
@@ -446,8 +452,8 @@ describe('cron aggregate-usage (pglite)', () => {
 
       // After the month ended: DOWN moves to Standard (45,000 would read as 90%), UP to
       // Builder (46,000 would read as 23%), and NO_RECORD's plan record is lost
-      await pg.query(`UPDATE developers SET tier = 'standard' WHERE id = $1`, [DOWN])
-      await pg.query(`UPDATE developers SET tier = 'builder' WHERE id = $1`, [UP])
+      await setTier(DOWN, 'standard')
+      await setTier(UP, 'builder')
       holder.store.delete(`usage-alert:${NO_RECORD}:2026-11:90`)
       const plans2 = JSON.parse(holder.store.get('usage-plan:2026-11')!) as Record<string, string>
       delete plans2[NO_RECORD]
@@ -459,8 +465,7 @@ describe('cron aggregate-usage (pglite)', () => {
       expect(body.caughtUp).toBe('2026-11-01T00:00:00.000Z')
       expect(sentTo()).not.toContain(DOWN) // a downgrade never invents a November warning
       expect(sentTo()).not.toContain(NO_RECORD) // no record of November's plan: no guess
-      const up = (holder.send.mock.calls as [{ developerId: string; subject: string; html: string; idempotencyKey: string }][])
-        .map(([a]) => a).filter((a) => a.developerId === UP)
+      const up = sentFor(UP)
       expect(up).toHaveLength(1) // an upgrade never suppresses one crossed in November
       expect(up[0].idempotencyKey).toBe(`usage-alert:${UP}:2026-11:90`)
       expect(up[0].subject).toContain('92%')
@@ -474,10 +479,7 @@ describe('cron aggregate-usage (pglite)', () => {
 
   it("a run that stalls across midnight before reading plans never records next month's plans as the month's; the catch-up uses the month's last valid record", async () => {
     holder.store.clear()
-    for (const [id, tier] of [[DOWN2, 'builder'], [UP2, 'standard']] as const) {
-      await pg.query('INSERT INTO developers (id, email, name, tier, is_founding_member) VALUES ($1, $2, $3, $4, false)', [id, `${id}@example.com`, 'Dev', tier])
-      await pg.query('INSERT INTO tools (id, developer_id) VALUES (gen_random_uuid(), $1)', [id])
-    }
+    for (const [id, tier] of [[DOWN2, 'builder'], [UP2, 'standard']] as const) await addDeveloper(id, tier)
     await calls(DOWN2, 45_000, '2026-11-20T00:00:00Z')
     await calls(UP2, 39_000, '2026-11-20T00:00:00Z')
     try {
@@ -494,8 +496,8 @@ describe('cron aggregate-usage (pglite)', () => {
         if (staged || !/from "developers"/i.test(q)) return
         staged = true
         vi.setSystemTime(new Date('2026-12-01T00:00:05.000Z'))
-        await pg.query(`UPDATE developers SET tier = 'standard' WHERE id = $1`, [DOWN2])
-        await pg.query(`UPDATE developers SET tier = 'builder' WHERE id = $1`, [UP2])
+        await setTier(DOWN2, 'standard')
+        await setTier(UP2, 'builder')
       }
       vi.setSystemTime(new Date('2026-11-30T23:59:59.000Z'))
       holder.send.mockClear()
@@ -506,17 +508,15 @@ describe('cron aggregate-usage (pglite)', () => {
       expect(sentTo()).not.toContain(DOWN2)
       expect(sentTo()).not.toContain(UP2)
       // November's record still holds the plans read inside November
-      const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
-      expect(planOf(plans[DOWN2])).toEqual({ tier: 'builder', limit: 200_000 })
-      expect(planOf(plans[UP2])).toEqual({ tier: 'standard', limit: 50_000 })
+      expect(planIn('2026-11', DOWN2)).toEqual({ tier: 'builder', limit: 200_000 })
+      expect(planIn('2026-11', UP2)).toEqual({ tier: 'standard', limit: 50_000 })
 
       holder.send.mockClear()
       vi.setSystemTime(new Date('2026-12-01T00:50:00.000Z')) // December's first run: the catch-up
       const body = await run()
       expect(body.caughtUp).toBe('2026-11-01T00:00:00.000Z')
       expect(sentTo()).not.toContain(DOWN2) // the downgrade never invents a November warning
-      const up = (holder.send.mock.calls as [{ developerId: string; subject: string; idempotencyKey: string }][])
-        .map(([a]) => a).filter((a) => a.developerId === UP2)
+      const up = sentFor(UP2)
       expect(up).toHaveLength(1) // the upgrade never suppresses the one crossed in November
       expect(up[0].idempotencyKey).toBe(`usage-alert:${UP2}:2026-11:90`)
       expect(up[0].subject).toContain('92%')
@@ -528,8 +528,7 @@ describe('cron aggregate-usage (pglite)', () => {
 
   it("overlapping runs keep the newest reading of a plan, whichever writes last; the catch-up uses it", async () => {
     holder.store.clear()
-    await pg.query(`INSERT INTO developers (id, email, name, tier, is_founding_member) VALUES ($1, $2, 'Dev', 'builder', false)`, [OVERLAP, `${OVERLAP}@example.com`])
-    await pg.query('INSERT INTO tools (id, developer_id) VALUES (gen_random_uuid(), $1)', [OVERLAP])
+    await addDeveloper(OVERLAP, 'builder')
     await calls(OVERLAP, 39_000, '2026-11-20T00:00:00Z')
     try {
       // Run A reads the plans (Builder) and pauses. Meanwhile the developer downgrades to
@@ -539,10 +538,9 @@ describe('cron aggregate-usage (pglite)', () => {
       holder.afterQuery = async (q) => {
         if (staged || !/from "developers"/i.test(q)) return
         staged = true
-        await pg.query(`UPDATE developers SET tier = 'standard' WHERE id = $1`, [OVERLAP])
+        await setTier(OVERLAP, 'standard')
         inner = await run() // run B, start to finish
-        const mid = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
-        expect(planOf(mid[OVERLAP])).toEqual({ tier: 'standard', limit: 50_000 }) // B recorded Standard
+        expect(planIn('2026-11', OVERLAP)).toEqual({ tier: 'standard', limit: 50_000 }) // B recorded Standard
       }
       vi.setSystemTime(new Date('2026-11-30T23:40:00.000Z'))
       await run() // run A
@@ -550,15 +548,13 @@ describe('cron aggregate-usage (pglite)', () => {
       expect(staged).toBe(true)
       expect(inner).not.toBeNull()
       expect(sentTo()).not.toContain(OVERLAP) // 78% of Standard, 19.5% of Builder: no warning yet
-      const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
-      expect(planOf(plans[OVERLAP])).toEqual({ tier: 'standard', limit: 50_000 }) // A's older reading did not win
+      expect(planIn('2026-11', OVERLAP)).toEqual({ tier: 'standard', limit: 50_000 }) // A's older reading did not win
 
       await calls(OVERLAP, 7_000, '2026-11-30T23:55:00Z') // 46,000 = 92% of Standard, after the month's last run
       holder.send.mockClear()
       vi.setSystemTime(new Date('2026-12-01T00:50:00.000Z')) // December's first run: the catch-up
       expect((await run()).caughtUp).toBe('2026-11-01T00:00:00.000Z')
-      const sent = (holder.send.mock.calls as [{ developerId: string; subject: string; idempotencyKey: string }][])
-        .map(([a]) => a).filter((a) => a.developerId === OVERLAP)
+      const sent = sentFor(OVERLAP)
       expect(sent).toHaveLength(1)
       expect(sent[0].idempotencyKey).toBe(`usage-alert:${OVERLAP}:2026-11:90`)
       expect(sent[0].subject).toContain('92%')
