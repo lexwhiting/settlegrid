@@ -181,9 +181,14 @@ async function warnForMonth(
   }
 
   let monthPlans: Record<string, unknown> | null = null
-  if (!pastMonth) {
-    // Record this month's plans (the latest run of the month wins). Best effort: the
-    // current month's warnings don't depend on it.
+  if (!pastMonth && Date.now() >= monthEnd.getTime()) {
+    // The plans above were read live. If the month ended before they came back (a run
+    // that stalled across midnight), they may already be next month's plans: keep the
+    // month's last record, written by a run that read them inside the month.
+    logger.warn('cron.aggregate_usage.plan_record_skipped', { month: monthKey, reason: 'month_ended' })
+  } else if (!pastMonth) {
+    // Record this month's plans (the latest run of the month wins), read inside the
+    // month. Best effort: the current month's warnings don't depend on it.
     try {
       const entries = devRows.map((d) => [d.id, JSON.stringify(currentPlan(d))] as const)
       for (let i = 0; i < entries.length; i += PLAN_CHUNK) {

@@ -25,6 +25,8 @@ const holder = vi.hoisted(() => ({
   send: null as unknown as Mock,
   /** Runs after each SET (to stage a run that stalls once it holds a delivery key). */
   afterSet: null as null | (() => void),
+  /** Runs before each SQL query the route sends (to stage a run that stalls before a read). */
+  beforeQuery: null as null | ((sql: string) => Promise<void>),
 }))
 holder.send = vi.fn(async () => 'sent')
 
@@ -116,6 +118,9 @@ const LATE = 'd0000000-0000-4000-8000-000000000009' // 39,000 this month (78%); 
 const DOWN = 'd0000000-0000-4000-8000-00000000000a' // Builder (200,000) all November, 45,000 (22%); downgrades on 1 Dec
 const UP = 'd0000000-0000-4000-8000-00000000000b' // Standard (50,000), 39,000 (78%), crosses 90% at 23:55 on 30 Nov; upgrades on 1 Dec
 const NO_RECORD = 'd0000000-0000-4000-8000-00000000000c' // Standard; November's plan record is lost
+// Added by the stalled-run test only:
+const DOWN2 = 'd0000000-0000-4000-8000-00000000000d' // Builder all November, 45,000 (22%); downgrades just after midnight
+const UP2 = 'd0000000-0000-4000-8000-00000000000e' // Standard, 46,000 (92%) after 23:55 on 30 Nov; upgrades just after midnight
 const ORG = 'a0000000-0000-4000-8000-000000000001' // has a member (CONSUMER) who made this month's calls
 const OTHER_ORG = 'a0000000-0000-4000-8000-000000000002' // control: no members, no calls
 let pg: PGlite
@@ -142,7 +147,21 @@ beforeAll(async () => {
   pg = new PGlite()
   await pg.waitReady
   await pg.exec(BOOTSTRAP_SQL)
-  holder.db = drizzle(pg, { schema })
+  // The route's queries go through a hook (holder.beforeQuery), so a test can stall a run
+  // just before a given read; the test's own setup queries use pg directly.
+  const hooked = new Proxy(pg, {
+    get(target, prop, receiver) {
+      if (prop === 'query') {
+        return async (...args: Parameters<PGlite['query']>) => {
+          await holder.beforeQuery?.(String(args[0]))
+          return target.query(...args)
+        }
+      }
+      const v = Reflect.get(target, prop, receiver)
+      return typeof v === 'function' ? v.bind(target) : v
+    },
+  })
+  holder.db = drizzle(hooked, { schema })
 
   for (const [id, tier, founder] of [
     [AT_80, 'standard', false], [AT_100, 'standard', false], [FOUNDER, 'standard', true],
@@ -426,6 +445,60 @@ describe('cron aggregate-usage (pglite)', () => {
       expect(up[0].html).toContain('46,000 of 50,000')
       expect(body.skipped).toBeGreaterThanOrEqual(1)
     } finally {
+      vi.setSystemTime(NOW)
+    }
+  }, 60_000)
+
+  it("a run that stalls across midnight before reading plans never records next month's plans as the month's; the catch-up uses the month's last valid record", async () => {
+    holder.store.clear()
+    for (const [id, tier] of [[DOWN2, 'builder'], [UP2, 'standard']] as const) {
+      await pg.query('INSERT INTO developers (id, email, name, tier, is_founding_member) VALUES ($1, $2, $3, $4, false)', [id, `${id}@example.com`, 'Dev', tier])
+      await pg.query('INSERT INTO tools (id, developer_id) VALUES (gen_random_uuid(), $1)', [id])
+    }
+    await calls(DOWN2, 45_000, '2026-11-20T00:00:00Z')
+    await calls(UP2, 39_000, '2026-11-20T00:00:00Z')
+    try {
+      vi.setSystemTime(new Date('2026-11-30T23:50:00.000Z')) // November's last full run
+      await run()
+      expect(sentTo()).not.toContain(DOWN2) // 22% of Builder
+      expect(sentTo()).not.toContain(UP2) // 78%
+      await calls(UP2, 7_000, '2026-11-30T23:55:00Z') // 46,000 = 92% of Standard, after that run
+
+      // The next run starts in November and stalls just before it reads the developers'
+      // plans; meanwhile the month ends and both developers change plan
+      let staged = false
+      holder.beforeQuery = async (q) => {
+        if (staged || !/from "developers"/i.test(q)) return
+        staged = true
+        vi.setSystemTime(new Date('2026-12-01T00:00:05.000Z'))
+        await pg.query(`UPDATE developers SET tier = 'standard' WHERE id = $1`, [DOWN2])
+        await pg.query(`UPDATE developers SET tier = 'builder' WHERE id = $1`, [UP2])
+      }
+      vi.setSystemTime(new Date('2026-11-30T23:59:59.000Z'))
+      holder.send.mockClear()
+      const stalled = await run()
+      holder.beforeQuery = null
+      expect(staged).toBe(true)
+      expect(stalled.caughtUp).toBeUndefined() // it began in November
+      expect(sentTo()).not.toContain(DOWN2)
+      expect(sentTo()).not.toContain(UP2)
+      // November's record still holds the plans read inside November
+      const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
+      expect(JSON.parse(plans[DOWN2])).toEqual({ tier: 'builder', limit: 200_000 })
+      expect(JSON.parse(plans[UP2])).toEqual({ tier: 'standard', limit: 50_000 })
+
+      holder.send.mockClear()
+      vi.setSystemTime(new Date('2026-12-01T00:50:00.000Z')) // December's first run: the catch-up
+      const body = await run()
+      expect(body.caughtUp).toBe('2026-11-01T00:00:00.000Z')
+      expect(sentTo()).not.toContain(DOWN2) // the downgrade never invents a November warning
+      const up = (holder.send.mock.calls as [{ developerId: string; subject: string; idempotencyKey: string }][])
+        .map(([a]) => a).filter((a) => a.developerId === UP2)
+      expect(up).toHaveLength(1) // the upgrade never suppresses the one crossed in November
+      expect(up[0].idempotencyKey).toBe(`usage-alert:${UP2}:2026-11:90`)
+      expect(up[0].subject).toContain('92%')
+    } finally {
+      holder.beforeQuery = null
       vi.setSystemTime(NOW)
     }
   }, 60_000)
