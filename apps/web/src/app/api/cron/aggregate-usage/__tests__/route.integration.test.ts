@@ -48,6 +48,20 @@ vi.mock('@/lib/redis', () => ({
       return 'OK'
     },
     del: async (k: string) => (holder.store.delete(k) ? 1 : 0),
+    // Hashes (the per-month plan record), stored as one JSON object per key; like Upstash,
+    // HGETALL parses JSON field values and returns null for a missing key
+    hset: async (k: string, fields: Record<string, string>) => {
+      const h = JSON.parse(holder.store.get(k) ?? '{}') as Record<string, string>
+      holder.store.set(k, JSON.stringify({ ...h, ...fields }))
+      return Object.keys(fields).length
+    },
+    hgetall: async (k: string) => {
+      const raw = holder.store.get(k)
+      if (raw === undefined) return null
+      const h = JSON.parse(raw) as Record<string, string>
+      return Object.fromEntries(Object.entries(h).map(([f, v]) => [f, upstashValue(v)]))
+    },
+    expire: async (k: string, secs: number) => { holder.ttl.set(k, secs); return holder.store.has(k) ? 1 : 0 },
     // The delivery's compare-and-set scripts (lib/notification-delivery), atomically
     eval: async (script: string, keys: string[], args: string[]) => {
       if (holder.store.get(keys[0]) !== args[0]) return 0
@@ -98,6 +112,10 @@ const ENTERPRISE = 'd0000000-0000-4000-8000-000000000006' // enterprise, 50,000:
 const ACADEMIC = 'd0000000-0000-4000-8000-000000000007' // academic (500,000): 45,000 is 9%
 const LEGACY = 'd0000000-0000-4000-8000-000000000008' // legacy 'starter' = Builder (200,000): 45,000 is 22%
 const LATE = 'd0000000-0000-4000-8000-000000000009' // 39,000 this month (78%); crosses 80% at 23:55 on 30 Nov
+// Added by the plan-change test only (so the earlier tests' counts are unchanged):
+const DOWN = 'd0000000-0000-4000-8000-00000000000a' // Builder (200,000) all November, 45,000 (22%); downgrades on 1 Dec
+const UP = 'd0000000-0000-4000-8000-00000000000b' // Standard (50,000), 39,000 (78%), crosses 90% at 23:55 on 30 Nov; upgrades on 1 Dec
+const NO_RECORD = 'd0000000-0000-4000-8000-00000000000c' // Standard; November's plan record is lost
 const ORG = 'a0000000-0000-4000-8000-000000000001' // has a member (CONSUMER) who made this month's calls
 const OTHER_ORG = 'a0000000-0000-4000-8000-000000000002' // control: no members, no calls
 let pg: PGlite
@@ -170,13 +188,19 @@ describe('cron aggregate-usage (pglite)', () => {
       const a = c[0] as { developerId: string; eventKey: string; subject: string }
       return [a.developerId, a]
     }))
+    // Every developer with usage this month has its plan recorded for November's catch-up
+    const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
+    expect(Object.keys(plans).sort()).toEqual([AT_80, AT_100, FOUNDER, LAST_MONTH, BUILDER, ENTERPRISE, ACADEMIC, LEGACY, LATE].sort())
+    expect(JSON.parse(plans[FOUNDER])).toEqual({ tier: 'scale', limit: 2_000_000 })
+    expect(JSON.parse(plans[ENTERPRISE])).toEqual({ tier: 'enterprise', limit: null })
+    expect(holder.ttl.get('usage-plan:2026-11')).toBeGreaterThanOrEqual((31 + 2) * 24 * 60 * 60)
     expect(byDev[AT_80].eventKey).toBe('usage_alert')
     expect(byDev[AT_80].subject).toMatch(/80%/)
     expect(byDev[AT_100].subject).not.toMatch(/80%|90%/)
     // 50,000 of a 50,000 limit: the limit is reached, not exceeded (honest claims)
     expect(byDev[AT_100].subject).toMatch(/reached/)
     expect(`${byDev[AT_100].subject} ${(byDev[AT_100] as unknown as { html: string }).html}`).not.toMatch(/exceed/i)
-    expect([...holder.store.keys()].sort()).toEqual([
+    expect([...holder.store.keys()].filter((k) => k.startsWith('usage-alert:')).sort()).toEqual([
       `usage-alert:${AT_80}:2026-11:80`,
       `usage-alert:${AT_100}:2026-11:100`,
     ].sort())
@@ -203,7 +227,7 @@ describe('cron aggregate-usage (pglite)', () => {
       const first = await run()
       expect(first).toMatchObject({ alertsSent: 0, failed: 1, skipped: 1 })
       // AT_100 not recorded (nothing went out), so it is tried again
-      expect([...holder.store.keys()]).toEqual([`usage-alert:${AT_80}:2026-11:90`])
+      expect([...holder.store.keys()].filter((k) => k.startsWith('usage-alert:'))).toEqual([`usage-alert:${AT_80}:2026-11:90`])
     } finally {
       holder.send.mockImplementation(async () => 'sent')
     }
@@ -287,6 +311,13 @@ describe('cron aggregate-usage (pglite)', () => {
 
   it("a run that stalls into the end of the catch-up sends nothing for the month that ended (the cutoff), and keeps no record", async () => {
     holder.store.clear()
+    // November's last run records each developer's November plan; drop its sends' records
+    // so the catch-up below has warnings to try
+    vi.setSystemTime(new Date('2026-11-30T23:50:00.000Z'))
+    await run()
+    for (const k of [...holder.store.keys()]) if (k.startsWith('usage-alert:')) holder.store.delete(k)
+    expect(holder.store.has('usage-plan:2026-11')).toBe(true)
+    holder.send.mockClear()
     vi.setSystemTime(new Date('2026-12-02T23:59:59.000Z')) // November is still being caught up on
     // The run takes each delivery key, then stalls past the catch-up's end (the cutoff)
     holder.afterSet = () => vi.setSystemTime(new Date('2026-12-03T00:00:01.000Z'))
@@ -347,6 +378,54 @@ describe('cron aggregate-usage (pglite)', () => {
       expect(body).toMatchObject({ alertsSent: 1 })
     } finally {
       holder.send.mockImplementation(async () => 'sent')
+      vi.setSystemTime(NOW)
+    }
+  }, 60_000)
+
+  it("the catch-up judges a month against the plan the developer had in it, not today's plan; with no record of it, it sends nothing", async () => {
+    holder.store.clear()
+    for (const [id, tier] of [[DOWN, 'builder'], [UP, 'standard'], [NO_RECORD, 'standard']] as const) {
+      await pg.query('INSERT INTO developers (id, email, name, tier, is_founding_member) VALUES ($1, $2, $3, $4, false)', [id, `${id}@example.com`, 'Dev', tier])
+      await pg.query('INSERT INTO tools (id, developer_id) VALUES (gen_random_uuid(), $1)', [id])
+    }
+    await calls(DOWN, 45_000, '2026-11-20T00:00:00Z')
+    await calls(UP, 39_000, '2026-11-20T00:00:00Z')
+    await calls(NO_RECORD, 46_000, '2026-11-20T00:00:00Z')
+    try {
+      vi.setSystemTime(new Date('2026-11-30T23:50:00.000Z')) // November's last run
+      await run()
+      const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
+      expect(JSON.parse(plans[DOWN])).toEqual({ tier: 'builder', limit: 200_000 })
+      expect(JSON.parse(plans[UP])).toEqual({ tier: 'standard', limit: 50_000 })
+      expect(sentTo()).not.toContain(DOWN) // 22% of Builder
+      expect(sentTo()).not.toContain(UP) // 78%
+      expect(sentTo()).toContain(NO_RECORD) // 92% this month: sent, under November's key
+      await calls(UP, 7_000, '2026-11-30T23:55:00Z') // 46,000 = 92% of Standard, after the last run
+
+      // After the month ended: DOWN moves to Standard (45,000 would read as 90%), UP to
+      // Builder (46,000 would read as 23%), and NO_RECORD's plan record is lost
+      await pg.query(`UPDATE developers SET tier = 'standard' WHERE id = $1`, [DOWN])
+      await pg.query(`UPDATE developers SET tier = 'builder' WHERE id = $1`, [UP])
+      holder.store.delete(`usage-alert:${NO_RECORD}:2026-11:90`)
+      const plans2 = JSON.parse(holder.store.get('usage-plan:2026-11')!) as Record<string, string>
+      delete plans2[NO_RECORD]
+      holder.store.set('usage-plan:2026-11', JSON.stringify(plans2))
+      holder.send.mockClear()
+
+      vi.setSystemTime(new Date('2026-12-01T00:50:00.000Z')) // December's first run: the catch-up
+      const body = await run()
+      expect(body.caughtUp).toBe('2026-11-01T00:00:00.000Z')
+      expect(sentTo()).not.toContain(DOWN) // a downgrade never invents a November warning
+      expect(sentTo()).not.toContain(NO_RECORD) // no record of November's plan: no guess
+      const up = (holder.send.mock.calls as [{ developerId: string; subject: string; html: string; idempotencyKey: string }][])
+        .map(([a]) => a).filter((a) => a.developerId === UP)
+      expect(up).toHaveLength(1) // an upgrade never suppresses one crossed in November
+      expect(up[0].idempotencyKey).toBe(`usage-alert:${UP}:2026-11:90`)
+      expect(up[0].subject).toContain('92%')
+      expect(up[0].subject).toContain('November 2026')
+      expect(up[0].html).toContain('46,000 of 50,000')
+      expect(body.skipped).toBeGreaterThanOrEqual(1)
+    } finally {
       vi.setSystemTime(NOW)
     }
   }, 60_000)

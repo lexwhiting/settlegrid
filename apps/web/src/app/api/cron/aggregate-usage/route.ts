@@ -31,6 +31,32 @@ const CATCH_UP_MS = 48 * 60 * 60 * 1000
 const RECORD_TTL_SECS = 40 * 24 * 60 * 60
 
 /**
+ * The plan each developer with usage was on, per UTC month, as of that month's latest
+ * hourly run: one Redis hash per month, field = developer id, value = {tier, limit}.
+ * The month-end catch-up judges a month against the plan the developer had in it,
+ * never the plan they have now (an upgrade or downgrade after the month ended would
+ * otherwise invent or suppress a warning). There is no plan-history table, so this
+ * snapshot is the record; a developer without one gets no catch-up email.
+ */
+const planKey = (monthKey: string) => `usage-plan:${monthKey}`
+/** Fields per HSET call, to keep each request small. */
+const PLAN_CHUNK = 500
+
+type MonthPlan = { tier: string; limit: number | null }
+
+function parsePlan(v: unknown): MonthPlan | null {
+  let o = v
+  if (typeof o === 'string') {
+    try { o = JSON.parse(o) } catch { return null }
+  }
+  if (!o || typeof o !== 'object') return null
+  const { tier, limit } = o as { tier?: unknown; limit?: unknown }
+  if (typeof tier !== 'string') return null
+  if (limit !== null && !(typeof limit === 'number' && Number.isFinite(limit) && limit > 0)) return null
+  return { tier, limit: limit as number | null }
+}
+
+/**
  * Vercel Cron handler: checks each developer's ops in a UTC month against their tier
  * limit and sends one warning email per level and month at 80%, 90% and 100%: the
  * current month, and for the first CATCH_UP_MS of a month the month before too.
@@ -133,24 +159,61 @@ async function warnForMonth(
   const opsByDev = new Map(
     usage.filter((u) => u.opCount >= minLimit * 0.8).map((u) => [u.developerId, u.opCount])
   )
-  const candidates = opsByDev.size === 0 ? [] : await db
-    .select({
-      id: developers.id,
-      email: developers.email,
-      name: developers.name,
-      tier: developers.tier,
-      isFoundingMember: developers.isFoundingMember,
-    })
-    .from(developers)
-    .where(inArray(developers.id, [...opsByDev.keys()]))
+  const devCols = {
+    id: developers.id,
+    email: developers.email,
+    name: developers.name,
+    tier: developers.tier,
+    isFoundingMember: developers.isFoundingMember,
+  }
+  // The current month reads every developer with usage, to record their plan for the
+  // month's catch-up (any of them may cross a level after the month's last run); the
+  // catch-up reads only the developers near a level.
+  const ids = pastMonth ? [...opsByDev.keys()] : usage.map((u) => u.developerId)
+  const devRows = ids.length === 0 ? [] : await db.select(devCols).from(developers).where(inArray(developers.id, ids))
 
+  // The plan the usage page shows (founding members get Scale); the monthly ops limit is
+  // soft (tools keep working), legacy and academic tiers included; Enterprise has none.
+  const currentPlan = (d: (typeof devRows)[number]): MonthPlan => {
+    const tier = getEffectiveTier(d.tier, d.isFoundingMember)
+    const limit = getTierConfig(tier).opsPerMonth
+    return { tier, limit: Number.isFinite(limit) ? limit : null }
+  }
+
+  let monthPlans: Record<string, unknown> | null = null
+  if (!pastMonth) {
+    // Record this month's plans (the latest run of the month wins). Best effort: the
+    // current month's warnings don't depend on it.
+    try {
+      const entries = devRows.map((d) => [d.id, JSON.stringify(currentPlan(d))] as const)
+      for (let i = 0; i < entries.length; i += PLAN_CHUNK) {
+        await redis.hset(planKey(monthKey), Object.fromEntries(entries.slice(i, i + PLAN_CHUNK)))
+      }
+      if (entries.length > 0) await redis.expire(planKey(monthKey), RECORD_TTL_SECS)
+    } catch (err) {
+      logger.warn('cron.aggregate_usage.plan_record_failed', { month: monthKey, error: err instanceof Error ? err.message : String(err) })
+    }
+  } else if (devRows.length > 0) {
+    try {
+      monthPlans = await redis.hgetall(planKey(monthKey))
+    } catch (err) {
+      logger.warn('cron.aggregate_usage.plan_read_failed', { month: monthKey, error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
+  const candidates = devRows.filter((d) => opsByDev.has(d.id))
   for (const dev of candidates) {
     try {
-      // The tier the usage page shows (founding members get Scale)
-      const tier = getEffectiveTier(dev.tier, dev.isFoundingMember)
-      // Monthly ops limit (soft: tools keep working); legacy and academic tiers included
-      const limit = getTierConfig(tier).opsPerMonth
-      if (!Number.isFinite(limit)) continue // Enterprise has no cap
+      // The catch-up uses the plan recorded for that month, never today's plan
+      const plan = pastMonth ? parsePlan(monthPlans?.[dev.id]) : currentPlan(dev)
+      if (!plan) {
+        totals.skipped++
+        logger.warn('cron.aggregate_usage.no_month_plan', { developerId: dev.id, month: monthKey })
+        continue
+      }
+      const { tier } = plan
+      if (plan.limit === null) continue // Enterprise has no cap
+      const limit = plan.limit
 
       const currentOps = opsByDev.get(dev.id) ?? 0
       const usagePct = (currentOps / limit) * 100
