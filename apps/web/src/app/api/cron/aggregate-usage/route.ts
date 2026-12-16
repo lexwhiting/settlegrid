@@ -48,7 +48,7 @@ const planKey = (monthKey: string) => `usage-plan:${monthKey}`
  * sets the TTL ARGV[2]; atomically. Overlapping runs therefore keep the newest reading,
  * whichever of them writes last. Returns the number of fields written.
  */
-export const RECORD_IF_NEWER =
+const RECORD_IF_NEWER =
   "local at = tonumber(ARGV[1]) local n = 0 " +
   "for i = 3, #ARGV, 2 do " +
   "local prev = redis.call('hget', KEYS[1], ARGV[i]) " +
