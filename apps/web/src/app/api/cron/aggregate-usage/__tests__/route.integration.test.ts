@@ -27,6 +27,8 @@ const holder = vi.hoisted(() => ({
   afterSet: null as null | (() => void),
   /** Runs before each SQL query the route sends (to stage a run that stalls before a read). */
   beforeQuery: null as null | ((sql: string) => Promise<void>),
+  /** Runs after each SQL query the route sends returns (to stage a run that pauses after a read). */
+  afterQuery: null as null | ((sql: string) => Promise<void>),
 }))
 holder.send = vi.fn(async () => 'sent')
 
@@ -64,8 +66,22 @@ vi.mock('@/lib/redis', () => ({
       return Object.fromEntries(Object.entries(h).map(([f, v]) => [f, upstashValue(v)]))
     },
     expire: async (k: string, secs: number) => { holder.ttl.set(k, secs); return holder.store.has(k) ? 1 : 0 },
-    // The delivery's compare-and-set scripts (lib/notification-delivery), atomically
+    // The delivery's compare-and-set scripts (lib/notification-delivery), atomically; and
+    // the route's RECORD_IF_NEWER: write each field only over no reading or an older one
     eval: async (script: string, keys: string[], args: string[]) => {
+      if (script.includes("'hget'")) {
+        const at = Number(args[0])
+        const h = JSON.parse(holder.store.get(keys[0]) ?? '{}') as Record<string, string>
+        let n = 0
+        for (let i = 2; i < args.length; i += 2) {
+          const prev = h[args[i]]
+          const p = prev === undefined ? NaN : Number(/^(\d+)\|/.exec(prev)?.[1])
+          if (Number.isNaN(p) || p < at) { h[args[i]] = args[i + 1]; n++ }
+        }
+        holder.store.set(keys[0], JSON.stringify(h))
+        holder.ttl.set(keys[0], Number(args[1]))
+        return n
+      }
       if (holder.store.get(keys[0]) !== args[0]) return 0
       if (script.includes("'set'")) { holder.store.set(keys[0], args[1]); holder.ttl.set(keys[0], Number(args[2])) }
       else holder.store.delete(keys[0])
@@ -118,6 +134,8 @@ const LATE = 'd0000000-0000-4000-8000-000000000009' // 39,000 this month (78%); 
 const DOWN = 'd0000000-0000-4000-8000-00000000000a' // Builder (200,000) all November, 45,000 (22%); downgrades on 1 Dec
 const UP = 'd0000000-0000-4000-8000-00000000000b' // Standard (50,000), 39,000 (78%), crosses 90% at 23:55 on 30 Nov; upgrades on 1 Dec
 const NO_RECORD = 'd0000000-0000-4000-8000-00000000000c' // Standard; November's plan record is lost
+// Added by the overlapping-runs test only:
+const OVERLAP = 'd0000000-0000-4000-8000-00000000000f' // Builder, 39,000; downgraded between two overlapping runs' reads
 // Added by the stalled-run test only:
 const DOWN2 = 'd0000000-0000-4000-8000-00000000000d' // Builder all November, 45,000 (22%); downgrades just after midnight
 const UP2 = 'd0000000-0000-4000-8000-00000000000e' // Standard, 46,000 (92%) after 23:55 on 30 Nov; upgrades just after midnight
@@ -139,6 +157,9 @@ async function run() {
   return res.json()
 }
 
+/** A month-plan record value `<readAt>|{tier, limit}` → {tier, limit}. */
+const planOf = (v: string) => JSON.parse(v.slice(v.indexOf('|') + 1)) as unknown
+
 const sentTo = () => holder.send.mock.calls.map((c) => (c[0] as { developerId: string }).developerId)
 
 beforeAll(async () => {
@@ -154,7 +175,9 @@ beforeAll(async () => {
       if (prop === 'query') {
         return async (...args: Parameters<PGlite['query']>) => {
           await holder.beforeQuery?.(String(args[0]))
-          return target.query(...args)
+          const result = await target.query(...args)
+          await holder.afterQuery?.(String(args[0]))
+          return result
         }
       }
       const v = Reflect.get(target, prop, receiver)
@@ -210,8 +233,8 @@ describe('cron aggregate-usage (pglite)', () => {
     // Every developer with usage this month has its plan recorded for November's catch-up
     const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
     expect(Object.keys(plans).sort()).toEqual([AT_80, AT_100, FOUNDER, LAST_MONTH, BUILDER, ENTERPRISE, ACADEMIC, LEGACY, LATE].sort())
-    expect(JSON.parse(plans[FOUNDER])).toEqual({ tier: 'scale', limit: 2_000_000 })
-    expect(JSON.parse(plans[ENTERPRISE])).toEqual({ tier: 'enterprise', limit: null })
+    expect(planOf(plans[FOUNDER])).toEqual({ tier: 'scale', limit: 2_000_000 })
+    expect(planOf(plans[ENTERPRISE])).toEqual({ tier: 'enterprise', limit: null })
     expect(holder.ttl.get('usage-plan:2026-11')).toBeGreaterThanOrEqual((31 + 2) * 24 * 60 * 60)
     expect(byDev[AT_80].eventKey).toBe('usage_alert')
     expect(byDev[AT_80].subject).toMatch(/80%/)
@@ -414,8 +437,8 @@ describe('cron aggregate-usage (pglite)', () => {
       vi.setSystemTime(new Date('2026-11-30T23:50:00.000Z')) // November's last run
       await run()
       const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
-      expect(JSON.parse(plans[DOWN])).toEqual({ tier: 'builder', limit: 200_000 })
-      expect(JSON.parse(plans[UP])).toEqual({ tier: 'standard', limit: 50_000 })
+      expect(planOf(plans[DOWN])).toEqual({ tier: 'builder', limit: 200_000 })
+      expect(planOf(plans[UP])).toEqual({ tier: 'standard', limit: 50_000 })
       expect(sentTo()).not.toContain(DOWN) // 22% of Builder
       expect(sentTo()).not.toContain(UP) // 78%
       expect(sentTo()).toContain(NO_RECORD) // 92% this month: sent, under November's key
@@ -484,8 +507,8 @@ describe('cron aggregate-usage (pglite)', () => {
       expect(sentTo()).not.toContain(UP2)
       // November's record still holds the plans read inside November
       const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
-      expect(JSON.parse(plans[DOWN2])).toEqual({ tier: 'builder', limit: 200_000 })
-      expect(JSON.parse(plans[UP2])).toEqual({ tier: 'standard', limit: 50_000 })
+      expect(planOf(plans[DOWN2])).toEqual({ tier: 'builder', limit: 200_000 })
+      expect(planOf(plans[UP2])).toEqual({ tier: 'standard', limit: 50_000 })
 
       holder.send.mockClear()
       vi.setSystemTime(new Date('2026-12-01T00:50:00.000Z')) // December's first run: the catch-up
@@ -499,6 +522,48 @@ describe('cron aggregate-usage (pglite)', () => {
       expect(up[0].subject).toContain('92%')
     } finally {
       holder.beforeQuery = null
+      vi.setSystemTime(NOW)
+    }
+  }, 60_000)
+
+  it("overlapping runs keep the newest reading of a plan, whichever writes last; the catch-up uses it", async () => {
+    holder.store.clear()
+    await pg.query(`INSERT INTO developers (id, email, name, tier, is_founding_member) VALUES ($1, $2, 'Dev', 'builder', false)`, [OVERLAP, `${OVERLAP}@example.com`])
+    await pg.query('INSERT INTO tools (id, developer_id) VALUES (gen_random_uuid(), $1)', [OVERLAP])
+    await calls(OVERLAP, 39_000, '2026-11-20T00:00:00Z')
+    try {
+      // Run A reads the plans (Builder) and pauses. Meanwhile the developer downgrades to
+      // Standard and run B reads and records the new plan. Then A writes its older reading.
+      let staged = false
+      let inner: Awaited<ReturnType<typeof run>> | null = null
+      holder.afterQuery = async (q) => {
+        if (staged || !/from "developers"/i.test(q)) return
+        staged = true
+        await pg.query(`UPDATE developers SET tier = 'standard' WHERE id = $1`, [OVERLAP])
+        inner = await run() // run B, start to finish
+        const mid = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
+        expect(planOf(mid[OVERLAP])).toEqual({ tier: 'standard', limit: 50_000 }) // B recorded Standard
+      }
+      vi.setSystemTime(new Date('2026-11-30T23:40:00.000Z'))
+      await run() // run A
+      holder.afterQuery = null
+      expect(staged).toBe(true)
+      expect(inner).not.toBeNull()
+      expect(sentTo()).not.toContain(OVERLAP) // 78% of Standard, 19.5% of Builder: no warning yet
+      const plans = JSON.parse(holder.store.get('usage-plan:2026-11') ?? '{}') as Record<string, string>
+      expect(planOf(plans[OVERLAP])).toEqual({ tier: 'standard', limit: 50_000 }) // A's older reading did not win
+
+      await calls(OVERLAP, 7_000, '2026-11-30T23:55:00Z') // 46,000 = 92% of Standard, after the month's last run
+      holder.send.mockClear()
+      vi.setSystemTime(new Date('2026-12-01T00:50:00.000Z')) // December's first run: the catch-up
+      expect((await run()).caughtUp).toBe('2026-11-01T00:00:00.000Z')
+      const sent = (holder.send.mock.calls as [{ developerId: string; subject: string; idempotencyKey: string }][])
+        .map(([a]) => a).filter((a) => a.developerId === OVERLAP)
+      expect(sent).toHaveLength(1)
+      expect(sent[0].idempotencyKey).toBe(`usage-alert:${OVERLAP}:2026-11:90`)
+      expect(sent[0].subject).toContain('92%')
+    } finally {
+      holder.afterQuery = null
       vi.setSystemTime(NOW)
     }
   }, 60_000)

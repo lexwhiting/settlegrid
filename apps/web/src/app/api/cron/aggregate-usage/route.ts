@@ -31,24 +31,43 @@ const CATCH_UP_MS = 48 * 60 * 60 * 1000
 const RECORD_TTL_SECS = 40 * 24 * 60 * 60
 
 /**
- * The plan each developer with usage was on, per UTC month, as of that month's latest
- * hourly run: one Redis hash per month, field = developer id, value = {tier, limit}.
+ * The plan each developer with usage was on, per UTC month, as of the latest read of it
+ * inside the month: one Redis hash per month, field = developer id, value =
+ * `<readAt>|{tier, limit}`, where readAt is the database's start time of the statement
+ * that read the plan (microseconds since the epoch).
  * The month-end catch-up judges a month against the plan the developer had in it,
  * never the plan they have now (an upgrade or downgrade after the month ended would
  * otherwise invent or suppress a warning). There is no plan-history table, so this
  * snapshot is the record; a developer without one gets no catch-up email.
  */
 const planKey = (monthKey: string) => `usage-plan:${monthKey}`
+
+/**
+ * Writes each field ARGV[3], ARGV[5], ... of hash KEYS[1] to the value after it, only if
+ * the field holds no reading or an older one (its `<readAt>|` prefix below ARGV[1]), then
+ * sets the TTL ARGV[2]; atomically. Overlapping runs therefore keep the newest reading,
+ * whichever of them writes last. Returns the number of fields written.
+ */
+export const RECORD_IF_NEWER =
+  "local at = tonumber(ARGV[1]) local n = 0 " +
+  "for i = 3, #ARGV, 2 do " +
+  "local prev = redis.call('hget', KEYS[1], ARGV[i]) " +
+  "local p = prev and tonumber(string.match(prev, '^(%d+)|')) " +
+  "if not p or p < at then redis.call('hset', KEYS[1], ARGV[i], ARGV[i + 1]) n = n + 1 end " +
+  "end " +
+  "redis.call('expire', KEYS[1], ARGV[2]) return n"
 /** Fields per HSET call, to keep each request small. */
 const PLAN_CHUNK = 500
 
 type MonthPlan = { tier: string; limit: number | null }
 
+/** Parses a record value `<readAt>|{tier, limit}`; anything else is no record. */
 function parsePlan(v: unknown): MonthPlan | null {
-  let o = v
-  if (typeof o === 'string') {
-    try { o = JSON.parse(o) } catch { return null }
-  }
+  if (typeof v !== 'string') return null
+  const m = /^\d+\|(.*)$/s.exec(v)
+  if (!m) return null
+  let o: unknown
+  try { o = JSON.parse(m[1]) } catch { return null }
   if (!o || typeof o !== 'object') return null
   const { tier, limit } = o as { tier?: unknown; limit?: unknown }
   if (typeof tier !== 'string') return null
@@ -170,7 +189,12 @@ async function warnForMonth(
   // month's catch-up (any of them may cross a level after the month's last run); the
   // catch-up reads only the developers near a level.
   const ids = pastMonth ? [...opsByDev.keys()] : usage.map((u) => u.developerId)
-  const devRows = ids.length === 0 ? [] : await db.select(devCols).from(developers).where(inArray(developers.id, ids))
+  // readAt: when the database started the statement that read these plans (its snapshot),
+  // in microseconds since the epoch; it orders readings from overlapping runs.
+  const devRows = ids.length === 0 ? [] : await db
+    .select({ ...devCols, readAt: sql<string>`(extract(epoch from statement_timestamp()) * 1000000)::bigint::text` })
+    .from(developers)
+    .where(inArray(developers.id, ids))
 
   // The plan the usage page shows (founding members get Scale); the monthly ops limit is
   // soft (tools keep working), legacy and academic tiers included; Enterprise has none.
@@ -187,14 +211,16 @@ async function warnForMonth(
     // month's last record, written by a run that read them inside the month.
     logger.warn('cron.aggregate_usage.plan_record_skipped', { month: monthKey, reason: 'month_ended' })
   } else if (!pastMonth) {
-    // Record this month's plans (the latest run of the month wins), read inside the
-    // month. Best effort: the current month's warnings don't depend on it.
+    // Record this month's plans, read inside the month; the newest reading wins, even
+    // when runs overlap. Best effort: the current month's warnings don't depend on it.
     try {
-      const entries = devRows.map((d) => [d.id, JSON.stringify(currentPlan(d))] as const)
-      for (let i = 0; i < entries.length; i += PLAN_CHUNK) {
-        await redis.hset(planKey(monthKey), Object.fromEntries(entries.slice(i, i + PLAN_CHUNK)))
+      const readAt = devRows[0]?.readAt
+      if (readAt && /^\d+$/.test(readAt)) {
+        const args = devRows.flatMap((d) => [d.id, `${readAt}|${JSON.stringify(currentPlan(d))}`])
+        for (let i = 0; i < args.length; i += 2 * PLAN_CHUNK) {
+          await redis.eval(RECORD_IF_NEWER, [planKey(monthKey)], [readAt, String(RECORD_TTL_SECS), ...args.slice(i, i + 2 * PLAN_CHUNK)])
+        }
       }
-      if (entries.length > 0) await redis.expire(planKey(monthKey), RECORD_TTL_SECS)
     } catch (err) {
       logger.warn('cron.aggregate_usage.plan_record_failed', { month: monthKey, error: err instanceof Error ? err.message : String(err) })
     }
