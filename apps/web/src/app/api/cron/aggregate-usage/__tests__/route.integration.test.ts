@@ -335,7 +335,7 @@ describe('cron aggregate-usage (pglite)', () => {
       // November's records outlive November and its two-day catch-up
       expect(holder.ttl.get(`usage-alert:${LATE}:2026-11:80`)).toBeGreaterThanOrEqual((31 + 2) * 24 * 60 * 60)
 
-      // November is still checked for two days, so a missed run or two loses nothing...
+      // November is still checked for two days, so later runs can still consider it...
       vi.setSystemTime(new Date('2026-12-02T23:50:00.000Z'))
       expect((await run()).caughtUp).toBe('2026-11-01T00:00:00.000Z')
       expect(holder.send).not.toHaveBeenCalled()

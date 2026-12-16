@@ -18,8 +18,8 @@ export const maxDuration = 60
 /**
  * After a UTC month ends, its warnings are still checked for this long, under that
  * month's keys: a level crossed after the month's last hourly run is sent (naming the
- * month), and a send Resend refused just before midnight is tried again. Two days, so
- * a missed run or two doesn't lose either.
+ * month), and a send Resend refused just before midnight is considered again. Two days,
+ * so later runs in the window can still consider them if a run or two is missed.
  */
 const CATCH_UP_MS = 48 * 60 * 60 * 1000
 
@@ -77,11 +77,11 @@ function parsePlan(v: unknown): MonthPlan | null {
 
 /**
  * Vercel Cron handler: checks each developer's ops in a UTC month against their tier
- * limit and sends one warning email per level and month at 80%, 90% and 100%: the
+ * limit and sends at most one warning email per level and month at 80%, 90% and 100%: the
  * current month, and for the first CATCH_UP_MS of a month the month before too.
  * Org cost allocations are paused (see below).
- * Schedule: hourly at :50 (vercel.json). A warning goes out within the hour of a
- * level being crossed, and a send Resend refused is tried again within the hour.
+ * Schedule: hourly at :50 (vercel.json). A level crossed since the last run, and a
+ * send Resend refused, are considered again on the next scheduled run.
  */
 export async function GET(request: NextRequest) {
   try {
@@ -273,7 +273,8 @@ async function warnForMonth(
       }
 
       // At most once per level and month (lib/notification-delivery): a send Resend
-      // refused is tried again next hour; an uncertain one is never resent (logged).
+      // refused is considered again on the next scheduled run; an uncertain one is never
+      // resent (logged).
       const result = await deliverOnce(redis, {
         key: `usage-alert:${dev.id}:${monthKey}:${level}`,
         recordTtlSecs: RECORD_TTL_SECS,
