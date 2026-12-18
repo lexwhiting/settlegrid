@@ -720,7 +720,7 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
     },
     {
       q: 'Is there an in-app support form?',
-      a: 'Yes. The /api/support endpoint accepts support requests with a subject, message, and optional category. This routes directly to the support team and creates a ticket for tracking.',
+      a: 'Yes. The /api/support endpoint accepts support requests with a subject, message, and optional category. It emails the request to the support team and sends you a confirmation email.',
     },
     {
       q: 'Is there an AI assistant for documentation questions?',

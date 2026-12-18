@@ -10,7 +10,7 @@ import { SettleGridLogo } from '@/components/ui/logo'
 export const metadata: Metadata = {
   title: "The MCP Ecosystem's $0 Problem | SettleGrid",
   description:
-    '12,000+ MCP servers exist. Less than 5% earn a single dollar. Why free AI tools are unsustainable, what other ecosystems learned, and how to fix it with per-call billing.',
+    'Why free AI tools are unsustainable, what other ecosystems learned, and how to fix it with per-call billing.',
   alternates: { canonical: 'https://settlegrid.ai/learn/mcp-zero-problem' },
   keywords: [
     'MCP monetization',
@@ -24,7 +24,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "The MCP Ecosystem's $0 Problem",
     description:
-      '12,000+ MCP servers exist. Less than 5% earn a single dollar. The case for charging for your AI tools.',
+      'The case for charging for your AI tools.',
     type: 'article',
     url: 'https://settlegrid.ai/learn/mcp-zero-problem',
   },
@@ -32,7 +32,7 @@ export const metadata: Metadata = {
     card: 'summary_large_image',
     title: "The MCP Ecosystem's $0 Problem",
     description:
-      '12,000+ MCP servers exist. Less than 5% earn a single dollar. The case for charging for your AI tools.',
+      'The case for charging for your AI tools.',
   },
 }
 
@@ -156,7 +156,7 @@ export default function McpZeroProblemPage() {
               <span className="text-amber-400">$0 Problem</span>
             </h1>
             <p className="text-lg text-gray-400 max-w-2xl mx-auto leading-relaxed">
-              12,000+ MCP servers exist. Less than 5% earn a single dollar.
+              The case for charging for your AI tools.
               Developers are building valuable tools and giving them away.
               This is not sustainable. Here is why, and what to do about it.
             </p>
@@ -194,7 +194,7 @@ export default function McpZeroProblemPage() {
           </p>
 
           <p className="text-gray-300 leading-relaxed mb-6">
-            Less than 5% of MCP servers are monetized. The total global agent-to-tool payment volume is
+            The total global agent-to-tool payment volume is
             under $50,000 per day. The Apify Store, the strongest real signal of MCP tool monetization,
             pays its top developers about $2,000 per month. No MCP marketplace has demonstrated
             meaningful paid tool usage.

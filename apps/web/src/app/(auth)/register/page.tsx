@@ -78,16 +78,6 @@ export default function RegisterPage() {
   const [loading, setLoading] = useState(false)
   const [success, setSuccess] = useState(false)
   const [referralCode, setReferralCode] = useState<string | null>(null)
-  const [developerCount, setDeveloperCount] = useState<number | null>(null)
-
-  // Fetch developer count for "First 100" campaign
-  useEffect(() => {
-    fetch('/api/developers/count')
-      .then((res) => res.json())
-      .then((data: { count: number }) => setDeveloperCount(data.count))
-      .catch(() => setDeveloperCount(null))
-  }, [])
-
   // Producer-audit #9 — referral code from URL, persisted through OAuth
   // redirect. SameSite=Strict prevents an attacker from cross-posting a
   // victim to /register with a hidden ref param to harvest the signup
@@ -208,35 +198,9 @@ export default function RegisterPage() {
               Create your account
             </h1>
             <p className="text-sm text-gray-500 dark:text-gray-400 mt-2">
-              Free forever. Start monetizing your AI tools in minutes.
+              Free forever. Start monetizing your AI tools.
             </p>
           </div>
-
-          {/* First 100 campaign banner */}
-          {developerCount !== null && developerCount < 100 && (
-            <div className="mb-6 rounded-lg bg-amber-900/20 border border-amber-700/40 p-4">
-              <div className="flex items-center gap-2 mb-2">
-                <span className="relative flex h-2 w-2 shrink-0">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-400" />
-                </span>
-                <p className="text-sm font-semibold text-amber-300">
-                  Publish your first tool to claim one of the first 100 founding-member spots
-                </p>
-              </div>
-              <div className="flex items-center gap-3">
-                <div className="flex-1 h-1.5 rounded-full bg-amber-950/60 overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-amber-400 transition-all duration-500"
-                    style={{ width: `${Math.round((developerCount / 100) * 100)}%` }}
-                  />
-                </div>
-                <span className="text-xs font-bold text-amber-400 tabular-nums whitespace-nowrap">
-                  {developerCount} of 100 spots claimed
-                </span>
-              </div>
-            </div>
-          )}
 
           {/* Referral bonus banner */}
           {referralCode && (

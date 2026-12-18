@@ -92,7 +92,7 @@ const entries: ChangelogEntry[] = [
     date: '2026-03-26',
     title: 'Competitor Comparison Expansion',
     description:
-      'Added comparisons against Stripe Metronome ($1B acquisition), Orb ($44M funding), and Lago (open-source). Now 10 comparison pages covering every major billing alternative.',
+      'Added comparisons against Stripe Metronome ($1B acquisition), Orb ($44M funding), and Lago (open-source).',
     badge: 'Feature',
   },
   {

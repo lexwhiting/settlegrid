@@ -228,7 +228,7 @@ const SECTIONS: SectionCard[] = [
   {
     title: "The MCP Ecosystem's $0 Problem",
     description:
-      '12,000+ MCP servers exist. Less than 5% earn a single dollar. Why free is unsustainable, what other ecosystems learned, and the case for charging for your AI tools.',
+      'Why free is unsustainable, what other ecosystems learned, and the case for charging for your AI tools.',
     href: '/learn/mcp-zero-problem',
     badge: 'Opinion',
     icon: (

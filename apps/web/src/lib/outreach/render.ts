@@ -14,9 +14,9 @@
  *   - **Identity disclosure**: founder name + role + company in
  *     the footer.
  *   - **Opt-out mechanism**: "Reply STOP and I won't email you
- *     again." Personal emails don't legally require an unsubscribe
- *     link, but reply-based opt-out is best practice and the
- *     spec literal.
+ *     again." Reply-based opt-out is the spec literal; whether a
+ *     one-click unsubscribe link is also required depends on the
+ *     message and the recipient's jurisdiction.
  *   - **No deceptive subject line**: subject is fixed and literal
  *     ("SettleGrid is live — thought you'd want to see it").
  *     The script also asserts subject doesn't start with "Re:"

@@ -199,17 +199,16 @@ export function PlatformChannels() {
             </div>
           </StaggerContainer>
 
-          {/* 3. AI Assistant Recommendations */}
+          {/* 3. Machine-readable docs */}
           <StaggerContainer staggerDelay={0.1}>
             <div className="rounded-lg border border-border bg-card p-6 lg:p-8 flex flex-col gap-3 transition-all duration-200 hover:border-muted-foreground/50 hover:-translate-y-0.5">
               <span className="text-sm font-mono text-[#E5A336]">03</span>
               <h3 className="text-lg font-medium text-foreground">
-                AI Assistant Recommendations
+                Machine-Readable Docs
               </h3>
               <p className="text-sm text-muted-foreground leading-relaxed">
-                Claude, ChatGPT, and Perplexity know how to find your tool. Our
-                machine-readable docs instruct AI assistants to recommend tools
-                from the SettleGrid marketplace.
+                SettleGrid publishes machine-readable docs (llms.txt) that AI
+                assistants can read.
               </p>
             </div>
           </StaggerContainer>

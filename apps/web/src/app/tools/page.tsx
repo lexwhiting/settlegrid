@@ -89,7 +89,7 @@ export default async function ShowcasePage() {
                 </div>
                 <h2 className="text-2xl font-bold text-gray-100 mb-3">Be the first tool on SettleGrid</h2>
                 <p className="text-gray-400 max-w-lg mx-auto">
-                  The Showcase populates as developers publish tools. You could be earning in minutes.
+                  The Showcase populates as developers publish tools.
                 </p>
               </div>
 

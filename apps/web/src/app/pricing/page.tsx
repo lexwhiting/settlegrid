@@ -194,7 +194,7 @@ const faqs = [
   },
   {
     q: 'How does SettleGrid compare to a 15% flat take rate?',
-    a: `On a 15% flat rate (like MCPize), you lose $1,500 on $10,000 in revenue. On SettleGrid, you lose only ${takeOnTenThousand} \u2014 because the first $1,000 is free and only the amount above each bracket is charged. At $100K/mo, you keep ${savingsAtOneHundredThousand} more with SettleGrid.`,
+    a: `On a hypothetical 15% flat take, you lose $1,500 on $10,000 in revenue. On SettleGrid, you lose only ${takeOnTenThousand} \u2014 because the first $1,000 is free and only the amount above each bracket is charged. At $100K/mo, you keep ${savingsAtOneHundredThousand} more with SettleGrid.`,
   },
   {
     q: 'Are there any hidden fees?',

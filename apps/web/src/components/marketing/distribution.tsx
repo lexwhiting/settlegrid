@@ -13,9 +13,9 @@ const channels = [
       "Any MCP client that connects to a single endpoint can search, browse, and call your tool directly. One connection for agents — the entire marketplace.",
   },
   {
-    title: "Recommended by AI Assistants",
+    title: "Machine-Readable Docs",
     description:
-      "Claude, ChatGPT, and Perplexity know how to find your tool and recommend it when users ask for help. Distribution through every AI conversation.",
+      "SettleGrid publishes machine-readable docs (llms.txt) that AI assistants can read.",
   },
   {
     title: "50+ SEO Pages. Automatic.",

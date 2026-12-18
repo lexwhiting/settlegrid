@@ -1288,7 +1288,7 @@ export default function DeveloperDashboardPage() {
                   </span>
                 )}
                 <span className="text-xs font-medium px-2.5 py-1 rounded-full bg-gray-100 dark:bg-[#252836] text-gray-600 dark:text-gray-300">
-                  {usage.isFoundingMember ? 'Scale (lifetime)' : `${TIER_LABELS[usage.tier] ?? usage.tier} plan`}
+                  {usage.isFoundingMember ? 'Scale (Founding Member)' : `${TIER_LABELS[usage.tier] ?? usage.tier} plan`}
                 </span>
               </div>
             </div>
