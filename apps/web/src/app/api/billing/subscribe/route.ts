@@ -115,7 +115,7 @@ export async function POST(request: NextRequest) {
     // Founding Members get Scale-tier features for free — no subscription needed
     if (developer.isFoundingMember) {
       return successResponse({
-        message: 'You are a Founding Member with lifetime free access to all features. No subscription needed.',
+        message: "You're a Founding Member: Scale plan features are included with no plan fee. No subscription needed.",
         foundingMember: true,
       })
     }

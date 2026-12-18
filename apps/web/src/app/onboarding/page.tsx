@@ -53,7 +53,7 @@ const ACCOUNT_TYPE_COPY: Record<
 > = {
   express: {
     headline: 'Stripe Connect Express is ready for your country.',
-    body: 'You will be redirected to Stripe to verify your identity. Stripe handles disputes and money transmission; SettleGrid issues 1099s and pays out tool revenue automatically.',
+    body: 'You will be redirected to Stripe to verify your identity. Stripe handles disputes and money transmission; SettleGrid pays out tool revenue automatically.',
   },
   standard: {
     headline: 'Stripe Connect Standard is the right fit for your country.',

@@ -1316,7 +1316,7 @@ export default function SettingsPage() {
                         {currentPlanKey === 'standard' ? 'Free' : currentPlanKey.charAt(0).toUpperCase() + currentPlanKey.slice(1)}
                       </Badge>
                       {isFoundingMember && (
-                        <Badge variant="outline" className="ml-2">Founding Member (lifetime)</Badge>
+                        <Badge variant="outline" className="ml-2">Founding Member: Scale features, no plan fee</Badge>
                       )}
                     </dd>
                   </div>
