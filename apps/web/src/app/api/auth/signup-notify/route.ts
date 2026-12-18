@@ -6,6 +6,7 @@ import { newSignupNotificationEmail, sendEmail } from '@/lib/email'
 import { successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
+import { verifyBearerSecret } from '@/lib/webhook-secret'
 
 export const maxDuration = 60
 
@@ -17,6 +18,11 @@ const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
  * Receives a Supabase auth webhook payload when a new user signs up.
  * Determines if the user is a developer or consumer (or both) and sends
  * a notification email to the admin emails.
+ *
+ * The webhook must send `Authorization: Bearer <SUPABASE_SIGNUP_WEBHOOK_SECRET>`
+ * (an HTTP header set on the Supabase Database Webhook). Requests without it
+ * are rejected before any body parsing, DB lookup or email. If the secret is
+ * not configured the route fails closed (503).
  *
  * Supabase webhook payload shape:
  * {
@@ -32,6 +38,16 @@ export async function POST(request: NextRequest) {
     const rateLimit = await checkRateLimit(apiLimiter, `signup-notify:${ip}`)
     if (!rateLimit.success) {
       return errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
+    }
+
+    const auth = verifyBearerSecret(request.headers, process.env.SUPABASE_SIGNUP_WEBHOOK_SECRET)
+    if (auth === 'no-secret') {
+      logger.error('signup_notify.secret_missing', {})
+      return errorResponse('Webhook is not configured.', 503, 'WEBHOOK_NOT_CONFIGURED')
+    }
+    if (auth !== 'ok') {
+      logger.warn('signup_notify.unauthorized', {})
+      return errorResponse('Unauthorized.', 401, 'UNAUTHORIZED')
     }
 
     let body: Record<string, unknown>
