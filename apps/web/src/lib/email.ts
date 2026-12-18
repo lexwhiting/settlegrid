@@ -1733,6 +1733,16 @@ const TIER_DISPLAY_NAMES: Record<string, string> = {
 }
 
 /**
+ * Whole percent of the limit used, rounded DOWN so a warning never overstates
+ * usage (40,500 of 50,000 is "81%", 40,450 is "80%"). The cron picks the
+ * template by range (>= 80, >= 90), so the email states the real figure, never
+ * the threshold as if it were the usage.
+ */
+function usedPercent(currentOps: number, limit: number): number {
+  return limit > 0 ? Math.floor((currentOps * 100) / limit) : 0
+}
+
+/**
  * Sent when a developer reaches 80% of their monthly operation limit.
  * Friendly heads-up with current stats and optional upgrade link.
  */
@@ -1740,17 +1750,21 @@ export function usageWarning80Email(
   name: string,
   currentOps: number,
   limit: number,
-  tier: string
+  tier: string,
+  /** Set when the email is sent after the month ended (e.g. 'November 2026'). */
+  month?: string
 ): EmailTemplate {
   const tierName = TIER_DISPLAY_NAMES[tier] ?? tier
   const opsFormatted = currentOps.toLocaleString()
   const limitFormatted = limit.toLocaleString()
+  const when = month ? `in ${month}` : 'this month'
+  const pct = usedPercent(currentOps, limit)
   return {
-    subject: sanitizeSubject("You've used 80% of your monthly operations"),
+    subject: sanitizeSubject(month ? `You used ${pct}% of your ${month} operations` : `You've used ${pct}% of your monthly operations`),
     html: baseEmailTemplate(
       `
 <h2 class="sg-heading" style="color:#1A1F3A;margin:0 0 16px;font-family:${FONT_STACK}">Approaching Your Monthly Limit</h2>
-<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Hi ${escapeHtml(name)}, your tools have used <strong>80%</strong> of your monthly operation limit on the <strong>${escapeHtml(tierName)}</strong> plan.</p>
+<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Hi ${escapeHtml(name)}, your tools have used <strong>${pct}%</strong> of your monthly operation limit on the <strong>${escapeHtml(tierName)}</strong> plan.</p>
 <table role="presentation" class="sg-info-box" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#fffbeb;border:1px solid #fde68a;border-radius:8px;margin:16px 0">
 <tr><td style="padding:12px 16px">
 <p class="sg-text" style="color:#92400e;margin:0 0 4px;font-size:14px"><strong>Current usage:</strong> ${opsFormatted} / ${limitFormatted} operations</p>
@@ -1761,7 +1775,7 @@ export function usageWarning80Email(
 ${ctaButton('View Usage', 'https://settlegrid.ai/dashboard')}
 <p class="sg-muted" style="color:#9ca3af;font-size:12px;margin:16px 0 0">Your operations reset on the first of each month.</p>
 `,
-      { preheader: `You've used ${opsFormatted} of ${limitFormatted} operations this month (80%).` }
+      { preheader: `You've used ${opsFormatted} of ${limitFormatted} operations ${when} (${pct}%).` }
     ),
   }
 }
@@ -1774,23 +1788,27 @@ export function usageWarning90Email(
   name: string,
   currentOps: number,
   limit: number,
-  tier: string
+  tier: string,
+  /** Set when the email is sent after the month ended (e.g. 'November 2026'). */
+  month?: string
 ): EmailTemplate {
   const tierName = TIER_DISPLAY_NAMES[tier] ?? tier
   const opsFormatted = currentOps.toLocaleString()
   const limitFormatted = limit.toLocaleString()
+  const when = month ? `in ${month}` : 'this month'
+  const pct = usedPercent(currentOps, limit)
   return {
-    subject: sanitizeSubject("You've used 90% of your monthly operations"),
+    subject: sanitizeSubject(month ? `You used ${pct}% of your ${month} operations` : `You've used ${pct}% of your monthly operations`),
     html: baseEmailTemplate(
       `
 <h2 class="sg-heading" style="color:#1A1F3A;margin:0 0 16px;font-family:${FONT_STACK}">Nearing Your Monthly Limit</h2>
-<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Hi ${escapeHtml(name)}, your tools have used <strong>90%</strong> of your monthly operation limit on the <strong>${escapeHtml(tierName)}</strong> plan.</p>
-${alertBanner('warning', '90% of limit reached', `You have used ${opsFormatted} of ${limitFormatted} operations this month. You are close to exceeding your plan limit.`)}
+<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Hi ${escapeHtml(name)}, your tools have used <strong>${pct}%</strong> of your monthly operation limit on the <strong>${escapeHtml(tierName)}</strong> plan.</p>
+${alertBanner('warning', `${pct}% of limit used`, `You have used ${opsFormatted} of ${limitFormatted} operations ${when}. You are close to exceeding your plan limit.`)}
 <p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Your tools will continue to work even if you exceed the limit, but upgrading gives you higher capacity and priority support.</p>
 ${ctaButton('Upgrade Plan', 'https://settlegrid.ai/dashboard/settings#plan', '#d97706')}
 <p class="sg-muted" style="color:#9ca3af;font-size:12px;margin:16px 0 0">Your operations reset on the first of each month.</p>
 `,
-      { preheader: `You've used ${opsFormatted} of ${limitFormatted} operations this month (90%). Consider upgrading.` }
+      { preheader: `You've used ${opsFormatted} of ${limitFormatted} operations ${when} (${pct}%). Consider upgrading.` }
     ),
   }
 }
@@ -1803,18 +1821,30 @@ export function usageExceededEmail(
   name: string,
   currentOps: number,
   limit: number,
-  tier: string
+  tier: string,
+  /** Set when the email is sent after the month ended (e.g. 'November 2026'). */
+  month?: string
 ): EmailTemplate {
   const tierName = TIER_DISPLAY_NAMES[tier] ?? tier
   const opsFormatted = currentOps.toLocaleString()
   const limitFormatted = limit.toLocaleString()
+  const when = month ? `in ${month}` : 'this month'
+  // Exactly at the limit is "reached", only above it is "exceeded" (honest claims)
+  const over = currentOps > limit
+  const subject = over
+    ? (month ? `You exceeded your ${month} operation limit` : "You've exceeded your monthly operation limit")
+    : (month ? `You reached your ${month} operation limit` : "You've reached your monthly operation limit")
+  const heading = over ? 'Monthly Limit Exceeded' : 'Monthly Limit Reached'
+  const intro = over ? 'have exceeded' : 'have reached'
+  const bannerTitle = over ? 'Limit exceeded' : 'Limit reached'
+  const relation = over ? `exceeding your ${limitFormatted} limit` : `reaching your ${limitFormatted} limit`
   return {
-    subject: sanitizeSubject("You've exceeded your monthly operation limit"),
+    subject: sanitizeSubject(subject),
     html: baseEmailTemplate(
       `
-<h2 class="sg-heading" style="color:#1A1F3A;margin:0 0 16px;font-family:${FONT_STACK}">Monthly Limit Exceeded</h2>
-<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Hi ${escapeHtml(name)}, your tools have exceeded the monthly operation limit on the <strong>${escapeHtml(tierName)}</strong> plan.</p>
-${alertBanner('error', 'Limit exceeded', `You have used ${opsFormatted} operations this month, exceeding your ${limitFormatted} limit.`)}
+<h2 class="sg-heading" style="color:#1A1F3A;margin:0 0 16px;font-family:${FONT_STACK}">${heading}</h2>
+<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Hi ${escapeHtml(name)}, your tools ${intro} the monthly operation limit on the <strong>${escapeHtml(tierName)}</strong> plan.</p>
+${alertBanner('error', bannerTitle, `You have used ${opsFormatted} operations ${when}, ${relation}.`)}
 <p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px"><strong>Your tools still work.</strong> SettleGrid uses soft limits, so your users will not experience any disruption. However, we recommend upgrading to ensure you have the capacity your tools need.</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0">
 ${dataRow('Current usage', `${opsFormatted} operations`)}
@@ -1824,7 +1854,7 @@ ${dataRow('Plan', tierName)}
 ${ctaButton('Upgrade Now', 'https://settlegrid.ai/dashboard/settings#plan', '#ef4444')}
 <p class="sg-muted" style="color:#9ca3af;font-size:12px;margin:16px 0 0">Your operations reset on the first of each month. Upgrading takes effect immediately.</p>
 `,
-      { preheader: `You've used ${opsFormatted} operations, exceeding your ${limitFormatted} monthly limit. Your tools still work.` }
+      { preheader: `You've used ${opsFormatted} operations ${when}, ${relation}. Your tools still work.` }
     ),
   }
 }

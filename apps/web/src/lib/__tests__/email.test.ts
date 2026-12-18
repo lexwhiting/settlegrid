@@ -17,6 +17,9 @@ vi.mock('@/lib/logger', () => ({
 const originalFetch = global.fetch
 
 import {
+  usageWarning80Email,
+  usageWarning90Email,
+  usageExceededEmail,
   welcomeDeveloperEmail,
   welcomeConsumerEmail,
   stripeConnectCompleteEmail,
@@ -2744,5 +2747,64 @@ describe('chargebackRedAlertEmail', () => {
   it('includes a remediation CTA pointing to luther@', () => {
     const r = chargebackRedAlertEmail('dev@example.com', null, inputs)
     expect(r.html).toContain('luther@mail.settlegrid.ai')
+  })
+})
+
+describe('usage warning emails', () => {
+  const all = [usageWarning80Email, usageWarning90Email, usageExceededEmail]
+
+  it('speak of this month while it lasts', () => {
+    for (const make of all) {
+      const r = make('Ann', 45_000, 50_000, 'standard')
+      expect(r.subject).not.toMatch(/\d{4}/)
+      expect(r.html).toContain('this month')
+    }
+  })
+
+  it('at exactly the limit say "reached", never "exceeded"; above it say "exceeded" (this month and catch-up)', () => {
+    for (const month of [undefined, 'November 2026']) {
+      const at = usageExceededEmail('Ann', 50_000, 50_000, 'standard', month)
+      expect(at.subject).toMatch(/reached/)
+      expect(`${at.subject} ${at.html}`).not.toMatch(/exceed/i)
+      expect(at.html).toContain('reaching your 50,000 limit')
+      const over = usageExceededEmail('Ann', 50_001, 50_000, 'standard', month)
+      expect(over.subject).toMatch(/exceeded/)
+      expect(over.html).toContain('exceeding your 50,000 limit')
+      expect(over.html).not.toMatch(/\breach(ed|ing)\b/)
+    }
+  })
+
+  it('state the real percentage used (rounded down), never the threshold as if it were usage (this month and catch-up)', () => {
+    const cases = [
+      [usageWarning80Email, 40_500, '81%'], // inside the 80-90 range
+      [usageWarning80Email, 44_999, '89%'], // just under 90: rounds down, never up to 90
+      [usageWarning90Email, 47_000, '94%'], // inside the 90-100 range
+      [usageWarning90Email, 49_999, '99%'], // just under the limit: never "100%"
+    ] as const
+    for (const month of [undefined, 'November 2026']) {
+      for (const [make, ops, pct] of cases) {
+        const r = make('Ann', ops, 50_000, 'standard', month)
+        expect(r.subject).toContain(pct)
+        expect(r.html).toContain(`<strong>${pct}</strong>`)
+        expect(r.html).toContain(`(${pct})`) // preheader
+        const threshold = make === usageWarning80Email ? '80%' : '90%'
+        expect(r.subject).not.toContain(threshold)
+        expect(r.html).not.toContain(`<strong>${threshold}</strong>`)
+        expect(r.html).not.toContain(`(${threshold})`)
+        expect(r.html).not.toContain(`${threshold} of limit`)
+      }
+    }
+    // At a threshold exactly, the figure is the threshold.
+    expect(usageWarning80Email('Ann', 40_000, 50_000, 'standard').subject).toContain('80%')
+    expect(usageWarning90Email('Ann', 45_000, 50_000, 'standard').subject).toContain('90%')
+  })
+
+  it('name the month when sent after it ended (month-end catch-up)', () => {
+    for (const make of all) {
+      const r = make('Ann', 45_000, 50_000, 'standard', 'November 2026')
+      expect(r.subject).toContain('November 2026')
+      expect(r.html).toContain('in November 2026')
+      expect(r.html).not.toContain('this month')
+    }
   })
 })
