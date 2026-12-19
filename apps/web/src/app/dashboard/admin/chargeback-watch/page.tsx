@@ -22,10 +22,9 @@ import { db } from '@/lib/db'
 import { developers, chargebackAlerts } from '@/lib/db/schema'
 import { requireDeveloper } from '@/lib/middleware/auth'
 import UnpauseButton from './unpause-button'
+import { isAdminEmail } from '@/lib/admin-emails'
 
 export const dynamic = 'force-dynamic'
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 /**
  * Cap the watch table at this many rows. The dashboard is meant to
@@ -41,7 +40,7 @@ async function requireAdmin(): Promise<{ id: string; email: string }> {
   } catch {
     unauthorized()
   }
-  if (!ADMIN_EMAILS.includes(auth.email)) {
+  if (!isAdminEmail(auth.email)) {
     forbidden()
   }
   return auth

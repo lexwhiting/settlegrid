@@ -61,7 +61,7 @@ vi.mock('@/lib/logger', () => ({ logger: mockLogger }))
 
 import { GET } from '@/app/api/admin/kernel-health/route'
 
-const ADMIN_EMAIL = 'lexwhiting365@gmail.com'
+const ADMIN_EMAIL = 'admin@example.com'
 
 function makeRequest(query: string = ''): NextRequest {
   const url = `http://localhost:3005/api/admin/kernel-health${query}`
@@ -79,6 +79,8 @@ beforeEach(() => {
     reset: 0,
   })
   mockRequireDeveloper.mockResolvedValue({ id: 'dev-1', email: ADMIN_EMAIL })
+  // The admin allow-list is configuration (lib/admin-emails.ts), not source.
+  vi.stubEnv('ADMIN_EMAILS', ADMIN_EMAIL)
   // Default: empty result for any execute() call. Specific tests
   // override with mockResolvedValueOnce in the order the route makes
   // its queries.

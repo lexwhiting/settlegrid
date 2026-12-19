@@ -8,10 +8,9 @@ import { successResponse, errorResponse, internalErrorResponse, parseBody } from
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
 import { logger } from '@/lib/logger'
+import { isAdminEmail } from '@/lib/admin-emails'
 
 export const maxDuration = 60
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 const moderationSchema = z.object({
   action: z.enum(['hide', 'restore', 'remove']),
@@ -50,7 +49,7 @@ export async function PATCH(
       return errorResponse('Too many requests. Please try again later.', 429, 'RATE_LIMIT_EXCEEDED')
     }
 
-    if (!ADMIN_EMAILS.includes(auth.email)) {
+    if (!isAdminEmail(auth.email)) {
       return errorResponse('Forbidden. Admin access required.', 403, 'FORBIDDEN')
     }
 

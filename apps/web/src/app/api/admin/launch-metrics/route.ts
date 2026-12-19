@@ -43,8 +43,6 @@ export const maxDuration = 30
  */
 export const revalidate = 30
 
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
-
 /**
  * Per-source fetch ceiling. PostHog/HN/Sentry calls are best-effort
  * — if any one is slow, that card goes null on the dashboard. The
@@ -62,6 +60,7 @@ import {
   type LaunchMetrics,
   type PostHogFunnel,
 } from './helpers'
+import { isAdminEmail } from '@/lib/admin-emails'
 
 export async function GET(request: NextRequest) {
   try {
@@ -92,7 +91,7 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    if (!ADMIN_EMAILS.includes(auth.email)) {
+    if (!isAdminEmail(auth.email)) {
       return errorResponse('Forbidden. Admin access required.', 403, 'FORBIDDEN')
     }
 

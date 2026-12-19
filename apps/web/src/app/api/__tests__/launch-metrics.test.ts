@@ -57,7 +57,7 @@ import {
   parsePostHogFunnelRow,
 } from '../admin/launch-metrics/helpers'
 
-const ADMIN_EMAIL = 'lexwhiting365@gmail.com'
+const ADMIN_EMAIL = 'admin@example.com'
 
 function makeRequest(): NextRequest {
   return new NextRequest('http://localhost:3005/api/admin/launch-metrics', {
@@ -88,6 +88,8 @@ beforeEach(() => {
   // Default mocks: rate limit pass + admin auth.
   mockCheckRateLimit.mockResolvedValue({ success: true, limit: 100, remaining: 99, reset: 0 })
   mockRequireDeveloper.mockResolvedValue({ id: 'dev-1', email: ADMIN_EMAIL })
+  // The admin allow-list is configuration (lib/admin-emails.ts), not source.
+  vi.stubEnv('ADMIN_EMAILS', ADMIN_EMAIL)
   // Default DB execute for the SELECT 1 fallback (latency probe).
   mockDb.execute.mockResolvedValue([{ p50: 5, p95: 12 }])
 })

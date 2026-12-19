@@ -6,10 +6,9 @@ import { requireDeveloper } from '@/lib/middleware/auth'
 import { successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
+import { isAdminEmail } from '@/lib/admin-emails'
 
 export const maxDuration = 60
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 function dateCutoff(days: number): Date {
   const d = new Date()
@@ -38,7 +37,7 @@ export async function GET(request: NextRequest) {
       return errorResponse('Too many requests. Please try again later.', 429, 'RATE_LIMIT_EXCEEDED')
     }
 
-    if (!ADMIN_EMAILS.includes(auth.email)) {
+    if (!isAdminEmail(auth.email)) {
       return errorResponse('Forbidden. Admin access required.', 403, 'FORBIDDEN')
     }
 

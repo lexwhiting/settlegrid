@@ -26,11 +26,10 @@ import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
 import { db } from '@/lib/db'
 import { kernelTelemetry } from '@/lib/db/schema'
+import { isAdminEmail } from '@/lib/admin-emails'
 
 export const maxDuration = 30
 export const revalidate = 300
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 const ENUM_LIKE_RE = /^[a-z0-9][a-z0-9._-]*$/i
 const RECENT_ERRORS_LIMIT = 500
@@ -145,7 +144,7 @@ export async function GET(request: NextRequest) {
   if (!userRl.success) {
     return errorResponse('Rate limited.', 429, 'RATE_LIMITED')
   }
-  if (!ADMIN_EMAILS.includes(auth.email)) {
+  if (!isAdminEmail(auth.email)) {
     return errorResponse('Not Found.', 404, 'NOT_FOUND')
   }
 

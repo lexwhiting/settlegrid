@@ -33,10 +33,9 @@ import {
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
 import { logger } from '@/lib/logger'
+import { isAdminEmail } from '@/lib/admin-emails'
 
 export const maxDuration = 60
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 const unpauseSchema = z.object({
   developerId: z.string().uuid(),
@@ -75,7 +74,7 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    if (!ADMIN_EMAILS.includes(auth.email)) {
+    if (!isAdminEmail(auth.email)) {
       // Generic 403 — do not leak the gate's existence to non-admins.
       return errorResponse('Forbidden.', 403, 'FORBIDDEN')
     }

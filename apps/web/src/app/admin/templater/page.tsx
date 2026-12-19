@@ -11,8 +11,7 @@ import {
 import { TemplaterRunCard } from '@/components/admin/TemplaterRunCard'
 import { Card } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
+import { isAdminEmail } from '@/lib/admin-emails'
 
 export const dynamic = 'force-dynamic'
 
@@ -29,7 +28,7 @@ async function requireAdmin(): Promise<void> {
   } catch {
     unauthorized()
   }
-  if (!ADMIN_EMAILS.includes(auth.email)) {
+  if (!isAdminEmail(auth.email)) {
     forbidden()
   }
 }
