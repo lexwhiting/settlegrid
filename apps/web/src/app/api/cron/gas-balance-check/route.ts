@@ -20,11 +20,9 @@ import { verifyCronAuth } from '@/lib/cron-auth'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { sendEmail, gasWalletLowEmail } from '@/lib/email'
 import { readGasWalletBalanceEth, classifyGasBalance } from '@/lib/settlement/gas-wallet-monitor'
+import { getAdminAlertEmail } from '@/lib/admin-emails'
 
 export const maxDuration = 60
-
-// Alerts go to the founder's inbox by default; override with ADMIN_EMAIL in prod.
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL ?? 'lexwhiting@gmail.com'
 
 const NETWORK = 'eip155:8453' as const
 const NETWORK_LABEL = 'Base mainnet'
@@ -60,8 +58,14 @@ export async function GET(request: NextRequest) {
     const level = classifyGasBalance(balance.balanceEth, { warnEth: WARN_ETH, criticalEth: CRITICAL_ETH })
 
     if (level !== 'ok') {
-      const { subject, html } = gasWalletLowEmail(ADMIN_EMAIL, balance.balanceEth, NETWORK_LABEL)
-      await sendEmail({ to: ADMIN_EMAIL, subject, html })
+      // Alert recipient comes from configuration (ADMIN_EMAIL or ADMIN_EMAILS).
+      const to = getAdminAlertEmail()
+      if (to) {
+        const { subject, html } = gasWalletLowEmail(to, balance.balanceEth, NETWORK_LABEL)
+        await sendEmail({ to, subject, html })
+      } else {
+        logger.warn('cron.gas_balance.no_alert_recipient', {})
+      }
       logger[level === 'critical' ? 'error' : 'warn']('cron.gas_balance.low', {
         network: NETWORK,
         address: balance.address,

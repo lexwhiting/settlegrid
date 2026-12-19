@@ -9,8 +9,8 @@ import { writeAuditLog } from '@/lib/audit'
 import { safeRelativePath } from '@/lib/safe-redirect'
 import { isSystemPrincipal } from '@/lib/system-principal'
 import { ensureDeveloperSlug } from '@/lib/developer-slug'
+import { getAdminEmails } from '@/lib/admin-emails'
 
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 const INVITE_BONUS_OPS = 5000
 
 /**
@@ -85,7 +85,7 @@ async function processSignupInvite(refCode: string, newDeveloperId: string): Pro
 
 function notifyAdminsOfSignup(type: 'developer' | 'consumer', email: string, name: string | null) {
   const template = newSignupNotificationEmail(type, email, name, new Date().toISOString())
-  ADMIN_EMAILS.forEach((adminEmail) => {
+  getAdminEmails().forEach((adminEmail) => {
     sendEmail({ to: adminEmail, subject: template.subject, html: template.html }).catch((err) => {
       logger.error('auth.admin_notify_failed', { adminEmail, signupEmail: email, type }, err)
     })

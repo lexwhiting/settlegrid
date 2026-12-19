@@ -7,10 +7,9 @@ import { successResponse, errorResponse, internalErrorResponse } from '@/lib/api
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
 import { verifyBearerSecret } from '@/lib/webhook-secret'
+import { getAdminEmails } from '@/lib/admin-emails'
 
 export const maxDuration = 60
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 /**
  * POST /api/auth/signup-notify
@@ -91,10 +90,11 @@ export async function POST(request: NextRequest) {
       // been inserted yet depending on webhook timing)
     }
 
-    // Send notification to all admin emails
+    // Send notification to all admin emails (configured in ADMIN_EMAILS)
+    const adminEmails = getAdminEmails()
     const template = newSignupNotificationEmail(type, email, name, createdAt)
     const results = await Promise.all(
-      ADMIN_EMAILS.map((adminEmail) =>
+      adminEmails.map((adminEmail) =>
         sendEmail({
           to: adminEmail,
           subject: template.subject,
@@ -106,7 +106,7 @@ export async function POST(request: NextRequest) {
     const allSent = results.every(Boolean)
     logger.info('signup_notify.sent', { email, type, allSent })
 
-    return successResponse({ ok: true, notified: ADMIN_EMAILS.length })
+    return successResponse({ ok: true, notified: adminEmails.length })
   } catch (error) {
     return internalErrorResponse(error)
   }
