@@ -10,9 +10,9 @@ import { newReviewNotificationEmail, sendEmail } from '@/lib/email'
 import { getAppUrl } from '@/lib/env'
 import { logger } from '@/lib/logger'
 import { filterReviewContent } from '@/lib/content-filter'
+import { getAdminEmails } from '@/lib/admin-emails'
 
 export const maxDuration = 60
-
 
 const createReviewSchema = z.object({
   rating: z.number().int().min(1).max(5),
@@ -210,7 +210,7 @@ export async function POST(
           Number(ratingStats.avg) < LOW_RATING_THRESHOLD
         ) {
           const avgStr = Number(ratingStats.avg).toFixed(1)
-          const adminEmails = ['lexwhiting365@gmail.com']
+          const adminEmails = getAdminEmails()
           for (const adminEmail of adminEmails) {
             await sendEmail({
               to: adminEmail,

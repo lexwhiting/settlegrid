@@ -15,8 +15,9 @@
  *
  * A denylist fails OPEN: a new internal account not covered here silently
  * re-inflates metrics. The DOMAIN rule auto-covers future @settlegrid.ai /
- * @alerterra.com accounts (fail-closed); personal-gmail founder/seed accounts
- * and the system principal's third-party-domain email are listed explicitly below.
+ * @alerterra.com accounts (fail-closed); personal-domain founder/seed accounts
+ * come from configuration (INTERNAL_ACCOUNT_EMAILS) and the system principal's
+ * third-party-domain email is listed explicitly below.
  *
  * ⚠ `settlegrid.com` was REMOVED from the domain rule (③ deep-audit A-1): it is a
  * THIRD-PARTY domain we do NOT own (a live debt platform, "XoBot"), so trusting
@@ -31,17 +32,27 @@
 /** Org domains whose every address is internal (auto-covers future signups). */
 export const INTERNAL_EMAIL_DOMAINS = ['settlegrid.ai', 'alerterra.com'] as const
 
-/** Personal-domain / third-party-domain internal-seed accounts (must be explicit). */
-export const INTERNAL_DEVELOPER_EMAILS = [
-  'lexwhiting@gmail.com', // seed-data account (seed-dashboard-data.ts target)
-  'lexwhiting365@gmail.com', // admin (ecosystem-metrics ADMIN_EMAILS)
-  'lutherwhitingcollins@gmail.com', // founder
+/**
+ * Third-party-domain internal account that must be listed explicitly (the
+ * crawler system principal; see the note above). Not a personal address.
+ */
+export const INTERNAL_SYSTEM_EMAILS = [
   'system@settlegrid.com', // crawler system principal (legacy third-party-domain email — do NOT trust the DOMAIN)
 ] as const
 
-const INTERNAL_EMAIL_SET = new Set<string>(
-  INTERNAL_DEVELOPER_EMAILS.map((e) => e.toLowerCase()),
-)
+/**
+ * Personal-domain internal accounts (founder, admin, seed-data account) are
+ * configuration, not source: `INTERNAL_ACCOUNT_EMAILS`, a comma- or
+ * whitespace-separated list, kept in sync with `fleet_private.internal_emails`.
+ * Unset means only the domain rule and the system principal apply (this
+ * denylist fails open, as before: a missing entry re-inflates metrics).
+ */
+function internalEmailSet(): Set<string> {
+  const configured = (process.env.INTERNAL_ACCOUNT_EMAILS ?? '')
+    .split(/[\s,]+/)
+    .filter((e) => e.includes('@'))
+  return new Set<string>([...INTERNAL_SYSTEM_EMAILS, ...configured].map((e) => e.trim().toLowerCase()))
+}
 
 /**
  * True if `email` belongs to an internal/seed/system account and should be
@@ -51,7 +62,8 @@ const INTERNAL_EMAIL_SET = new Set<string>(
 export function isInternalEmail(email: string | null | undefined): boolean {
   if (!email) return false
   const e = email.trim().toLowerCase()
-  if (INTERNAL_EMAIL_SET.has(e)) return true
+  const listed = internalEmailSet()
+  if (listed.has(e)) return true
   const at = e.lastIndexOf('@')
   if (at === -1) return false
   const domain = e.slice(at + 1)
@@ -59,7 +71,7 @@ export function isInternalEmail(email: string | null | undefined): boolean {
   // deliver to the same inbox, so they are internal too.
   if (domain === 'gmail.com') {
     const plus = e.indexOf('+')
-    if (plus > 0 && plus < at && INTERNAL_EMAIL_SET.has(`${e.slice(0, plus)}@${domain}`)) return true
+    if (plus > 0 && plus < at && listed.has(`${e.slice(0, plus)}@${domain}`)) return true
   }
   return (INTERNAL_EMAIL_DOMAINS as readonly string[]).includes(domain)
 }

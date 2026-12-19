@@ -5,12 +5,12 @@ import { verifyCronAuth } from '@/lib/cron-auth'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { getRedis } from '@/lib/redis'
 import { sendEmail, baseEmailTemplate, escapeHtml, sanitizeSubject } from '@/lib/email'
+import { getAdminAlertEmail } from '@/lib/admin-emails'
 
 export const maxDuration = 60
 
 // ─── Constants ──────────────────────────────────────────────────────────────────
 
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL ?? 'lexwhiting365@gmail.com'
 const FETCH_TIMEOUT_MS = 10_000
 const USER_AGENT = 'SettleGrid-GitHubIssueMonitor/1.0 (https://settlegrid.ai)'
 
@@ -184,7 +184,12 @@ async function sendIssueAlertEmail(match: IssueMatch): Promise<void> {
     { preheader: `GitHub issue: ${match.title.slice(0, 60)}` }
   )
 
-  await sendEmail({ to: ADMIN_EMAIL, subject, html })
+  const to = getAdminAlertEmail()
+  if (!to) {
+    logger.warn('cron.monitor_github_issues.no_alert_recipient', {})
+    return
+  }
+  await sendEmail({ to, subject, html })
 }
 
 // ─── Route Handler ──────────────────────────────────────────────────────────────

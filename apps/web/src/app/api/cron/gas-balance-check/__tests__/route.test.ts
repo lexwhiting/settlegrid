@@ -40,6 +40,8 @@ function req(auth?: string): NextRequest {
 }
 
 beforeEach(() => {
+  // The alert recipient is configuration (lib/admin-emails.ts), not source.
+  vi.stubEnv('ADMIN_EMAIL', 'admin@example.com')
   vi.clearAllMocks()
   mockCheckRateLimit.mockResolvedValue({ success: true, limit: 1000, remaining: 999, reset: 0 })
   mockGetCronSecret.mockReturnValue('test-secret')
@@ -70,7 +72,7 @@ describe('gas-balance-check cron — alerting', () => {
     expect(body.level).toBe('warn')
     expect(body.alerted).toBe(true)
     expect(mockSendEmail).toHaveBeenCalledTimes(1)
-    expect(mockGasWalletLowEmail).toHaveBeenCalledWith('lexwhiting@gmail.com', '0.003', 'Base mainnet')
+    expect(mockGasWalletLowEmail).toHaveBeenCalledWith('admin@example.com', '0.003', 'Base mainnet')
   })
 
   it('emails when CRITICAL', async () => {

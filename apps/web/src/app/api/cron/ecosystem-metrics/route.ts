@@ -8,10 +8,9 @@ import { verifyCronAuth } from '@/lib/cron-auth'
 import { logger } from '@/lib/logger'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { sendEmail } from '@/lib/email'
+import { getAdminEmails } from '@/lib/admin-emails'
 
 export const maxDuration = 60
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 /** Percentage change threshold for alerting */
 const SIGNIFICANT_CHANGE_PCT = 10
@@ -152,7 +151,7 @@ async function sendSummaryIfSignificant(metrics: EcosystemMetrics): Promise<void
     </div>
   `
 
-  for (const adminEmail of ADMIN_EMAILS) {
+  for (const adminEmail of getAdminEmails()) {
     await sendEmail({
       to: adminEmail,
       subject: '[SettleGrid] Weekly Ecosystem Metrics',
