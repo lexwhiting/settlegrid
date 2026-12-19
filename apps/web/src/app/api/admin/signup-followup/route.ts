@@ -67,8 +67,7 @@ import {
   type SignupFollowupListResponse,
   type SignupFollowupRow,
 } from './helpers'
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
+import { isAdminEmail } from '@/lib/admin-emails'
 
 /** POST body schema. Validates at the boundary via Zod. */
 const PostBodySchema = z.object({
@@ -117,7 +116,7 @@ async function requireAdmin(request: NextRequest) {
       ),
     }
   }
-  if (!ADMIN_EMAILS.includes(auth.email)) {
+  if (!isAdminEmail(auth.email)) {
     return {
       ok: false as const,
       response: errorResponse('Forbidden. Admin access required.', 403, 'FORBIDDEN'),

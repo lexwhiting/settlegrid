@@ -50,7 +50,7 @@ vi.mock('@/lib/funnel-queries', () => ({
 
 import { GET } from '@/app/api/admin/funnel/route'
 
-const ADMIN_EMAIL = 'lexwhiting365@gmail.com'
+const ADMIN_EMAIL = 'admin@example.com'
 
 function makeRequest(): NextRequest {
   return new NextRequest('http://localhost:3005/api/admin/funnel', {
@@ -62,6 +62,8 @@ function makeRequest(): NextRequest {
 beforeEach(() => {
   mockCheckRateLimit.mockResolvedValue({ success: true, limit: 100, remaining: 99, reset: 0 })
   mockRequireDeveloper.mockResolvedValue({ id: 'dev-1', email: ADMIN_EMAIL })
+  // The admin allow-list is configuration (lib/admin-emails.ts), not source.
+  vi.stubEnv('ADMIN_EMAILS', ADMIN_EMAIL)
   mockRunFunnelQueries.mockResolvedValue(null)
 })
 

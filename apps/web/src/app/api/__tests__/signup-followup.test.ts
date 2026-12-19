@@ -77,7 +77,7 @@ import {
   isValidStatus,
 } from '../admin/signup-followup/helpers'
 
-const ADMIN_EMAIL = 'lexwhiting365@gmail.com'
+const ADMIN_EMAIL = 'admin@example.com'
 const VALID_DEV_UUID = '11111111-1111-1111-1111-111111111111'
 
 function makeGet(): NextRequest {
@@ -101,6 +101,8 @@ function makePost(body: unknown): NextRequest {
 beforeEach(() => {
   mockCheckRateLimit.mockResolvedValue({ success: true, limit: 100, remaining: 99, reset: 0 })
   mockRequireDeveloper.mockResolvedValue({ id: 'dev-1', email: ADMIN_EMAIL })
+  // The admin allow-list is configuration (lib/admin-emails.ts), not source.
+  vi.stubEnv('ADMIN_EMAILS', ADMIN_EMAIL)
   // Default: empty list for GET, found-developer for POST.
   mockDb.execute.mockResolvedValue([])
   mockDb.limit.mockResolvedValue([{ id: VALID_DEV_UUID }])

@@ -65,7 +65,7 @@ vi.mock('@/lib/logger', () => ({
 
 import { POST } from '@/app/api/admin/chargeback-watch/unpause/route'
 
-const ADMIN_EMAIL = 'lexwhiting365@gmail.com'
+const ADMIN_EMAIL = 'admin@example.com'
 
 function buildRequest(body: unknown): NextRequest {
   return new NextRequest(
@@ -83,6 +83,8 @@ describe('POST /api/admin/chargeback-watch/unpause', () => {
     vi.clearAllMocks()
     mockCheckRateLimit.mockResolvedValue({ success: true })
     mockRequireDeveloper.mockResolvedValue({ id: 'admin-1', email: ADMIN_EMAIL })
+    // The admin allow-list is configuration (lib/admin-emails.ts), not source.
+    vi.stubEnv('ADMIN_EMAILS', ADMIN_EMAIL)
     mockDb.select.mockReturnThis()
     mockDb.from.mockReturnThis()
     mockDb.where.mockReturnThis()

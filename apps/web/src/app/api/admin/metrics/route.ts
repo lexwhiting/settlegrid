@@ -14,10 +14,9 @@ import {
   getActiveTools,
   getTotalDevelopers,
 } from '@/lib/analytics'
+import { isAdminEmail } from '@/lib/admin-emails'
 
 export const maxDuration = 60
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 /**
  * GET /api/admin/metrics
@@ -42,7 +41,7 @@ export async function GET(request: NextRequest) {
     const userRl = await checkRateLimit(apiLimiter, `admin-metrics:uid:${auth.id}`)
     if (!userRl.success) return errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
 
-    if (!ADMIN_EMAILS.includes(auth.email)) {
+    if (!isAdminEmail(auth.email)) {
       return errorResponse('Forbidden.', 403, 'FORBIDDEN')
     }
 
