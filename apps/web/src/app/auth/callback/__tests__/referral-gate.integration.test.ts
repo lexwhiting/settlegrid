@@ -1,21 +1,89 @@
 /**
  * #153 evidence: the sg_ref referral is applied by /auth/callback ONLY after a
  * successful Supabase code exchange, and only for a newly created developer.
- * Runs the real GET handler against real Postgres (pglite, schema pushed from
- * lib/db/schema), so the referral's database effects (signup_invites row, both
- * bonus balances, referred_by) are observed, not mocked. Only the Supabase
- * client (no network), email, logger and audit writer are faked.
+ * Runs the real GET handler against real Postgres (pglite), so the referral's
+ * database effects (signup_invites row, both bonus balances, referred_by) are
+ * observed, not mocked. Only the Supabase client (no network), email, logger
+ * and audit writer are faked.
+ *
+ * Schema: a test-only CREATE TABLE fixture (no drizzle-kit, no migrations) of
+ * the three tables the callback touches. Every column of developers and
+ * consumers is listed because drizzle's INSERT names all of a table's columns;
+ * it mirrors lib/db/schema.ts (column names, types, NOT NULL, defaults, the
+ * unique invite_code and the unique invitee index the idempotency relies on).
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
-import { createRequire } from 'node:module'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { eq } from 'drizzle-orm'
 import { NextRequest } from 'next/server'
 
-// drizzle-kit/api's ESM build is broken under vitest; load the CJS build
-// (in-process, in-memory only; same harness as the other pglite tests).
-const { pushSchema } = createRequire(import.meta.url)('drizzle-kit/api') as typeof import('drizzle-kit/api')
+const BOOTSTRAP_SQL = `
+CREATE TABLE "developers" (
+  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "email" text NOT NULL UNIQUE,
+  "name" text,
+  "slug" text UNIQUE,
+  "supabase_user_id" text UNIQUE,
+  "password_hash" text,
+  "tier" text NOT NULL DEFAULT 'standard',
+  "stripe_connect_id" text,
+  "stripe_connect_status" text NOT NULL DEFAULT 'not_started',
+  "stripe_customer_id" text,
+  "stripe_subscription_id" text,
+  "balance_cents" integer NOT NULL DEFAULT 0,
+  "payout_schedule" text NOT NULL DEFAULT 'monthly',
+  "payout_minimum_cents" integer NOT NULL DEFAULT 2500,
+  "notification_preferences" jsonb NOT NULL DEFAULT '{}',
+  "notification_webhooks" jsonb NOT NULL DEFAULT '{}',
+  "log_retention_days" integer NOT NULL DEFAULT 90,
+  "webhook_log_retention_days" integer NOT NULL DEFAULT 7,
+  "audit_log_retention_days" integer NOT NULL DEFAULT 90,
+  "public_profile" boolean NOT NULL DEFAULT false,
+  "public_bio" text,
+  "avatar_url" text,
+  "invite_code" text UNIQUE,
+  "referred_by_developer_id" uuid,
+  "bonus_ops_balance" integer NOT NULL DEFAULT 0,
+  "is_founding_member" boolean NOT NULL DEFAULT false,
+  "founding_member_at" timestamp with time zone,
+  "onboarding_paused" boolean NOT NULL DEFAULT false,
+  "onboarding_paused_at" timestamp with time zone,
+  "onboarding_paused_reason" text,
+  "payout_schedule_synced_at" timestamp with time zone,
+  "payout_schedule_weekday" text,
+  "payout_schedule_month_day" integer,
+  "created_at" timestamp with time zone NOT NULL DEFAULT now(),
+  "updated_at" timestamp with time zone NOT NULL DEFAULT now()
+);
+CREATE TABLE "consumers" (
+  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "email" text NOT NULL UNIQUE,
+  "supabase_user_id" text UNIQUE,
+  "password_hash" text,
+  "stripe_customer_id" text,
+  "default_payment_method_id" text,
+  "referral_code" text UNIQUE,
+  "referred_by_consumer_id" uuid,
+  "global_balance_cents" integer NOT NULL DEFAULT 0,
+  "academic_granted_at" timestamp with time zone,
+  "auto_refill_pack_id" text,
+  "auto_refill_trigger_cents" integer,
+  "newsletter_subscribed" boolean NOT NULL DEFAULT true,
+  "newsletter_frequency" text NOT NULL DEFAULT 'weekly',
+  "created_at" timestamp with time zone NOT NULL DEFAULT now()
+);
+CREATE TABLE "signup_invites" (
+  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "inviter_id" uuid NOT NULL REFERENCES "developers"("id") ON DELETE CASCADE,
+  "invitee_id" uuid NOT NULL REFERENCES "developers"("id") ON DELETE CASCADE,
+  "bonus_ops" integer NOT NULL DEFAULT 5000,
+  "inviter_credited" boolean NOT NULL DEFAULT false,
+  "invitee_credited" boolean NOT NULL DEFAULT false,
+  "created_at" timestamp with time zone NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX "signup_invites_invitee_unique_idx" ON "signup_invites" ("invitee_id");
+`
 
 const holder = vi.hoisted(() => ({ db: null as unknown as ReturnType<typeof drizzle> }))
 const exchange = vi.hoisted(() => ({
@@ -69,9 +137,8 @@ const NEW_AUTH_ID = 'auth-user-new-1'
 beforeAll(async () => {
   pg = new PGlite()
   await pg.waitReady
+  await pg.exec(BOOTSTRAP_SQL)
   db = drizzle(pg, { schema })
-  const res = await pushSchema(schema as Record<string, unknown>, db as never)
-  await res.apply()
   holder.db = db
 }, 60_000)
 
@@ -114,6 +181,12 @@ async function referralState() {
     .from(schema.developers)
     .where(eq(schema.developers.email, NEW_EMAIL))
   return { invites, referrerBonus: referrer?.bonus, invitee }
+}
+
+const NEW_USER = { id: NEW_AUTH_ID, email: NEW_EMAIL, user_metadata: {}, app_metadata: { provider: 'github' } }
+
+async function inviteCount(): Promise<number> {
+  return (await db.select().from(schema.signupInvites)).length
 }
 
 describe('/auth/callback applies sg_ref only after a successful code exchange', () => {
@@ -181,5 +254,45 @@ describe('/auth/callback applies sg_ref only after a successful code exchange', 
     expect(s.invites).toHaveLength(0)
     expect(s.referrerBonus).toBe(0)
     expect(s.invitee!.bonus).toBe(0)
+  })
+
+  it('existing developer (same auth identity) with a valid sg_ref: no referral, no bonus', async () => {
+    await db.insert(schema.developers).values({ email: NEW_EMAIL, supabaseUserId: NEW_AUTH_ID, updatedAt: new Date() })
+    exchange.result = { data: { user: NEW_USER }, error: null }
+    const res = await GET(callback('?code=good-code'))
+    await settle()
+    expect(res.headers.get('location')).toBe('http://localhost/dashboard')
+    const s = await referralState()
+    expect(s.invites).toHaveLength(0)
+    expect(s.referrerBonus).toBe(0)
+    expect(s.invitee!.bonus).toBe(0)
+    expect(s.invitee!.referredBy).toBeNull()
+  })
+
+  it('existing developer matched by email (account relink) with a valid sg_ref: no referral, no bonus', async () => {
+    await db.insert(schema.developers).values({ email: NEW_EMAIL, updatedAt: new Date() })
+    exchange.result = { data: { user: NEW_USER }, error: null }
+    await GET(callback('?code=good-code'))
+    await settle()
+    const s = await referralState()
+    expect(s.invites).toHaveLength(0)
+    expect(s.referrerBonus).toBe(0)
+    expect(s.invitee!.bonus).toBe(0)
+    expect(s.invitee!.referredBy).toBeNull()
+  })
+
+  it('repeated successful callbacks for the same identity: one invite, one bonus per participant', async () => {
+    exchange.result = { data: { user: NEW_USER }, error: null }
+    await GET(callback('?code=good-code-1'))
+    await settle()
+    await GET(callback('?code=good-code-2'))
+    await settle()
+    await GET(callback('?code=good-code-3'))
+    await settle()
+    expect(await inviteCount()).toBe(1)
+    const s = await referralState()
+    expect(s.referrerBonus).toBe(5000)
+    expect(s.invitee!.bonus).toBe(5000)
+    expect(s.invitee!.referredBy).toBe(REFERRER)
   })
 })
