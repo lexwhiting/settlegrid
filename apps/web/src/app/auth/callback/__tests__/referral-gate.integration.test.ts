@@ -6,6 +6,14 @@
  * observed, not mocked. Only the Supabase client (no network), email, logger
  * and audit writer are faked.
  *
+ * Synchronization: the callback starts processSignupInvite without awaiting it.
+ * Instead of waiting a fixed time, every statement sent to pglite is recorded
+ * and every query or transaction is counted while in flight. drain() returns
+ * only when nothing is in flight (checked across a macrotask, so continuations
+ * that would start the next query have run). Whether referral processing was
+ * scheduled at all is read from the recorded SQL: it always begins with the
+ * lookup `"invite_code" = $1`, and each run ends in exactly one terminal log.
+ *
  * Schema: a test-only CREATE TABLE fixture (no drizzle-kit, no migrations) of
  * the three tables the callback touches. Every column of developers and
  * consumers is listed because drizzle's INSERT names all of a table's columns;
@@ -124,6 +132,7 @@ vi.mock('@/lib/email', () => ({
 vi.mock('@/lib/audit', () => ({ writeAuditLog: vi.fn().mockResolvedValue(undefined) }))
 
 import { GET } from '@/app/auth/callback/route'
+import { logger } from '@/lib/logger'
 import * as schema from '@/lib/db/schema'
 
 let pg: PGlite
@@ -134,19 +143,72 @@ const REF_CODE = 'inv_0123456789abcdef01234567'
 const NEW_EMAIL = 'new.dev@example.com'
 const NEW_AUTH_ID = 'auth-user-new-1'
 
+// ── pass-through tracking of every pglite call (see header) ──────────────────
+const sqlLog: string[] = []
+let inflight = 0
+function track<T>(p: Promise<T>): Promise<T> {
+  inflight += 1
+  return p.finally(() => {
+    inflight -= 1
+  })
+}
+function instrument(client: PGlite): void {
+  const query = client.query.bind(client)
+  client.query = ((sql: string, ...rest: unknown[]) => {
+    sqlLog.push(sql)
+    return track((query as (...a: unknown[]) => Promise<unknown>)(sql, ...rest))
+  }) as typeof client.query
+  const transaction = client.transaction.bind(client)
+  client.transaction = ((cb: (tx: Parameters<Parameters<PGlite['transaction']>[0]>[0]) => Promise<unknown>) =>
+    track(
+      transaction(async (tx) => {
+        const txQuery = tx.query.bind(tx)
+        tx.query = ((sql: string, ...rest: unknown[]) => {
+          sqlLog.push(sql)
+          return (txQuery as (...a: unknown[]) => Promise<unknown>)(sql, ...rest)
+        }) as typeof tx.query
+        return cb(tx)
+      }),
+    )) as typeof client.transaction
+}
+
+const nextMacrotask = () => new Promise<void>((r) => setImmediate(r))
+
+/** Resolves once no pglite query or transaction is in flight. Not a timer. */
+async function drain(): Promise<void> {
+  for (let i = 0; i < 10_000; i++) {
+    await nextMacrotask()
+    if (inflight === 0) {
+      await nextMacrotask()
+      if (inflight === 0) return
+    }
+  }
+  throw new Error(`pglite work still in flight (${inflight})`)
+}
+
+/** Number of times referral processing started (its first statement). */
+const referralLookups = () => sqlLog.filter((q) => /"invite_code" = \$1/.test(q)).length
+/** Statements that touched the invites table. */
+const inviteStatements = () => sqlLog.filter((q) => /signup_invites/.test(q)).length
+const infoEvents = (msg: string) => vi.mocked(logger.info).mock.calls.filter((c) => c[0] === msg).length
+const warnEvents = (msg: string) => vi.mocked(logger.warn).mock.calls.filter((c) => c[0] === msg).length
+
 beforeAll(async () => {
   pg = new PGlite()
   await pg.waitReady
   await pg.exec(BOOTSTRAP_SQL)
+  instrument(pg)
   db = drizzle(pg, { schema })
   holder.db = db
 }, 60_000)
 
 afterAll(async () => {
+  await drain()
   await pg?.close()
 })
 
 beforeEach(async () => {
+  await drain()
   vi.clearAllMocks()
   exchange.result = null
   exchange.calls = 0
@@ -157,17 +219,13 @@ beforeEach(async () => {
     inviteCode: REF_CODE,
     updatedAt: new Date(),
   })
+  sqlLog.length = 0
 })
 
 function callback(query: string, ref: string | null = REF_CODE): NextRequest {
   const headers: Record<string, string> = {}
   if (ref) headers.cookie = `sg_ref=${ref}`
   return new NextRequest(`http://localhost/auth/callback${query}`, { headers })
-}
-
-async function settle(): Promise<void> {
-  // processSignupInvite is fire-and-forget; let its queries and transaction finish.
-  for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 10))
 }
 
 async function referralState() {
@@ -192,9 +250,11 @@ async function inviteCount(): Promise<number> {
 describe('/auth/callback applies sg_ref only after a successful code exchange', () => {
   it('missing code: redirects to login, no exchange, referral not applied', async () => {
     const res = await GET(callback(''))
-    await settle()
+    await drain()
     expect(res.headers.get('location')).toBe('http://localhost/login?error=missing_code')
     expect(exchange.calls).toBe(0)
+    expect(referralLookups()).toBe(0)
+    expect(inviteStatements()).toBe(0)
     const s = await referralState()
     expect(s.invites).toHaveLength(0)
     expect(s.referrerBonus).toBe(0)
@@ -204,9 +264,11 @@ describe('/auth/callback applies sg_ref only after a successful code exchange', 
   it('exchange returns an error: redirects to login, referral not applied, no developer created', async () => {
     exchange.result = { data: { user: null }, error: { message: 'invalid grant' } }
     const res = await GET(callback('?code=bad-code'))
-    await settle()
+    await drain()
     expect(exchange.calls).toBe(1)
     expect(res.headers.get('location')).toBe('http://localhost/login?error=auth_failed')
+    expect(referralLookups()).toBe(0)
+    expect(inviteStatements()).toBe(0)
     const s = await referralState()
     expect(s.invites).toHaveLength(0)
     expect(s.referrerBonus).toBe(0)
@@ -216,8 +278,10 @@ describe('/auth/callback applies sg_ref only after a successful code exchange', 
   it('exchange returns no user (and no error): redirects to login, referral not applied', async () => {
     exchange.result = { data: { user: null }, error: null }
     const res = await GET(callback('?code=no-user'))
-    await settle()
+    await drain()
     expect(res.headers.get('location')).toBe('http://localhost/login?error=auth_failed')
+    expect(referralLookups()).toBe(0)
+    expect(inviteStatements()).toBe(0)
     const s = await referralState()
     expect(s.invites).toHaveLength(0)
     expect(s.referrerBonus).toBe(0)
@@ -230,8 +294,10 @@ describe('/auth/callback applies sg_ref only after a successful code exchange', 
       error: null,
     }
     const res = await GET(callback('?code=good-code'))
-    await settle()
+    await drain()
     expect(res.headers.get('location')).toBe('http://localhost/dashboard')
+    expect(referralLookups()).toBe(1)
+    expect(infoEvents('invite.processed')).toBe(1)
     const s = await referralState()
     expect(s.invitee).toBeDefined()
     expect(s.invites).toHaveLength(1)
@@ -248,7 +314,10 @@ describe('/auth/callback applies sg_ref only after a successful code exchange', 
       error: null,
     }
     await GET(callback('?code=good-code', 'inv_ffffffffffffffffffffffff'))
-    await settle()
+    await drain()
+    expect(referralLookups()).toBe(1)
+    expect(warnEvents('invite.invalid_code')).toBe(1)
+    expect(inviteStatements()).toBe(0)
     const s = await referralState()
     expect(s.invitee).toBeDefined()
     expect(s.invites).toHaveLength(0)
@@ -260,8 +329,10 @@ describe('/auth/callback applies sg_ref only after a successful code exchange', 
     await db.insert(schema.developers).values({ email: NEW_EMAIL, supabaseUserId: NEW_AUTH_ID, updatedAt: new Date() })
     exchange.result = { data: { user: NEW_USER }, error: null }
     const res = await GET(callback('?code=good-code'))
-    await settle()
+    await drain()
     expect(res.headers.get('location')).toBe('http://localhost/dashboard')
+    expect(referralLookups()).toBe(0)
+    expect(inviteStatements()).toBe(0)
     const s = await referralState()
     expect(s.invites).toHaveLength(0)
     expect(s.referrerBonus).toBe(0)
@@ -273,7 +344,9 @@ describe('/auth/callback applies sg_ref only after a successful code exchange', 
     await db.insert(schema.developers).values({ email: NEW_EMAIL, updatedAt: new Date() })
     exchange.result = { data: { user: NEW_USER }, error: null }
     await GET(callback('?code=good-code'))
-    await settle()
+    await drain()
+    expect(referralLookups()).toBe(0)
+    expect(inviteStatements()).toBe(0)
     const s = await referralState()
     expect(s.invites).toHaveLength(0)
     expect(s.referrerBonus).toBe(0)
@@ -284,11 +357,14 @@ describe('/auth/callback applies sg_ref only after a successful code exchange', 
   it('repeated successful callbacks for the same identity: one invite, one bonus per participant', async () => {
     exchange.result = { data: { user: NEW_USER }, error: null }
     await GET(callback('?code=good-code-1'))
-    await settle()
+    await drain()
     await GET(callback('?code=good-code-2'))
-    await settle()
+    await drain()
     await GET(callback('?code=good-code-3'))
-    await settle()
+    await drain()
+    // Only the first callback creates the developer, so processing is scheduled once.
+    expect(referralLookups()).toBe(1)
+    expect(infoEvents('invite.processed')).toBe(1)
     expect(await inviteCount()).toBe(1)
     const s = await referralState()
     expect(s.referrerBonus).toBe(5000)
