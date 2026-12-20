@@ -78,17 +78,21 @@ export default function RegisterPage() {
   const [loading, setLoading] = useState(false)
   const [success, setSuccess] = useState(false)
   const [referralCode, setReferralCode] = useState<string | null>(null)
-  // Producer-audit #9 — referral code from URL, persisted through OAuth
-  // redirect. SameSite=Strict prevents an attacker from cross-posting a
-  // victim to /register with a hidden ref param to harvest the signup
-  // bonus (CSRF-style fraud). Strict is fine here: OAuth redirects are
-  // top-level navigations within our own origin, which Strict allows.
+  // Producer-audit #9 — referral code from URL, persisted through the OAuth
+  // redirect and the email-confirmation link to /auth/callback.
+  // SameSite=Lax, not Strict: the request to /auth/callback arrives from
+  // another site (the provider's consent page, or a mail client's
+  // confirmation link), and browsers withhold Strict cookies on such
+  // navigations, which silently dropped the referral. Lax is still sent on
+  // those top-level GET navigations but not on cross-site POSTs or
+  // subresource requests. SameSite does not govern setting the cookie: any
+  // link to /register?ref=… sets it, whatever the flag.
   // Secure is added so the cookie only travels over HTTPS.
   useEffect(() => {
     const ref = searchParams.get('ref')
     if (ref && /^inv_[0-9a-f]{24}$/.test(ref)) {
       setReferralCode(ref)
-      const cookieFlags = ['path=/', 'max-age=3600', 'SameSite=Strict']
+      const cookieFlags = ['path=/', 'max-age=3600', 'SameSite=Lax']
       if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
         cookieFlags.push('Secure')
       }
