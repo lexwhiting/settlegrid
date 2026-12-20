@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { isInternalEmail } from '../internal-accounts'
+import { isInternalEmail, internalAccountsConfigured, InternalAccountsNotConfiguredError } from '../internal-accounts'
 
 // Personal-domain internal accounts are configuration (INTERNAL_ACCOUNT_EMAILS),
 // not source. These fixtures stand in for the real list.
@@ -30,6 +30,9 @@ describe('isInternalEmail', () => {
     expect(isInternalEmail('founder-fixture+sgdev@example.com')).toBe(false)
     expect(isInternalEmail('founder-fixture@gmail.com.evil.test')).toBe(false)
     expect(isInternalEmail('xfounder-fixture@gmail.com')).toBe(false)
+    // Gmail '+' parsing boundaries: an unlisted base with an alias, and a leading '+'.
+    expect(isInternalEmail('founder-fixturex+sgdev@gmail.com')).toBe(false)
+    expect(isInternalEmail('+founder-fixture@gmail.com')).toBe(false)
     expect(isInternalEmail('someone@settlegrid.com')).toBe(false)
     expect(isInternalEmail(null)).toBe(false)
   })
@@ -42,12 +45,22 @@ describe('isInternalEmail', () => {
     expect(isInternalEmail('founder-fixture@gmail.com')).toBe(false)
   })
 
-  it('unset: only the domain rule and the system principal apply (fails open, as before)', () => {
-    vi.stubEnv('INTERNAL_ACCOUNT_EMAILS', '')
-    expect(isInternalEmail('founder-fixture@gmail.com')).toBe(false)
-    expect(isInternalEmail('founder-fixture+e2e@gmail.com')).toBe(false)
-    expect(isInternalEmail('system@settlegrid.com')).toBe(true)
-    expect(isInternalEmail('ops@settlegrid.ai')).toBe(true)
+  it('fails closed when INTERNAL_ACCOUNT_EMAILS is unset, empty or whitespace-only', () => {
+    for (const value of ['', '   ', ' , \n ']) {
+      vi.stubEnv('INTERNAL_ACCOUNT_EMAILS', value)
+      expect(internalAccountsConfigured()).toBe(false)
+      // Never silently classify: even the domain rule and null input throw.
+      expect(() => isInternalEmail('founder-fixture@gmail.com')).toThrow(InternalAccountsNotConfiguredError)
+      expect(() => isInternalEmail('ops@settlegrid.ai')).toThrow(InternalAccountsNotConfiguredError)
+      expect(() => isInternalEmail(null)).toThrow(InternalAccountsNotConfiguredError)
+    }
+    vi.stubEnv('INTERNAL_ACCOUNT_EMAILS', undefined as unknown as string)
+    expect(internalAccountsConfigured()).toBe(false)
+    expect(() => isInternalEmail('someone@example.com')).toThrow(InternalAccountsNotConfiguredError)
+  })
+
+  it('reports configured once the list is set', () => {
+    expect(internalAccountsConfigured()).toBe(true)
   })
 
   it('the system principal stays internal by exact address, never by its domain', () => {

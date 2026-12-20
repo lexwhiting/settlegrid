@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server'
 import { db } from '@/lib/db'
 import { tools, developers } from '@/lib/db/schema'
 import { eq, sql } from 'drizzle-orm'
-import { isInternalEmail } from '@/lib/internal-accounts'
+import { isInternalEmail, internalAccountsConfigured } from '@/lib/internal-accounts'
 import { successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
 import { verifyCronAuth } from '@/lib/cron-auth'
 import { logger } from '@/lib/logger'
@@ -179,6 +179,13 @@ export async function GET(request: NextRequest) {
     }
     if (auth === 'unauthorized') {
       return errorResponse('Unauthorized', 401, 'UNAUTHORIZED')
+    }
+
+    // Fail closed: without the internal-account list, the "external" counts
+    // would silently include the founder, admin and seed accounts.
+    if (!internalAccountsConfigured()) {
+      logger.error('cron.ecosystem_metrics.internal_accounts_unconfigured', {})
+      return errorResponse('INTERNAL_ACCOUNT_EMAILS not configured', 500, 'CONFIG_ERROR')
     }
 
     logger.info('cron.ecosystem_metrics.start')

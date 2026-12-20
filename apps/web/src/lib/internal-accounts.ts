@@ -44,25 +44,47 @@ export const INTERNAL_SYSTEM_EMAILS = [
  * Personal-domain internal accounts (founder, admin, seed-data account) are
  * configuration, not source: `INTERNAL_ACCOUNT_EMAILS`, a comma- or
  * whitespace-separated list, kept in sync with `fleet_private.internal_emails`.
- * Unset means only the domain rule and the system principal apply (this
- * denylist fails open, as before: a missing entry re-inflates metrics).
+ *
+ * FAILS CLOSED: these exclusions used to be source constants, so a missing or
+ * blank variable must not silently count those accounts as external users.
+ * `isInternalEmail` throws `InternalAccountsNotConfiguredError` in that case,
+ * and metric jobs check `internalAccountsConfigured()` first and fail the run.
  */
-function internalEmailSet(): Set<string> {
-  const configured = (process.env.INTERNAL_ACCOUNT_EMAILS ?? '')
+export class InternalAccountsNotConfiguredError extends Error {
+  constructor() {
+    super('INTERNAL_ACCOUNT_EMAILS is not configured; refusing to classify accounts as external')
+    this.name = 'InternalAccountsNotConfiguredError'
+  }
+}
+
+function configuredInternalEmails(): string[] {
+  return (process.env.INTERNAL_ACCOUNT_EMAILS ?? '')
     .split(/[\s,]+/)
+    .map((e) => e.trim().toLowerCase())
     .filter((e) => e.includes('@'))
-  return new Set<string>([...INTERNAL_SYSTEM_EMAILS, ...configured].map((e) => e.trim().toLowerCase()))
+}
+
+/** True when the personal-domain internal-account list is configured (non-empty). */
+export function internalAccountsConfigured(): boolean {
+  return configuredInternalEmails().length > 0
+}
+
+function internalEmailSet(): Set<string> {
+  const configured = configuredInternalEmails()
+  if (configured.length === 0) throw new InternalAccountsNotConfiguredError()
+  return new Set<string>([...INTERNAL_SYSTEM_EMAILS.map((e) => e.toLowerCase()), ...configured])
 }
 
 /**
  * True if `email` belongs to an internal/seed/system account and should be
  * excluded from traction metrics. Matches the explicit list OR an internal
  * org domain. Null/blank/malformed → false (treated as external, fail-visible).
+ * Throws InternalAccountsNotConfiguredError when INTERNAL_ACCOUNT_EMAILS is unset.
  */
 export function isInternalEmail(email: string | null | undefined): boolean {
+  const listed = internalEmailSet() // throws when unconfigured (fail closed), before any input shortcut
   if (!email) return false
   const e = email.trim().toLowerCase()
-  const listed = internalEmailSet()
   if (listed.has(e)) return true
   const at = e.lastIndexOf('@')
   if (at === -1) return false
