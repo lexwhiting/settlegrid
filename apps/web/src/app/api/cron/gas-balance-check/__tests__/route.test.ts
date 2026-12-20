@@ -32,6 +32,7 @@ vi.mock('@/lib/settlement/gas-wallet-monitor', async (importOriginal) => {
 })
 
 import { GET } from '../route'
+import { logger } from '@/lib/logger'
 
 function req(auth?: string): NextRequest {
   const headers: Record<string, string> = {}
@@ -45,7 +46,8 @@ beforeEach(() => {
   vi.clearAllMocks()
   mockCheckRateLimit.mockResolvedValue({ success: true, limit: 1000, remaining: 999, reset: 0 })
   mockGetCronSecret.mockReturnValue('test-secret')
-  mockSendEmail.mockResolvedValue(undefined)
+  // sendEmail resolves true when the email was accepted (lib/email.ts).
+  mockSendEmail.mockResolvedValue(true)
   mockGasWalletLowEmail.mockReturnValue({ subject: 'low', html: '<p>low</p>' })
 })
 
@@ -99,5 +101,43 @@ describe('gas-balance-check cron — alerting', () => {
     const body = await res.json()
     expect(body.checked).toBe(false)
     expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+})
+
+describe('gas-balance-check cron — alert recipient from configuration', () => {
+  it('falls back to the first ADMIN_EMAILS entry when ADMIN_EMAIL is unset', async () => {
+    vi.stubEnv('ADMIN_EMAIL', '')
+    vi.stubEnv('ADMIN_EMAILS', 'ops@example.com, other@example.com')
+    mockReadBalance.mockResolvedValue({ address: '0xabc', balanceWei: 1n, balanceEth: '0.003' })
+    const res = await GET(req('Bearer test-secret'))
+    const body = await res.json()
+    expect(body.level).toBe('warn')
+    expect(body.alerted).toBe(true)
+    expect(mockSendEmail).toHaveBeenCalledTimes(1)
+    expect(mockGasWalletLowEmail).toHaveBeenCalledWith('ops@example.com', '0.003', 'Base mainnet')
+  })
+
+  it('with no recipient configured: no email, alerted is false, the skip is logged', async () => {
+    vi.stubEnv('ADMIN_EMAIL', '')
+    vi.stubEnv('ADMIN_EMAILS', '')
+    mockReadBalance.mockResolvedValue({ address: '0xabc', balanceWei: 1n, balanceEth: '0.0005' })
+    const res = await GET(req('Bearer test-secret'))
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.level).toBe('critical')
+    expect(body.alerted).toBe(false)
+    expect(mockSendEmail).not.toHaveBeenCalled()
+    expect(mockGasWalletLowEmail).not.toHaveBeenCalled()
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledWith('cron.gas_balance.no_alert_recipient', {})
+  })
+
+  it('when the email send fails: alerted is false', async () => {
+    mockSendEmail.mockResolvedValue(false)
+    mockReadBalance.mockResolvedValue({ address: '0xabc', balanceWei: 1n, balanceEth: '0.003' })
+    const res = await GET(req('Bearer test-secret'))
+    const body = await res.json()
+    expect(body.level).toBe('warn')
+    expect(mockSendEmail).toHaveBeenCalledTimes(1)
+    expect(body.alerted).toBe(false)
   })
 })

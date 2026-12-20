@@ -57,12 +57,15 @@ export async function GET(request: NextRequest) {
 
     const level = classifyGasBalance(balance.balanceEth, { warnEth: WARN_ETH, criticalEth: CRITICAL_ETH })
 
+    // `alerted` reports whether an alert email actually went out, not only
+    // whether the balance crossed a threshold.
+    let alerted = false
     if (level !== 'ok') {
       // Alert recipient comes from configuration (ADMIN_EMAIL or ADMIN_EMAILS).
       const to = getAdminAlertEmail()
       if (to) {
         const { subject, html } = gasWalletLowEmail(to, balance.balanceEth, NETWORK_LABEL)
-        await sendEmail({ to, subject, html })
+        alerted = (await sendEmail({ to, subject, html })) === true
       } else {
         logger.warn('cron.gas_balance.no_alert_recipient', {})
       }
@@ -85,7 +88,7 @@ export async function GET(request: NextRequest) {
       balanceEth: balance.balanceEth,
       level,
       thresholds: { warnEth: WARN_ETH, criticalEth: CRITICAL_ETH },
-      alerted: level !== 'ok',
+      alerted,
     })
   } catch (error) {
     logger.error('cron.gas_balance.error', {}, error)
