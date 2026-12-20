@@ -4,10 +4,9 @@ import { parseBody, successResponse, errorResponse, internalErrorResponse } from
 import { createRateLimiter, checkRateLimit } from '@/lib/rate-limit'
 import { sendEmail } from '@/lib/email'
 import { logger } from '@/lib/logger'
+import { getAdminEmails } from '@/lib/admin-emails'
 
 export const maxDuration = 30
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 /** 1 request per email per 30 days */
 const stickerLimiter = createRateLimiter(1, '720 h')
@@ -123,7 +122,7 @@ export async function POST(request: NextRequest) {
     `
 
     // Fire-and-forget — don't block the response
-    for (const adminEmail of ADMIN_EMAILS) {
+    for (const adminEmail of getAdminEmails()) {
       sendEmail({
         to: adminEmail,
         subject: `[SettleGrid] Sticker Request: ${body.name}`,

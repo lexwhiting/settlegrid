@@ -8,12 +8,11 @@ import { parseBody, successResponse, errorResponse, internalErrorResponse } from
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { sendEmail } from '@/lib/email'
 import { logger } from '@/lib/logger'
+import { getAdminEmails } from '@/lib/admin-emails'
 
 export const maxDuration = 60
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 const reportSchema = z.object({
   reason: z
@@ -76,7 +75,7 @@ export async function POST(
     const escapedToolName = escapeHtml(tool.name)
     const escapedEmail = escapeHtml(auth.email)
 
-    for (const adminEmail of ADMIN_EMAILS) {
+    for (const adminEmail of getAdminEmails()) {
       sendEmail({
         to: adminEmail,
         subject: `[SettleGrid] Tool Reported: ${tool.name}`,

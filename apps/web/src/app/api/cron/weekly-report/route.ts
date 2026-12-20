@@ -10,12 +10,11 @@ import { sendEmail, baseEmailTemplate, escapeHtml, sanitizeSubject, dataRow, div
 import { isSuppressed, listUnsubscribeHeaders } from '@/lib/email-suppression'
 import { hasFeature } from '@/lib/tier-config'
 import { getRedis } from '@/lib/redis'
+import { getAdminAlertEmail } from '@/lib/admin-emails'
 
 export const maxDuration = 120
 
 // ─── Constants ──────────────────────────────────────────────────────────────────
-
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL ?? 'lexwhiting365@gmail.com'
 
 // ─── Types ──────────────────────────────────────────────────────────────────────
 
@@ -130,7 +129,9 @@ ${categoryHtml}
     { preheader: `Active tools: ${report.totalActiveTools} | Real revenue: ${formatCents(report.realRevenueCentsThisWeek)} | Real invocations: ${report.realInvocationsThisWeek.toLocaleString()}` }
   )
 
-  await sendEmail({ to: ADMIN_EMAIL, subject, html })
+  const to = getAdminAlertEmail()
+  if (!to) throw new Error('no alert recipient configured (ADMIN_EMAIL / ADMIN_EMAILS)')
+  await sendEmail({ to, subject, html })
 }
 
 // ─── Enhanced Report Types (Scale+) ──────────────────────────────────────────
@@ -665,7 +666,7 @@ export async function GET(request: NextRequest) {
     // Send report email
     try {
       await sendReportEmail(report)
-      logger.info('cron.weekly_report.email_sent', { to: ADMIN_EMAIL })
+      logger.info('cron.weekly_report.email_sent', {})
     } catch (emailErr) {
       logger.error('cron.weekly_report.email_failed', {}, emailErr)
     }
@@ -753,7 +754,9 @@ View Tool Page
           )
 
           try {
-            await sendEmail({ to: ADMIN_EMAIL, subject: totwSubject, html: totwHtml })
+            const totwTo = getAdminAlertEmail()
+            if (!totwTo) throw new Error('no alert recipient configured (ADMIN_EMAIL / ADMIN_EMAILS)')
+            await sendEmail({ to: totwTo, subject: totwSubject, html: totwHtml })
             logger.info('cron.weekly_report.totw_email_sent')
           } catch (totwErr) {
             logger.error('cron.weekly_report.totw_email_failed', {}, totwErr)

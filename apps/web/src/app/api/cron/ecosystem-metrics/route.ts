@@ -2,16 +2,15 @@ import { NextRequest } from 'next/server'
 import { db } from '@/lib/db'
 import { tools, developers } from '@/lib/db/schema'
 import { eq, sql } from 'drizzle-orm'
-import { isInternalEmail } from '@/lib/internal-accounts'
+import { isInternalEmail, internalAccountsConfigured } from '@/lib/internal-accounts'
 import { successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
 import { verifyCronAuth } from '@/lib/cron-auth'
 import { logger } from '@/lib/logger'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { sendEmail } from '@/lib/email'
+import { getAdminEmails } from '@/lib/admin-emails'
 
 export const maxDuration = 60
-
-const ADMIN_EMAILS = ['lexwhiting365@gmail.com']
 
 /** Percentage change threshold for alerting */
 const SIGNIFICANT_CHANGE_PCT = 10
@@ -152,7 +151,7 @@ async function sendSummaryIfSignificant(metrics: EcosystemMetrics): Promise<void
     </div>
   `
 
-  for (const adminEmail of ADMIN_EMAILS) {
+  for (const adminEmail of getAdminEmails()) {
     await sendEmail({
       to: adminEmail,
       subject: '[SettleGrid] Weekly Ecosystem Metrics',
@@ -180,6 +179,13 @@ export async function GET(request: NextRequest) {
     }
     if (auth === 'unauthorized') {
       return errorResponse('Unauthorized', 401, 'UNAUTHORIZED')
+    }
+
+    // Fail closed: without the internal-account list, the "external" counts
+    // would silently include the founder, admin and seed accounts.
+    if (!internalAccountsConfigured()) {
+      logger.error('cron.ecosystem_metrics.internal_accounts_unconfigured', {})
+      return errorResponse('INTERNAL_ACCOUNT_EMAILS not configured', 500, 'CONFIG_ERROR')
     }
 
     logger.info('cron.ecosystem_metrics.start')

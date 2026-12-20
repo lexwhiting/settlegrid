@@ -15,8 +15,9 @@
  *
  * A denylist fails OPEN: a new internal account not covered here silently
  * re-inflates metrics. The DOMAIN rule auto-covers future @settlegrid.ai /
- * @alerterra.com accounts (fail-closed); personal-gmail founder/seed accounts
- * and the system principal's third-party-domain email are listed explicitly below.
+ * @alerterra.com accounts (fail-closed); personal-domain founder/seed accounts
+ * come from configuration (INTERNAL_ACCOUNT_EMAILS) and the system principal's
+ * third-party-domain email is listed explicitly below.
  *
  * ⚠ `settlegrid.com` was REMOVED from the domain rule (③ deep-audit A-1): it is a
  * THIRD-PARTY domain we do NOT own (a live debt platform, "XoBot"), so trusting
@@ -31,27 +32,60 @@
 /** Org domains whose every address is internal (auto-covers future signups). */
 export const INTERNAL_EMAIL_DOMAINS = ['settlegrid.ai', 'alerterra.com'] as const
 
-/** Personal-domain / third-party-domain internal-seed accounts (must be explicit). */
-export const INTERNAL_DEVELOPER_EMAILS = [
-  'lexwhiting@gmail.com', // seed-data account (seed-dashboard-data.ts target)
-  'lexwhiting365@gmail.com', // admin (ecosystem-metrics ADMIN_EMAILS)
-  'lutherwhitingcollins@gmail.com', // founder
+/**
+ * Third-party-domain internal account that must be listed explicitly (the
+ * crawler system principal; see the note above). Not a personal address.
+ */
+export const INTERNAL_SYSTEM_EMAILS = [
   'system@settlegrid.com', // crawler system principal (legacy third-party-domain email — do NOT trust the DOMAIN)
 ] as const
 
-const INTERNAL_EMAIL_SET = new Set<string>(
-  INTERNAL_DEVELOPER_EMAILS.map((e) => e.toLowerCase()),
-)
+/**
+ * Personal-domain internal accounts (founder, admin, seed-data account) are
+ * configuration, not source: `INTERNAL_ACCOUNT_EMAILS`, a comma- or
+ * whitespace-separated list, kept in sync with `fleet_private.internal_emails`.
+ *
+ * FAILS CLOSED: these exclusions used to be source constants, so a missing or
+ * blank variable must not silently count those accounts as external users.
+ * `isInternalEmail` throws `InternalAccountsNotConfiguredError` in that case,
+ * and metric jobs check `internalAccountsConfigured()` first and fail the run.
+ */
+export class InternalAccountsNotConfiguredError extends Error {
+  constructor() {
+    super('INTERNAL_ACCOUNT_EMAILS is not configured; refusing to classify accounts as external')
+    this.name = 'InternalAccountsNotConfiguredError'
+  }
+}
+
+function configuredInternalEmails(): string[] {
+  return (process.env.INTERNAL_ACCOUNT_EMAILS ?? '')
+    .split(/[\s,]+/)
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.includes('@'))
+}
+
+/** True when the personal-domain internal-account list is configured (non-empty). */
+export function internalAccountsConfigured(): boolean {
+  return configuredInternalEmails().length > 0
+}
+
+function internalEmailSet(): Set<string> {
+  const configured = configuredInternalEmails()
+  if (configured.length === 0) throw new InternalAccountsNotConfiguredError()
+  return new Set<string>([...INTERNAL_SYSTEM_EMAILS.map((e) => e.toLowerCase()), ...configured])
+}
 
 /**
  * True if `email` belongs to an internal/seed/system account and should be
  * excluded from traction metrics. Matches the explicit list OR an internal
  * org domain. Null/blank/malformed → false (treated as external, fail-visible).
+ * Throws InternalAccountsNotConfiguredError when INTERNAL_ACCOUNT_EMAILS is unset.
  */
 export function isInternalEmail(email: string | null | undefined): boolean {
+  const listed = internalEmailSet() // throws when unconfigured (fail closed), before any input shortcut
   if (!email) return false
   const e = email.trim().toLowerCase()
-  if (INTERNAL_EMAIL_SET.has(e)) return true
+  if (listed.has(e)) return true
   const at = e.lastIndexOf('@')
   if (at === -1) return false
   const domain = e.slice(at + 1)
@@ -59,7 +93,7 @@ export function isInternalEmail(email: string | null | undefined): boolean {
   // deliver to the same inbox, so they are internal too.
   if (domain === 'gmail.com') {
     const plus = e.indexOf('+')
-    if (plus > 0 && plus < at && INTERNAL_EMAIL_SET.has(`${e.slice(0, plus)}@${domain}`)) return true
+    if (plus > 0 && plus < at && listed.has(`${e.slice(0, plus)}@${domain}`)) return true
   }
   return (INTERNAL_EMAIL_DOMAINS as readonly string[]).includes(domain)
 }

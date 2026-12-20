@@ -67,6 +67,7 @@ beforeEach(() => {
   mockDb.limit.mockResolvedValue([{ id: 'dev-1' }])
   mockSendEmail.mockResolvedValue(true)
   vi.stubEnv('SUPABASE_SIGNUP_WEBHOOK_SECRET', SECRET)
+  vi.stubEnv('ADMIN_EMAILS', 'admin@example.com')
 })
 
 afterEach(() => {

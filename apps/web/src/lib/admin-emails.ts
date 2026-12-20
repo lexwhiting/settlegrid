@@ -27,3 +27,15 @@ export function isAdminEmail(email: string | null | undefined): boolean {
   if (!email) return false
   return getAdminEmails().includes(email)
 }
+
+/**
+ * The single recipient for operational alert emails (cron monitors, the weekly
+ * report, the gas-wallet alert): `ADMIN_EMAIL` if set, else the first entry of
+ * `ADMIN_EMAILS`. Returns null when neither is configured; callers then skip
+ * the send and log, instead of falling back to an address in source.
+ */
+export function getAdminAlertEmail(): string | null {
+  const single = process.env.ADMIN_EMAIL?.trim()
+  if (single) return single
+  return getAdminEmails()[0] ?? null
+}
