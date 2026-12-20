@@ -1,6 +1,6 @@
 # @settlegrid/mcp
 
-**The Settlement Layer for the AI Economy** — monetize any AI service with one line of code.
+**The Settlement Layer for the AI Economy** — monetize any AI service with two lines of code: `settlegrid.init()` and `sg.wrap()`.
 
 [![npm version](https://img.shields.io/npm/v/@settlegrid/mcp.svg)](https://www.npmjs.com/package/@settlegrid/mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
@@ -31,7 +31,9 @@ const sg = settlegrid.init({
 const billedHandler = sg.wrap(myHandler, { method: 'search' })
 ```
 
-That's it. Every call to `billedHandler` validates the consumer's API key, checks their credit balance, executes your function, and meters the usage — all in under 50ms.
+That's it. Every call to `billedHandler` validates the consumer's API key, checks their credit balance, executes your function, and meters the usage.
+
+Before the first billed call: create an account at [settlegrid.ai](https://settlegrid.ai), register the tool with the same `toolSlug`, and connect Stripe to receive payouts. Callers send their SettleGrid API key in an `x-api-key` header, an `Authorization: Bearer` header, or `settlegrid-api-key` in the MCP request metadata.
 
 ## How It Works
 
@@ -42,7 +44,7 @@ That's it. Every call to `billedHandler` validates the consumer's API key, check
 
 ## Features
 
-- **Sub-50ms metering** — Redis DECRBY on the hot path, async DB writeback
+- **Fast metering** — Redis DECRBY on the hot path, async DB writeback
 - **Per-method pricing** — different costs for different operations
 - **Budget enforcement** — consumers set spending limits, get HTTP 402 when exceeded
 - **Auto-refill** — automatic Stripe charges when balance drops below threshold
