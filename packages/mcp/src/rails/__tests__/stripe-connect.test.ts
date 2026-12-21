@@ -167,6 +167,41 @@ describe('startOnboarding', () => {
     expect(result.url).toBe('https://stripe.com/onboard')
   })
 
+  it('passes the developer country and business type to accounts.create', async () => {
+    mocks.accountsCreate.mockResolvedValue({ id: 'acct_GB' })
+    await adapter.startOnboarding({
+      developerId: 'dev_gb',
+      email: 'gb@example.com',
+      country: 'gb',
+      businessType: 'company',
+    })
+    expect(mocks.accountsCreate).toHaveBeenCalledWith({
+      type: 'express',
+      email: 'gb@example.com',
+      metadata: { developerId: 'dev_gb' },
+      capabilities: { transfers: { requested: true } },
+      country: 'GB',
+      business_type: 'company',
+    })
+  })
+
+  it('rejects a country that is not an ISO alpha-2 code, before calling Stripe', async () => {
+    await expect(
+      adapter.startOnboarding({ developerId: 'd', email: 'e@f.g', country: 'GBR' }),
+    ).rejects.toThrow(/ISO 3166-1 alpha-2/)
+    expect(mocks.accountsCreate).not.toHaveBeenCalled()
+  })
+
+  it('does not send country when an existing account is reused', async () => {
+    await adapter.startOnboarding({
+      developerId: 'dev_1',
+      email: 'a@b.com',
+      existingExternalId: 'acct_EXISTING',
+      country: 'GB',
+    })
+    expect(mocks.accountsCreate).not.toHaveBeenCalled()
+  })
+
   it('reuses an existing account ID when provided', async () => {
     const result = await adapter.startOnboarding({
       developerId: 'dev_1',

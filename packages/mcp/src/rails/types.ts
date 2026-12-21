@@ -87,6 +87,15 @@ export interface DeveloperProfile {
   existingExternalId?: string
   /** Optional display name for the rail account. */
   name?: string
+  /**
+   * ISO 3166-1 alpha-2 country of the developer's business (e.g. 'GB').
+   * Rails that fix the account's country at creation (Stripe Connect)
+   * MUST receive it: Stripe cannot change an account's country later,
+   * and without it the account defaults to the platform's country.
+   */
+  country?: string
+  /** Legal entity type chosen at onboarding. */
+  businessType?: 'individual' | 'company'
 }
 
 /**

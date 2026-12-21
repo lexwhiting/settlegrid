@@ -154,6 +154,42 @@ describe('Stripe Connect (POST /api/stripe/connect)', () => {
     )
   })
 
+  it('creates the Stripe account in the developer\'s onboarding country (GB company)', async () => {
+    mockDb.limit.mockResolvedValueOnce([{
+      tier: 'free',
+      stripeConnectId: null,
+      stripeConnectStatus: 'not_started',
+    }])
+
+    const request = makeRequest('/api/stripe/connect', 'POST', {
+      countryIso: 'gb',
+      entityType: 'company',
+      preferredCurrency: 'GBP',
+    })
+    const response = await connectHandler(request)
+
+    expect(response.status).toBe(200)
+    expect(mockStripeAccounts.create).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'express', country: 'GB', business_type: 'company' })
+    )
+  })
+
+  it('creates a US individual account with country US (no platform default)', async () => {
+    mockDb.limit.mockResolvedValueOnce([{
+      tier: 'free',
+      stripeConnectId: null,
+      stripeConnectStatus: 'not_started',
+    }])
+
+    const request = makeRequest('/api/stripe/connect', 'POST', validBody)
+    const response = await connectHandler(request)
+
+    expect(response.status).toBe(200)
+    expect(mockStripeAccounts.create).toHaveBeenCalledWith(
+      expect.objectContaining({ country: 'US', business_type: 'individual' })
+    )
+  })
+
   it('returns 404 when developer not found in db', async () => {
     mockDb.limit.mockResolvedValueOnce([])
 
