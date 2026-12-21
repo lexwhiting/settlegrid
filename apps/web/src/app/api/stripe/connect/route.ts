@@ -180,6 +180,11 @@ export async function POST(request: NextRequest) {
       developerId: auth.id,
       email: auth.email,
       existingExternalId: existingAccountId,
+      // Stripe fixes an account's country at creation; pass the
+      // eligibility-checked onboarding choice so a non-US developer
+      // does not get a US account.
+      country: body.countryIso.toUpperCase(),
+      businessType: body.entityType,
     })
 
     if (created) {

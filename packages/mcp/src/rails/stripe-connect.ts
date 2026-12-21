@@ -132,11 +132,22 @@ export function createStripeRailAdapter(
     if (dev.existingExternalId) {
       return { externalId: dev.existingExternalId, created: false }
     }
+    // Country is immutable on a Stripe account and defaults to the
+    // platform's country when omitted, so a non-US developer would be
+    // locked into a US account. Pass the onboarding choice through.
+    const country = dev.country?.trim().toUpperCase()
+    if (country !== undefined && !/^[A-Z]{2}$/.test(country)) {
+      throw new TypeError(
+        'ensureAccount: `dev.country` must be an ISO 3166-1 alpha-2 code.',
+      )
+    }
     const account = await stripe.accounts.create({
       type: accountType,
       email: dev.email,
       metadata: { developerId: dev.developerId },
       capabilities: { transfers: { requested: true } },
+      ...(country ? { country } : {}),
+      ...(dev.businessType ? { business_type: dev.businessType } : {}),
     })
     // Defensive: Stripe's typings say id is always a string on
     // create, but a malformed response (proxy stripped fields, etc.)
