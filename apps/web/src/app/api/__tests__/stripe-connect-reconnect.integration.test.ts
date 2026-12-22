@@ -96,6 +96,13 @@ async function row(id: string) {
   return rows[0]
 }
 
+/** Details of every account-replacement audit entry written so far. */
+const replacements = () =>
+  mocks.audit.mock.calls
+    .map(([entry]) => entry)
+    .filter((entry) => entry.action === 'billing.stripe_connect_account_replaced')
+    .map((entry) => entry.details)
+
 const stripeError = (type: string, code?: string) =>
   Object.assign(new Error('stripe says no'), { type, code })
 
@@ -118,12 +125,7 @@ describe('POST /api/stripe/connect with a stored account that is gone', () => {
     // Only the account link and status move; the balance and other developers do not.
     expect(await row(DEV)).toEqual({ acct: NEW, status: 'pending', balance: 1234 })
     expect(await row(OTHER)).toEqual({ acct: 'acct_other', status: 'active', balance: 99 })
-    expect(mocks.audit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        resourceId: NEW,
-        details: expect.objectContaining({ replacedAccountId: OLD }),
-      }),
-    )
+    expect(replacements()).toEqual([{ replacedAccountId: OLD, newAccountId: NEW }])
   })
 
   it('keeps the replacement when the onboarding link fails, so a retry does not create another', async () => {
@@ -135,10 +137,100 @@ describe('POST /api/stripe/connect with a stored account that is gone', () => {
 
     expect((await post()).status).toBe(500)
     expect((await row(DEV)).acct).toBe(NEW)
+    // The swap is on record although no link was issued.
+    expect(replacements()).toEqual([{ replacedAccountId: OLD, newAccountId: NEW }])
 
     expect((await post()).status).toBe(200)
     expect(mocks.create).toHaveBeenCalledTimes(1)
     expect((await row(DEV)).acct).toBe(NEW)
+    expect(replacements()).toHaveLength(1)
+  })
+})
+
+describe('POST /api/stripe/connect with overlapping requests', () => {
+  /** Hold every account creation until `n` requests have each made one, with distinct IDs. */
+  function overlapCreations(n: number) {
+    let calls = 0
+    let release = () => {}
+    const allCreated = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    mocks.create.mockImplementation(async () => {
+      calls += 1
+      const id = `acct_new_${calls}`
+      if (calls === n) release()
+      await allCreated
+      return { id }
+    })
+  }
+
+  it.each([
+    ['replacing the same gone account', OLD],
+    ['onboarding for the first time', null],
+  ])('%s: one account is stored and every link points at it', async (_name, stored) => {
+    await pg.query('UPDATE developers SET stripe_connect_id = $2 WHERE id = $1', [DEV, stored])
+    mocks.retrieve.mockRejectedValue(stripeError('StripePermissionError', 'account_invalid'))
+    overlapCreations(3)
+
+    const responses = await Promise.all([post(), post(), post()])
+
+    expect(responses.map((r) => r.status)).toEqual([200, 200, 200])
+    expect(mocks.create).toHaveBeenCalledTimes(3)
+    const { acct, status, balance } = await row(DEV)
+    expect(acct).toMatch(/^acct_new_[123]$/)
+    expect({ status, balance }).toEqual({ status: 'pending', balance: 1234 })
+    // No returned link, and no audit entry, names an account that lost the race.
+    expect(mocks.link.mock.calls.map(([args]) => args.account)).toEqual([acct, acct, acct])
+    expect(mocks.audit.mock.calls.map(([entry]) => entry.resourceId)).toEqual(
+      mocks.audit.mock.calls.map(() => acct),
+    )
+    expect(replacements()).toEqual(
+      stored ? [{ replacedAccountId: OLD, newAccountId: acct }] : [],
+    )
+  })
+
+  it('a request that finishes creating late does not displace the stored account', async () => {
+    mocks.retrieve.mockImplementation(async (id: string) => {
+      if (id === OLD) throw stripeError('StripePermissionError', 'account_invalid')
+      return { id }
+    })
+    let finishLate = () => {}
+    let lateStarted = () => {}
+    const started = new Promise<void>((resolve) => {
+      lateStarted = resolve
+    })
+    mocks.create
+      .mockImplementationOnce(async () => {
+        lateStarted()
+        await new Promise<void>((resolve) => {
+          finishLate = resolve
+        })
+        return { id: 'acct_late' }
+      })
+      .mockResolvedValueOnce({ id: 'acct_first' })
+
+    const late = post()
+    await started
+    expect((await post()).status).toBe(200)
+    // The first account was stored and has since become active.
+    await pg.query(`UPDATE developers SET stripe_connect_status = 'active' WHERE id = $1`, [DEV])
+    finishLate()
+
+    expect((await late).status).toBe(200)
+    expect(await row(DEV)).toEqual({ acct: 'acct_first', status: 'active', balance: 1234 })
+    expect(mocks.link.mock.calls.map(([args]) => args.account)).toEqual(['acct_first', 'acct_first'])
+  })
+
+  it('returns 500 without a link if the stored account was cleared meanwhile', async () => {
+    mocks.retrieve.mockRejectedValue(stripeError('StripePermissionError', 'account_invalid'))
+    mocks.create.mockImplementation(async () => {
+      await pg.query('UPDATE developers SET stripe_connect_id = NULL WHERE id = $1', [DEV])
+      return { id: NEW }
+    })
+
+    expect((await post()).status).toBe(500)
+    expect(mocks.link).not.toHaveBeenCalled()
+    expect((await row(DEV)).acct).toBeNull()
   })
 })
 
@@ -154,7 +246,7 @@ describe('POST /api/stripe/connect keeps the stored account otherwise', () => {
     expect(mocks.create).not.toHaveBeenCalled()
     expect(mocks.link).toHaveBeenCalledWith(expect.objectContaining({ account: OLD }))
     expect(await row(DEV)).toEqual({ acct: OLD, status: 'needs_reconnect', balance: 1234 })
-    expect(mocks.audit.mock.calls[0][0].details).not.toHaveProperty('replacedAccountId')
+    expect(replacements()).toEqual([])
   })
 
   it.each([

@@ -9,6 +9,7 @@ const { mockDb, mockRequireDeveloper, mockStripeAccounts, mockStripeAccountLinks
     limit: vi.fn().mockResolvedValue([]),
     update: vi.fn().mockReturnThis(),
     set: vi.fn().mockReturnThis(),
+    returning: vi.fn().mockResolvedValue([{ id: 'dev-123' }]),
   }
 
   const mockStripeAccounts = {
@@ -83,6 +84,8 @@ vi.mock('@/lib/rate-limit', () => ({
 
 vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
+  and: vi.fn().mockImplementation((...conditions: unknown[]) => ({ and: conditions })),
+  isNull: vi.fn().mockImplementation((a: unknown) => ({ isNull: a })),
 }))
 
 import { POST as connectHandler } from '@/app/api/stripe/connect/route'

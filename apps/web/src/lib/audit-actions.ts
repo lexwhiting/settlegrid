@@ -35,6 +35,7 @@ export const DEVELOPER_AUDIT_ACTIONS = [
   'settings.notifications_updated',
   'billing.plan_changed',
   'billing.stripe_connect_started',
+  'billing.stripe_connect_account_replaced',
   'privacy.data_export_requested',
   'privacy.account_deletion_completed',
 ] as const

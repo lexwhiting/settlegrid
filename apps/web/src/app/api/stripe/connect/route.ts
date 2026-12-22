@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server'
 import { z } from 'zod'
-import { eq } from 'drizzle-orm'
+import { and, eq, isNull } from 'drizzle-orm'
 import { db } from '@/lib/db'
 import { developers } from '@/lib/db/schema'
 import { requireDeveloper } from '@/lib/middleware/auth'
@@ -200,37 +200,83 @@ export async function POST(request: NextRequest) {
       businessType: body.entityType,
     })
 
+    // The account this developer is onboarded with. Usually the one
+    // ensureAccount returned; see the lost-race case below.
+    let accountId = externalId
+
     if (created) {
-      await db
+      // Store the new account only if the record still holds what this
+      // request read. Two overlapping requests can each create an account;
+      // the first to store wins, and the other must not overwrite it.
+      const stored = await db
         .update(developers)
         .set({
           stripeConnectId: externalId,
           stripeConnectStatus: 'pending',
           updatedAt: new Date(),
         })
-        .where(eq(developers.id, auth.id))
-    }
-    if (replacedAccountId) {
-      logger.warn('stripe.connect.account_replaced', {
-        developerId: auth.id,
-        replacedAccountId,
-        newAccountId: externalId,
-      })
+        .where(
+          and(
+            eq(developers.id, auth.id),
+            storedAccountId
+              ? eq(developers.stripeConnectId, storedAccountId)
+              : isNull(developers.stripeConnectId),
+          ),
+        )
+        .returning({ id: developers.id })
+
+      if (stored.length === 0) {
+        // Another request stored its account first. Onboard with that one,
+        // so every link we return points at the account on record. The one
+        // created here stays empty and is never linked.
+        const [current] = await db
+          .select({ stripeConnectId: developers.stripeConnectId })
+          .from(developers)
+          .where(eq(developers.id, auth.id))
+          .limit(1)
+        if (!current?.stripeConnectId) {
+          throw new Error('stripe connect: account changed while onboarding started')
+        }
+        accountId = current.stripeConnectId
+        logger.warn('stripe.connect.duplicate_account_unused', {
+          developerId: auth.id,
+          unusedAccountId: externalId,
+          accountId,
+        })
+      } else if (replacedAccountId) {
+        // Recorded as soon as the swap is stored, so it is kept even if the
+        // onboarding link below fails.
+        logger.warn('stripe.connect.account_replaced', {
+          developerId: auth.id,
+          replacedAccountId,
+          newAccountId: externalId,
+        })
+        writeAuditLog({
+          developerId: auth.id,
+          action: 'billing.stripe_connect_account_replaced',
+          resourceType: 'stripe_account',
+          resourceId: externalId,
+          details: { replacedAccountId, newAccountId: externalId },
+          ipAddress: request.headers.get('x-forwarded-for') ?? undefined,
+          userAgent: request.headers.get('user-agent') ?? undefined,
+        }).catch(() => {
+          /* fire-and-forget */
+        })
+      }
     }
 
-    const { url } = await adapter.createOnboardingLink(externalId)
+    const { url } = await adapter.createOnboardingLink(accountId)
 
     writeAuditLog({
       developerId: auth.id,
       action: 'billing.stripe_connect_started',
       resourceType: 'stripe_account',
-      resourceId: externalId,
+      resourceId: accountId,
       details: {
-        stripeAccountId: externalId,
+        stripeAccountId: accountId,
         accountType,
         countryIso: body.countryIso.toUpperCase(),
         entityType: body.entityType,
-        ...(replacedAccountId ? { replacedAccountId } : {}),
       },
       ipAddress: request.headers.get('x-forwarded-for') ?? undefined,
       userAgent: request.headers.get('user-agent') ?? undefined,
