@@ -157,6 +157,17 @@ async function hydrateBudgetToRedis(
 }
 
 /**
+ * Increment only the cached period spend, for a caller that has already stored it.
+ */
+export async function incrementCachedPeriodSpend(
+  consumerId: string,
+  toolId: string,
+  costCents: number
+): Promise<void> {
+  await tryRedis(() => getRedis().incrby(budgetSpendKey(consumerId, toolId), costCents))
+}
+
+/**
  * Increment the period spend after a successful deduction.
  */
 export async function incrementPeriodSpend(
@@ -164,9 +175,8 @@ export async function incrementPeriodSpend(
   toolId: string,
   costCents: number
 ): Promise<void> {
-  const redis = getRedis()
   // Increment Redis (fire-and-forget)
-  tryRedis(() => redis.incrby(budgetSpendKey(consumerId, toolId), costCents)).catch(() => {})
+  incrementCachedPeriodSpend(consumerId, toolId, costCents).catch(() => {})
 
   // Increment DB (fire-and-forget)
   db.update(consumerToolBalances)

@@ -13,6 +13,7 @@ const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockHashApiKey, mo
     update: vi.fn(),
     set: vi.fn(),
     innerJoin: vi.fn(),
+    transaction: vi.fn(),
     then: vi.fn(),
     catch: vi.fn(),
   }
@@ -47,6 +48,7 @@ vi.mock('@/lib/db', () => ({
 }))
 
 vi.mock('@/lib/db/schema', () => ({
+  consumers: { id: 'id', globalBalanceCents: 'global_balance_cents' },
   apiKeys: {
     id: 'id',
     consumerId: 'consumer_id',
@@ -119,6 +121,7 @@ vi.mock('@/lib/metering', () => ({
   deductCreditsRedis: mockDeductCreditsRedis,
   recordInvocationAsync: mockRecordInvocationAsync,
   incrementPeriodSpend: mockIncrementPeriodSpend,
+  incrementCachedPeriodSpend: vi.fn(),
   creditReferralCommission: vi.fn(),
 }))
 
@@ -156,6 +159,8 @@ function resetMockDb() {
       })
     } else if (key === 'catch') {
       vi.mocked(mockDb.catch).mockReturnValue(mockDb)
+    } else if (key === 'transaction') {
+      vi.mocked(mockDb.transaction).mockImplementation(async (fn: (tx: unknown) => unknown) => fn(mockDb))
     } else {
       vi.mocked((mockDb as Record<string, ReturnType<typeof vi.fn>>)[key]).mockReturnValue(mockDb)
     }
@@ -215,6 +220,7 @@ describe('Validate Key — Test Mode (POST /api/sdk/validate-key)', () => {
         ipAllowlist: null,
         isTestKey: false,
         developerId: 'dev-1',
+        generalBalanceCents: 0,
       }])
       // 2nd limit: developer tier lookup
       .mockResolvedValueOnce([{ tier: 'free' }])
@@ -285,8 +291,6 @@ describe('Meter — Test Mode (POST /api/sdk/meter)', () => {
       .mockResolvedValueOnce([{ isTestKey: false }])
       // apiKeys createdAt for fraud check
       .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
-      // balance check fallback
-      .mockResolvedValueOnce([{ id: 'bal-1', balanceCents: 1000 }])
 
     // DB deduction
     mockDb.returning.mockResolvedValueOnce([{ balanceCents: 990 }])

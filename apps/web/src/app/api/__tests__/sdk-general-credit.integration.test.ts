@@ -1,0 +1,329 @@
+/**
+ * General credit (credit packs, grants) on the SDK path.
+ *
+ * Runs the real validate-key and meter routes, metering library and Drizzle
+ * queries against pglite, and in the last group the real SDK calling them. Only
+ * Redis (an in-memory map), key hashing, fraud, rate limiting, email and logging
+ * are faked. The schema is a test-only CREATE TABLE fixture of the columns involved.
+ */
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { PGlite } from '@electric-sql/pglite'
+import { drizzle } from 'drizzle-orm/pglite'
+import { NextRequest } from 'next/server'
+
+const holder = vi.hoisted(() => ({ db: null as unknown }))
+const redis = vi.hoisted(() => ({ store: new Map<string, unknown>(), down: false }))
+
+vi.mock('@/lib/db', () => ({
+  get db() {
+    return holder.db
+  },
+}))
+vi.mock('@/lib/redis', () => {
+  const add = (key: string, by: number) => {
+    const next = Number(redis.store.get(key) ?? 0) + by
+    redis.store.set(key, next)
+    return next
+  }
+  const client = {
+    exists: async (key: string) => (redis.store.has(key) ? 1 : 0),
+    get: async (key: string) => redis.store.get(key) ?? null,
+    set: async (key: string, value: unknown) => void redis.store.set(key, value),
+    incrby: async (key: string, by: number) => add(key, by),
+    decrby: async (key: string, by: number) => add(key, -by),
+  }
+  return {
+    getRedis: () => client,
+    tryRedis: async (fn: () => Promise<unknown>) => (redis.down ? null : fn()),
+  }
+})
+vi.mock('@/lib/crypto', () => ({ apiKeyHashCandidates: (key: string) => [key] }))
+vi.mock('@/lib/fraud', () => ({
+  detectFraud: vi.fn(async () => ({ flagged: false, reasons: [], signals: [], riskScore: 0 })),
+  isIpBlocked: vi.fn(async () => false),
+  trackFailedAuth: vi.fn(async () => undefined),
+}))
+vi.mock('@/lib/rate-limit', () => ({
+  sdkLimiter: {},
+  checkRateLimit: vi.fn(async () => ({ success: true })),
+  checkTieredRateLimit: vi.fn(async () => ({ success: true })),
+  getClientIp: () => '203.0.113.9',
+}))
+vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: vi.fn() }))
+vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn() }))
+vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
+
+import { settlegrid } from '@settlegrid/mcp'
+import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
+import { POST as meter } from '@/app/api/sdk/meter/route'
+import { publishedCallPriceCents } from '@/app/api/sdk/general-credit'
+
+const DEV = '10000000-0000-4000-8000-000000000001'
+const TOOL = '20000000-0000-4000-8000-000000000001'
+const BUYER = '30000000-0000-4000-8000-000000000001'
+const OTHER_BUYER = '30000000-0000-4000-8000-000000000002'
+const KEY_ID = '40000000-0000-4000-8000-000000000001'
+const KEY = 'sg_live_general_credit_test_key'
+const PRICE = { model: 'per-invocation', defaultCostCents: 5 }
+
+let pg: PGlite
+
+beforeAll(async () => {
+  pg = new PGlite()
+  await pg.exec(`
+    CREATE TABLE developers (
+      id uuid PRIMARY KEY, tier text NOT NULL DEFAULT 'free', is_founding_member boolean NOT NULL DEFAULT false,
+      balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE tools (
+      id uuid PRIMARY KEY, developer_id uuid NOT NULL, slug text NOT NULL, status text NOT NULL DEFAULT 'active',
+      pricing_config jsonb, total_invocations integer NOT NULL DEFAULT 0,
+      total_revenue_cents integer NOT NULL DEFAULT 0, verified boolean NOT NULL DEFAULT false,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE consumers (id uuid PRIMARY KEY, global_balance_cents integer NOT NULL DEFAULT 0);
+    CREATE TABLE consumer_tool_balances (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid NOT NULL, tool_id uuid NOT NULL,
+      balance_cents integer NOT NULL DEFAULT 0, spending_limit_cents integer,
+      current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz,
+      UNIQUE (consumer_id, tool_id)
+    );
+    CREATE TABLE api_keys (
+      id uuid PRIMARY KEY, consumer_id uuid NOT NULL, tool_id uuid NOT NULL, key_hash text NOT NULL,
+      status text NOT NULL DEFAULT 'active', is_test_key boolean NOT NULL DEFAULT false,
+      ip_allowlist jsonb, last_used_at timestamptz, created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE invocations (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tool_id uuid NOT NULL, consumer_id uuid NOT NULL,
+      api_key_id uuid NOT NULL, method text NOT NULL, cost_cents integer NOT NULL, latency_ms integer,
+      status text NOT NULL, session_id text, is_test boolean NOT NULL DEFAULT false, referral_code text,
+      is_flagged boolean NOT NULL DEFAULT false, metadata jsonb, created_at timestamptz NOT NULL DEFAULT now()
+    );
+  `)
+  holder.db = drizzle(pg)
+}, 60_000)
+
+afterAll(async () => {
+  await pg?.close()
+})
+
+/** Reset to one priced tool and a buyer with the given credit. `tool: null` stores no per-tool row. */
+async function setup(opts: { tool?: number | null; general?: number; pricing?: unknown; limit?: number }) {
+  const { tool = null, general = 0, pricing = PRICE, limit = null } = opts
+  redis.store.clear()
+  redis.down = false
+  await pg.exec('TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations')
+  await pg.query('INSERT INTO developers (id) VALUES ($1)', [DEV])
+  await pg.query(`INSERT INTO tools (id, developer_id, slug, pricing_config) VALUES ($1, $2, 'my-tool', $3)`, [
+    TOOL,
+    DEV,
+    pricing === null ? null : JSON.stringify(pricing),
+  ])
+  await pg.query('INSERT INTO consumers VALUES ($1, $2), ($3, 700)', [BUYER, general, OTHER_BUYER])
+  await pg.query('INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ($1, $2, $3, $4)', [
+    KEY_ID,
+    BUYER,
+    TOOL,
+    KEY,
+  ])
+  if (tool !== null) {
+    await pg.query(
+      `INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents, spending_limit_cents)
+       VALUES ($1, $2, $3, $4)`,
+      [BUYER, TOOL, tool, limit],
+    )
+  }
+}
+
+/** Every amount a charge can move. */
+async function money() {
+  const one = async (sql: string) => (await pg.query<{ v: number | null }>(sql)).rows[0]?.v ?? null
+  return {
+    tool: await one('SELECT balance_cents v FROM consumer_tool_balances'),
+    general: await one(`SELECT global_balance_cents v FROM consumers WHERE id = '${BUYER}'`),
+    developer: await one('SELECT balance_cents v FROM developers'),
+    revenue: await one('SELECT total_revenue_cents v FROM tools'),
+    calls: await one('SELECT count(*)::int v FROM invocations'),
+  }
+}
+
+const request = (path: string, body: unknown) =>
+  new NextRequest(`https://settlegrid.ai${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': KEY },
+    body: JSON.stringify(body),
+  })
+
+const charge = (costCents: number) =>
+  meter(
+    request('/api/sdk/meter', {
+      toolSlug: 'my-tool',
+      consumerId: BUYER,
+      toolId: TOOL,
+      keyId: KEY_ID,
+      method: 'search',
+      costCents,
+    }),
+  )
+
+beforeEach(() => setup({}))
+
+describe('POST /api/sdk/validate-key balance', () => {
+  it.each([
+    ['general credit only, up to the published price', { general: 1000 }, 5],
+    ['general credit below the published price', { general: 3 }, 3],
+    ['tool credit above the published price', { tool: 400, general: 1000 }, 400],
+    ['neither is enough alone: the larger, never the sum', { tool: 3, general: 4 }, 4],
+    ['no credit', {}, 0],
+    ['general credit, but the tool has no published price', { general: 1000, pricing: null }, 0],
+  ])('%s', async (_name, credit, expected) => {
+    await setup(credit)
+    const res = await validateKey(request('/api/sdk/validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
+    expect(await res.json()).toMatchObject({ valid: true, isTestKey: false, balanceCents: expected })
+  })
+})
+
+describe('POST /api/sdk/meter with general credit', () => {
+  it('charges general credit when the buyer holds none for the tool', async () => {
+    await setup({ general: 100 })
+    const res = await charge(5)
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({ success: true, costCents: 5, remainingBalanceCents: 95 })
+    expect(await money()).toEqual({ tool: null, general: 95, developer: 5, revenue: 5, calls: 1 })
+    const { rows } = await pg.query('SELECT cost_cents, status, metadata FROM invocations')
+    expect(rows).toEqual([{ cost_cents: 5, status: 'success', metadata: { collectedFrom: 'global' } }])
+    const other = await pg.query(`SELECT global_balance_cents v FROM consumers WHERE id = '${OTHER_BUYER}'`)
+    expect(other.rows).toEqual([{ v: 700 }])
+  })
+
+  it.each([true, false])('uses credit held for the tool first (Redis down: %s)', async (down) => {
+    await setup({ tool: 8, general: 100 })
+    redis.down = down
+    expect((await charge(5)).status).toBe(200)
+    await vi.waitFor(async () =>
+      expect(await money()).toEqual({ tool: 3, general: 100, developer: 5, revenue: 5, calls: 1 }),
+    )
+
+    // 3 cents are left for the tool, so the next call moves on to general credit whole.
+    expect((await charge(5)).status).toBe(200)
+    await vi.waitFor(async () =>
+      expect(await money()).toEqual({ tool: 3, general: 95, developer: 10, revenue: 10, calls: 2 }),
+    )
+  })
+
+  it.each([
+    ['above the published price', { general: 1000 }, 6],
+    ['far above the published price', { general: 1000 }, 1000],
+    ['when the tool has no published price', { general: 1000, pricing: null }, 1],
+    ['above both balances, even if their sum covers it', { tool: 3, general: 4 }, 5],
+  ])('refuses a cost %s and moves nothing', async (_name, credit, cost) => {
+    await setup(credit)
+    const before = await money()
+    const res = await charge(cost)
+
+    expect(res.status).toBe(402)
+    expect(await res.json()).toMatchObject({ code: 'INSUFFICIENT_CREDITS' })
+    expect(await money()).toEqual(before)
+  })
+
+  it('leaves credit held for the tool free of the published-price cap', async () => {
+    await setup({ tool: 400 })
+    expect((await charge(300)).status).toBe(200)
+  })
+
+  it('never takes more than the balance when calls overlap', async () => {
+    await setup({ general: 12 })
+    const statuses = (await Promise.all([1, 2, 3, 4].map(() => charge(5)))).map((r) => r.status)
+
+    expect(statuses.sort()).toEqual([200, 200, 402, 402])
+    expect(await money()).toEqual({ tool: null, general: 2, developer: 10, revenue: 10, calls: 2 })
+  })
+
+  it.each([true, false])('counts toward a spending limit set on the tool (Redis down: %s)', async (down) => {
+    await setup({ tool: 0, general: 1000, limit: 10 })
+    redis.down = down
+    expect((await charge(5)).status).toBe(200)
+    expect((await charge(5)).status).toBe(200)
+    const third = await charge(5)
+
+    expect(third.status).toBe(402)
+    expect(await third.json()).toMatchObject({ code: 'BUDGET_EXCEEDED' })
+    expect(await money()).toMatchObject({ general: 990, developer: 10, calls: 2 })
+  })
+
+  it.each([
+    ['general', { general: 100 }],
+    ['tool', { tool: 100 }],
+  ])('a failure part-way takes nothing (%s credit), and a retry charges once', async (_name, credit) => {
+    await setup(credit)
+    redis.down = true
+    const before = await money()
+    await pg.exec('ALTER TABLE invocations ADD CONSTRAINT invocations_down CHECK (false) NOT VALID')
+    try {
+      expect((await charge(5)).status).toBe(500)
+    } finally {
+      await pg.exec('ALTER TABLE invocations DROP CONSTRAINT invocations_down')
+    }
+    expect(await money()).toEqual(before)
+
+    expect((await charge(5)).status).toBe(200)
+    expect(await money()).toMatchObject({ developer: 5, revenue: 5, calls: 1 })
+  })
+})
+
+describe('publishedCallPriceCents', () => {
+  it.each([
+    [{ model: 'per-invocation', defaultCostCents: 5 }, 5],
+    [{ defaultCostCents: 5 }, 5],
+    [{ model: 'per-invocation', defaultCostCents: 1, methods: { a: { costCents: 9 }, b: { costCents: 2 } } }, 9],
+    [{ model: 'outcome', outcomeConfig: { successCostCents: 30 } }, 30],
+    [{ model: 'per-invocation', defaultCostCents: 5, outcomeConfig: { successCostCents: 30 } }, 5],
+    [{ model: 'per-token', defaultCostCents: 2 }, 2],
+    [{ defaultCostCents: -5 }, 0],
+    [{ defaultCostCents: '900' }, 0],
+    [{ defaultCostCents: 5, methods: { a: null } }, 5],
+    [{}, 0],
+    [null, 0],
+    ['5', 0],
+  ])('%j is %i', (pricing, expected) => {
+    expect(publishedCallPriceCents(pricing)).toBe(expected)
+  })
+})
+
+describe('the SDK, for a buyer with only general credit', () => {
+  beforeEach(() => {
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
+      return String(url).endsWith('/validate-key') ? validateKey(req) : meter(req)
+    })
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  /** Wrap a tool that charges `cost` per call; `debug` makes the SDK wait for the charge. */
+  function tool(cost: number) {
+    const run = vi.fn(async () => 'result')
+    const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: { defaultCostCents: cost } })
+    return { run, call: () => sg.wrap(run)({}, { headers: { 'x-api-key': KEY } }) }
+  }
+
+  it('runs the tool and charges the published price', async () => {
+    await setup({ general: 100 })
+    const { run, call } = tool(5)
+
+    expect(await call()).toBe('result')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(await money()).toEqual({ tool: null, general: 95, developer: 5, revenue: 5, calls: 1 })
+  })
+
+  it('refuses a price above the published one before running the tool', async () => {
+    await setup({ general: 1000 })
+    const { run, call } = tool(50)
+
+    await expect(call()).rejects.toMatchObject({ code: 'INSUFFICIENT_CREDITS' })
+    expect(run).not.toHaveBeenCalled()
+    expect(await money()).toEqual({ tool: null, general: 1000, developer: 0, revenue: 0, calls: 0 })
+  })
+})

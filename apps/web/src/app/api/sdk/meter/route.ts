@@ -6,12 +6,19 @@ import { tools, developers, consumers, consumerToolBalances, invocations, apiKey
 import { successResponse, errorResponse, internalErrorResponse, parseBody } from '@/lib/api'
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
-import { checkBudget, deductCreditsRedis, recordInvocationAsync, incrementPeriodSpend } from '@/lib/metering'
+import {
+  checkBudget,
+  deductCreditsRedis,
+  recordInvocationAsync,
+  incrementPeriodSpend,
+  incrementCachedPeriodSpend,
+} from '@/lib/metering'
 import { detectFraud } from '@/lib/fraud'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { suspiciousActivityEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
+import { spendGeneralCredit } from '../general-credit'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -77,6 +84,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
         developerId: tools.developerId,
         developerTier: developers.tier,
         developerIsFoundingMember: developers.isFoundingMember,
+        pricingConfig: tools.pricingConfig,
       })
       .from(tools)
       .innerJoin(developers, eq(tools.developerId, developers.id))
@@ -282,79 +290,84 @@ export const POST = withCors(async function POST(request: NextRequest) {
       })
     }
 
-    // ── DB-only fallback (Redis unavailable or no cached balance) ─────────────
-    const [balance] = await db
-      .select({
-        id: consumerToolBalances.id,
-        balanceCents: consumerToolBalances.balanceCents,
-      })
-      .from(consumerToolBalances)
-      .where(
-        and(
-          eq(consumerToolBalances.consumerId, body.consumerId),
-          eq(consumerToolBalances.toolId, body.toolId)
+    // ── DB charge (no cached credit for this tool covers the call) ────────────
+    // The charge, the developer's credit and the invocation are stored together
+    // or not at all, so a failure part-way never takes a buyer's money without
+    // crediting the developer.
+    const charge = await db.transaction(async (tx) => {
+      const [toolCredit] = await tx
+        .update(consumerToolBalances)
+        .set({
+          balanceCents: sql`${consumerToolBalances.balanceCents} - ${body.costCents}`,
+          currentPeriodSpendCents: sql`${consumerToolBalances.currentPeriodSpendCents} + ${body.costCents}`,
+        })
+        .where(
+          and(
+            eq(consumerToolBalances.consumerId, body.consumerId),
+            eq(consumerToolBalances.toolId, body.toolId),
+            sql`${consumerToolBalances.balanceCents} >= ${body.costCents}`
+          )
         )
-      )
-      .limit(1)
+        .returning({ balanceCents: consumerToolBalances.balanceCents })
 
-    if (!balance || balance.balanceCents < body.costCents) {
+      // Same order as the proxy: credit held for the tool, then general credit.
+      const remainingBalanceCents = toolCredit
+        ? toolCredit.balanceCents
+        : await spendGeneralCredit(tx, {
+            consumerId: body.consumerId,
+            toolId: body.toolId,
+            costCents: body.costCents,
+            pricingConfig: toolDev.pricingConfig,
+          })
+      if (remainingBalanceCents === null) return null
+
+      // Increment tool totalInvocations and totalRevenueCents
+      const now = new Date()
+      await tx
+        .update(tools)
+        .set({
+          totalInvocations: sql`${tools.totalInvocations} + 1`,
+          totalRevenueCents: sql`${tools.totalRevenueCents} + ${body.costCents}`,
+          updatedAt: sql`${now.toISOString()}::timestamptz`,
+        })
+        .where(eq(tools.id, body.toolId))
+
+      // Add developer share (gross — progressive take is applied at payout time)
+      await tx
+        .update(developers)
+        .set({
+          balanceCents: sql`${developers.balanceCents} + ${body.costCents}`,
+          updatedAt: sql`${now.toISOString()}::timestamptz`,
+        })
+        .where(eq(developers.id, toolDev.developerId))
+
+      // Insert invocation record (with fraud flag if applicable)
+      const [invocation] = await tx
+        .insert(invocations)
+        .values({
+          toolId: body.toolId,
+          consumerId: body.consumerId,
+          apiKeyId: body.keyId,
+          method: body.method,
+          costCents: body.costCents,
+          latencyMs: body.latencyMs ?? null,
+          status: 'success',
+          referralCode: body.referralCode ?? null,
+          isFlagged: fraudResult.flagged,
+          // Same marker the proxy records for a call paid from general credit.
+          ...(toolCredit ? {} : { metadata: { collectedFrom: 'global' } }),
+        })
+        .returning({ id: invocations.id })
+
+      return { remainingBalanceCents, invocationId: invocation.id }
+    })
+
+    if (!charge) {
       return errorResponse('Insufficient credits.', 402, 'INSUFFICIENT_CREDITS')
     }
 
-    // Atomic DB deduction
-    const [updatedBalance] = await db
-      .update(consumerToolBalances)
-      .set({
-        balanceCents: sql`${consumerToolBalances.balanceCents} - ${body.costCents}`,
-        currentPeriodSpendCents: sql`${consumerToolBalances.currentPeriodSpendCents} + ${body.costCents}`,
-      })
-      .where(
-        and(
-          eq(consumerToolBalances.id, balance.id),
-          sql`${consumerToolBalances.balanceCents} >= ${body.costCents}`
-        )
-      )
-      .returning({ balanceCents: consumerToolBalances.balanceCents })
-
-    if (!updatedBalance) {
-      return errorResponse('Insufficient credits (race condition).', 402, 'INSUFFICIENT_CREDITS')
-    }
-
-    // Increment tool totalInvocations and totalRevenueCents
-    const now = new Date()
-    await db
-      .update(tools)
-      .set({
-        totalInvocations: sql`${tools.totalInvocations} + 1`,
-        totalRevenueCents: sql`${tools.totalRevenueCents} + ${body.costCents}`,
-        updatedAt: sql`${now.toISOString()}::timestamptz`,
-      })
-      .where(eq(tools.id, body.toolId))
-
-    // Add developer share (gross — progressive take is applied at payout time)
-    await db
-      .update(developers)
-      .set({
-        balanceCents: sql`${developers.balanceCents} + ${body.costCents}`,
-        updatedAt: sql`${now.toISOString()}::timestamptz`,
-      })
-      .where(eq(developers.id, toolDev.developerId))
-
-    // Insert invocation record (with fraud flag if applicable)
-    const [invocation] = await db
-      .insert(invocations)
-      .values({
-        toolId: body.toolId,
-        consumerId: body.consumerId,
-        apiKeyId: body.keyId,
-        method: body.method,
-        costCents: body.costCents,
-        latencyMs: body.latencyMs ?? null,
-        status: 'success',
-        referralCode: body.referralCode ?? null,
-        isFlagged: fraudResult.flagged,
-      })
-      .returning({ id: invocations.id })
+    // The stored period spend was updated above; keep its cached copy in step.
+    await incrementCachedPeriodSpend(body.consumerId, body.toolId, body.costCents)
 
     // Credit referral commission if applicable
     if (body.referralCode && body.costCents > 0) {
@@ -367,9 +380,9 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     return successResponse({
       success: true,
-      remainingBalanceCents: updatedBalance.balanceCents,
+      remainingBalanceCents: charge.remainingBalanceCents,
       costCents: body.costCents,
-      invocationId: invocation.id,
+      invocationId: charge.invocationId,
       isFlagged: fraudResult.flagged || undefined,
     })
   } catch (error) {
