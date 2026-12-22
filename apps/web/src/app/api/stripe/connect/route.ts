@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server'
 import { z } from 'zod'
 import { and, eq, isNull } from 'drizzle-orm'
 import { db } from '@/lib/db'
-import { developers } from '@/lib/db/schema'
+import { auditLogs, developers } from '@/lib/db/schema'
 import { requireDeveloper } from '@/lib/middleware/auth'
 import {
   parseBody,
@@ -13,7 +13,7 @@ import {
 } from '@/lib/api'
 import { getAppUrl } from '@/lib/env'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
-import { writeAuditLog } from '@/lib/audit'
+import { writeAuditLog, type AuditAction } from '@/lib/audit'
 import { createStripeRailAdapter } from '@settlegrid/mcp'
 import type { StripeClient } from '@settlegrid/mcp'
 import { getStripeClient } from '@/lib/rails'
@@ -208,22 +208,40 @@ export async function POST(request: NextRequest) {
       // Store the new account only if the record still holds what this
       // request read. Two overlapping requests can each create an account;
       // the first to store wins, and the other must not overwrite it.
-      const stored = await db
-        .update(developers)
-        .set({
-          stripeConnectId: externalId,
-          stripeConnectStatus: 'pending',
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(developers.id, auth.id),
-            storedAccountId
-              ? eq(developers.stripeConnectId, storedAccountId)
-              : isNull(developers.stripeConnectId),
-          ),
-        )
-        .returning({ id: developers.id })
+      // A replacement and its audit entry are stored together or not at
+      // all, so the old-to-new link is never lost: if the entry can't be
+      // written, the old account stays on record and a retry starts over.
+      const stored = await db.transaction(async (tx) => {
+        const updated = await tx
+          .update(developers)
+          .set({
+            stripeConnectId: externalId,
+            stripeConnectStatus: 'pending',
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(developers.id, auth.id),
+              storedAccountId
+                ? eq(developers.stripeConnectId, storedAccountId)
+                : isNull(developers.stripeConnectId),
+            ),
+          )
+          .returning({ id: developers.id })
+
+        if (updated.length > 0 && replacedAccountId) {
+          await tx.insert(auditLogs).values({
+            developerId: auth.id,
+            action: 'billing.stripe_connect_account_replaced' satisfies AuditAction,
+            resourceType: 'stripe_account',
+            resourceId: externalId,
+            details: { replacedAccountId, newAccountId: externalId },
+            ipAddress: request.headers.get('x-forwarded-for') ?? null,
+            userAgent: request.headers.get('user-agent') ?? null,
+          })
+        }
+        return updated
+      })
 
       if (stored.length === 0) {
         // Another request stored its account first. Onboard with that one,
@@ -244,23 +262,10 @@ export async function POST(request: NextRequest) {
           accountId,
         })
       } else if (replacedAccountId) {
-        // Recorded as soon as the swap is stored, so it is kept even if the
-        // onboarding link below fails.
         logger.warn('stripe.connect.account_replaced', {
           developerId: auth.id,
           replacedAccountId,
           newAccountId: externalId,
-        })
-        writeAuditLog({
-          developerId: auth.id,
-          action: 'billing.stripe_connect_account_replaced',
-          resourceType: 'stripe_account',
-          resourceId: externalId,
-          details: { replacedAccountId, newAccountId: externalId },
-          ipAddress: request.headers.get('x-forwarded-for') ?? undefined,
-          userAgent: request.headers.get('user-agent') ?? undefined,
-        }).catch(() => {
-          /* fire-and-forget */
         })
       }
     }

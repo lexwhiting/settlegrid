@@ -10,6 +10,7 @@ const { mockDb, mockRequireDeveloper, mockStripeAccounts, mockStripeAccountLinks
     update: vi.fn().mockReturnThis(),
     set: vi.fn().mockReturnThis(),
     returning: vi.fn().mockResolvedValue([{ id: 'dev-123' }]),
+    transaction: vi.fn().mockImplementation(async (fn: (tx: unknown) => unknown) => fn(mockDb)),
   }
 
   const mockStripeAccounts = {
