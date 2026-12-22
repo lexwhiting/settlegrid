@@ -80,6 +80,9 @@ export interface StripeRailAdapter extends RailAdapter {
   createOnboardingLink(externalId: string): Promise<{ url: string }>
 }
 
+/** Country of SettleGrid's own Stripe account, which sends the payouts. */
+const PLATFORM_COUNTRY = 'US'
+
 /**
  * Factory for the Stripe Connect rail adapter. Returns a
  * StripeRailAdapter (which satisfies the base RailAdapter interface
@@ -145,7 +148,15 @@ export function createStripeRailAdapter(
       type: accountType,
       email: dev.email,
       metadata: { developerId: dev.developerId },
-      capabilities: { transfers: { requested: true } },
+      capabilities: {
+        transfers: { requested: true },
+        // Payouts only need `transfers`, and that alone works for US
+        // accounts. Elsewhere Stripe expects `card_payments` with it unless
+        // it has approved the platform for transfers-only accounts.
+        ...(country && country !== PLATFORM_COUNTRY
+          ? { card_payments: { requested: true } }
+          : {}),
+      },
       ...(country ? { country } : {}),
       ...(dev.businessType ? { business_type: dev.businessType } : {}),
     })
