@@ -40,11 +40,11 @@ Before the first billed call: create an account at [settlegrid.ai](https://settl
 1. **Developer** registers a tool on [settlegrid.ai](https://settlegrid.ai) and sets per-method pricing
 2. **Consumer** purchases credits via Stripe and receives an API key (`sg_live_...`)
 3. **SDK** wraps your tool handler — validates key, checks balance, executes, meters
-4. **SettleGrid** splits revenue automatically (developer keeps 95%; 0% fee on Free tier)
+4. **SettleGrid** splits revenue automatically. Developers keep 95–100% of tool revenue (before Stripe processing fees)
 
 ## Features
 
-- **Fast metering** — Redis DECRBY on the hot path, async DB writeback
+- **Redis metering** — DECRBY on the hot path, async DB writeback
 - **Per-method pricing** — different costs for different operations
 - **Budget enforcement** — consumers set spending limits, get HTTP 402 when exceeded
 - **Auto-refill** — automatic Stripe charges when balance drops below threshold
