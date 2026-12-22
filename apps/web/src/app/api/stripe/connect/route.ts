@@ -17,6 +17,8 @@ import { writeAuditLog } from '@/lib/audit'
 import { createStripeRailAdapter } from '@settlegrid/mcp'
 import type { StripeClient } from '@settlegrid/mcp'
 import { getStripeClient } from '@/lib/rails'
+import { isConnectAccountGone } from '@/lib/stripe-connect-account'
+import { logger } from '@/lib/logger'
 import {
   routeDeveloper,
   UnsupportedCountryError,
@@ -161,8 +163,9 @@ export async function POST(request: NextRequest) {
       throw err
     }
 
+    const stripe = getStripeClient()
     const adapter = createStripeRailAdapter({
-      stripe: getStripeClient() as unknown as StripeClient,
+      stripe: stripe as unknown as StripeClient,
       appUrl: getAppUrl(),
       // P3.RAIL1 D15 fix: pass the router-decided account type
       // explicitly so the adapter no longer defaults it. router.ts
@@ -175,7 +178,17 @@ export async function POST(request: NextRequest) {
     // link step fails, the next retry reuses the already-persisted ID
     // instead of creating an orphan duplicate account. Matches the
     // pre-refactor persist order exactly.
-    const existingAccountId = developer.stripeConnectId ?? undefined
+    //
+    // A stored account that Stripe says is gone (deleted, or no longer
+    // connected to the platform) can never be onboarded again, so reusing
+    // it would fail on every attempt. Start a new account instead. Any
+    // other Stripe error is thrown and leaves the stored account alone.
+    const storedAccountId = developer.stripeConnectId ?? undefined
+    const replacedAccountId =
+      storedAccountId && (await isConnectAccountGone(stripe, storedAccountId))
+        ? storedAccountId
+        : undefined
+    const existingAccountId = replacedAccountId ? undefined : storedAccountId
     const { externalId, created } = await adapter.ensureAccount({
       developerId: auth.id,
       email: auth.email,
@@ -197,6 +210,13 @@ export async function POST(request: NextRequest) {
         })
         .where(eq(developers.id, auth.id))
     }
+    if (replacedAccountId) {
+      logger.warn('stripe.connect.account_replaced', {
+        developerId: auth.id,
+        replacedAccountId,
+        newAccountId: externalId,
+      })
+    }
 
     const { url } = await adapter.createOnboardingLink(externalId)
 
@@ -210,6 +230,7 @@ export async function POST(request: NextRequest) {
         accountType,
         countryIso: body.countryIso.toUpperCase(),
         entityType: body.entityType,
+        ...(replacedAccountId ? { replacedAccountId } : {}),
       },
       ipAddress: request.headers.get('x-forwarded-for') ?? undefined,
       userAgent: request.headers.get('user-agent') ?? undefined,
