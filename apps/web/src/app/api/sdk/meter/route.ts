@@ -3,17 +3,16 @@ import { NextRequest } from 'next/server'
 import { z } from 'zod'
 import { eq, and, sql, inArray } from 'drizzle-orm'
 import { db } from '@/lib/db'
-import { tools, developers, consumers, consumerToolBalances, invocations, apiKeys } from '@/lib/db/schema'
+import { tools, developers, consumers, consumerToolBalances, invocations, apiKeys, referrals } from '@/lib/db/schema'
 import { successResponse, errorResponse, internalErrorResponse, parseBody } from '@/lib/api'
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
-import { creditReferralCommission } from '@/lib/metering'
 import { detectFraud } from '@/lib/fraud'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { suspiciousActivityEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
-import { spendGeneralCredit } from '../general-credit'
+import { publishedCallPriceCents } from '../general-credit'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -266,8 +265,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     // ── Charge ────────────────────────────────────────────────────────────────
     // Always from the stored balances, which the proxy and top-ups also change.
-    // The spending limit, the buyer's debit, the developer's credit and the
-    // invocation are settled in one transaction: all of it is stored, or none.
+    // The spending limit, the buyer's debit, the developer's credit, a referral
+    // commission and the invocation are settled in one transaction, or not at all.
     const { consumerId, toolId, costCents } = body
     const heldForTool = and(eq(consumerToolBalances.consumerId, consumerId), eq(consumerToolBalances.toolId, toolId))
     const charge = await db.transaction(async (tx) => {
@@ -285,6 +284,14 @@ export const POST = withCors(async function POST(request: NextRequest) {
         .for('update')
       // Same order as the proxy: credit held for the tool, then general credit.
       const fromTool = !!held && held.balanceCents >= costCents
+      const [general] = fromTool
+        ? []
+        : await tx
+            .select({ cents: consumers.globalBalanceCents })
+            .from(consumers)
+            .where(eq(consumers.id, consumerId))
+            .for('no key update')
+      const remainingBalanceCents = (fromTool ? held.balanceCents : (general?.cents ?? 0)) - costCents
 
       // Stored before any money moves, so a repeated call stops here.
       const id = body.idempotencyKey ? invocationIdFor(body.keyId, body.idempotencyKey) : randomUUID()
@@ -301,29 +308,21 @@ export const POST = withCors(async function POST(request: NextRequest) {
           status: 'success',
           referralCode: body.referralCode ?? null,
           isFlagged: fraudResult.flagged,
-          // Same marker the proxy records for a call paid from general credit.
-          ...(fromTool ? {} : { metadata: { collectedFrom: 'global' } }),
+          metadata: {
+            // Same marker the proxy records for a call paid from general credit.
+            ...(fromTool ? {} : { collectedFrom: 'global' }),
+            // For the reply to a repeat of this call.
+            ...(body.idempotencyKey ? { remainingBalanceCents } : {}),
+          },
         })
         .onConflictDoNothing({ target: invocations.id })
         .returning({ id: invocations.id })
 
       if (!invocation) {
-        const [first] = await tx
-          .select({
-            method: invocations.method,
-            costCents: invocations.costCents,
-            metadata: invocations.metadata,
-            generalCents: consumers.globalBalanceCents,
-          })
-          .from(invocations)
-          .innerJoin(consumers, eq(invocations.consumerId, consumers.id))
-          .where(eq(invocations.id, id))
+        const [first] = await tx.select().from(invocations).where(eq(invocations.id, id))
         if (first?.method !== body.method || first.costCents !== costCents) return 'KEY_REUSED' as const
-        return {
-          invocationId: id,
-          remainingBalanceCents: first.metadata || !held ? first.generalCents : held.balanceCents,
-          repeated: true,
-        }
+        const stored = first.metadata as { remainingBalanceCents?: number } | null
+        return { id, remainingBalanceCents: stored?.remainingBalanceCents ?? 0, isFlagged: first.isFlagged }
       }
 
       if (held) {
@@ -333,7 +332,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
         await tx
           .update(consumerToolBalances)
           .set({
-            balanceCents: held.balanceCents - (fromTool ? costCents : 0),
+            ...(fromTool ? { balanceCents: remainingBalanceCents } : {}),
             currentPeriodSpendCents: spentCents,
             ...(elapsed
               ? { periodResetAt: new Date(Date.now() + (PERIOD_DAYS[held.period ?? ''] ?? 30) * 86_400_000) }
@@ -341,10 +340,11 @@ export const POST = withCors(async function POST(request: NextRequest) {
           })
           .where(heldForTool)
       }
-      const remainingBalanceCents = fromTool
-        ? held.balanceCents - costCents
-        : await spendGeneralCredit(tx, { consumerId, costCents, pricingConfig: toolDev.pricingConfig })
-      if (remainingBalanceCents === null) throw new ChargeRefused('INSUFFICIENT_CREDITS')
+      if (!fromTool) {
+        const allowed = costCents <= publishedCallPriceCents(toolDev.pricingConfig) && remainingBalanceCents >= 0
+        if (!allowed) throw new ChargeRefused('INSUFFICIENT_CREDITS')
+        await tx.update(consumers).set({ globalBalanceCents: remainingBalanceCents }).where(eq(consumers.id, consumerId))
+      }
 
       // Increment tool totalInvocations and totalRevenueCents
       const now = new Date()
@@ -366,22 +366,25 @@ export const POST = withCors(async function POST(request: NextRequest) {
         })
         .where(eq(developers.id, toolDev.developerId))
 
-      return { invocationId: invocation.id, remainingBalanceCents, repeated: false }
+      if (body.referralCode) {
+        const commission = sql`(${costCents}::bigint * ${referrals.commissionPct} / 100)::int`
+        await tx
+          .update(referrals)
+          .set({ totalEarnedCents: sql`${referrals.totalEarnedCents} + ${commission}` })
+          .where(and(eq(referrals.referralCode, body.referralCode), eq(referrals.status, 'active')))
+      }
+
+      return { id, remainingBalanceCents, isFlagged: fraudResult.flagged }
     }).catch((err: unknown) => {
       if (err instanceof ChargeRefused) return err.code
       throw err
     })
 
-    if (charge === 'BUDGET_EXCEEDED') {
-      return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
-    }
+    if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
     if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
     if (charge === 'KEY_REUSED') {
       return errorResponse('This idempotency key was used for a different call.', 409, 'IDEMPOTENCY_KEY_REUSED')
     }
-
-    // Credit referral commission if applicable
-    if (body.referralCode && !charge.repeated) creditReferralCommission(body.referralCode, costCents)
 
     // Fire-and-forget: mark tool as verified after first real invocation
     markToolVerified(body.toolId)
@@ -390,8 +393,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
       success: true,
       remainingBalanceCents: charge.remainingBalanceCents,
       costCents: body.costCents,
-      invocationId: charge.invocationId,
-      isFlagged: fraudResult.flagged || undefined,
+      invocationId: charge.id,
+      isFlagged: charge.isFlagged || undefined,
     })
   } catch (error) {
     return internalErrorResponse(error)

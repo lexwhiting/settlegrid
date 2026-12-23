@@ -9,12 +9,6 @@
  * for a tool can only ever be spent on that tool; general credit can be spent
  * anywhere, so a single call may take at most the tool's published price.
  */
-import { and, eq, sql } from 'drizzle-orm'
-import type { db } from '@/lib/db'
-import { consumers } from '@/lib/db/schema'
-
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
-
 const cents = (value: unknown): number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
 
@@ -52,23 +46,4 @@ export function spendablePerCallCents(params: {
     params.toolBalanceCents,
     Math.min(params.generalBalanceCents, publishedCallPriceCents(params.pricingConfig)),
   )
-}
-
-/**
- * Take `costCents` from the buyer's general credit and return the balance left, or
- * null if the cost is above the tool's published price or the balance is too low.
- */
-export async function spendGeneralCredit(
-  tx: Tx,
-  params: { consumerId: string; costCents: number; pricingConfig: unknown },
-): Promise<number | null> {
-  const { consumerId, costCents, pricingConfig } = params
-  if (costCents > publishedCallPriceCents(pricingConfig)) return null
-
-  const [left] = await tx
-    .update(consumers)
-    .set({ globalBalanceCents: sql`${consumers.globalBalanceCents} - ${costCents}` })
-    .where(and(eq(consumers.id, consumerId), sql`${consumers.globalBalanceCents} >= ${costCents}`))
-    .returning({ globalBalanceCents: consumers.globalBalanceCents })
-  return left ? left.globalBalanceCents : null
 }

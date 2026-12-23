@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { NextRequest } from 'next/server'
 
-const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockDetectFraud, mockCreditReferral } = vi.hoisted(() => {
+const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockDetectFraud } = vi.hoisted(() => {
   const mockDb = {
     select: vi.fn(),
     from: vi.fn(),
@@ -30,7 +30,6 @@ const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockDetectFraud, m
     mockCheckRateLimit: vi.fn().mockResolvedValue({ success: true, limit: 1000, remaining: 999, reset: 0 }),
     mockCheckTieredRateLimit: vi.fn().mockResolvedValue({ success: true, limit: 2000, remaining: 1999, reset: 0 }),
     mockDetectFraud: vi.fn().mockResolvedValue({ flagged: false, reasons: [], signals: [], riskScore: 0 }),
-    mockCreditReferral: vi.fn(),
   }
 })
 
@@ -122,7 +121,6 @@ vi.mock('@/lib/metering', () => ({
   deductCreditsRedis: vi.fn().mockResolvedValue(null), // null = fallback to DB
   recordInvocationAsync: vi.fn(),
   incrementPeriodSpend: vi.fn(),
-  creditReferralCommission: mockCreditReferral,
 }))
 
 vi.mock('@/lib/ip-validation', () => ({
@@ -391,7 +389,6 @@ describe('Meter (POST /api/sdk/meter)', () => {
       method: 'classify',
       costCents: 5,
       latencyMs: 120,
-      referralCode: 'REF1',
     }, { 'x-api-key': 'sg_live_meter_test_key_000000000' })
 
     const response = await meter(request)
@@ -400,7 +397,6 @@ describe('Meter (POST /api/sdk/meter)', () => {
     expect(response.status).toBe(200)
     expect(data.success).toBe(true)
     expect(data.costCents).toBe(5)
-    expect(mockCreditReferral).toHaveBeenCalledWith('REF1', 5)
   })
 
   it("applies the founding member's plan limits to the tiered rate limit", async () => {
@@ -429,7 +425,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
       .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
-    mockDb.for.mockResolvedValueOnce([{ balanceCents: 4, limitCents: null, spentCents: 0, resetAt: null }])
+    mockDb.for.mockResolvedValueOnce([{ balanceCents: 4, limitCents: null, spentCents: 0, resetAt: null }]).mockResolvedValueOnce([])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 
     const request = makeRequest('/api/sdk/meter', {
@@ -453,7 +449,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
       .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
-    mockDb.for.mockResolvedValueOnce([])
+    mockDb.for.mockResolvedValueOnce([]).mockResolvedValueOnce([])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 
     const request = makeRequest('/api/sdk/meter', {
