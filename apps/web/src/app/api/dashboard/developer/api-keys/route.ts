@@ -10,6 +10,7 @@ import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
 import { publisherApiKeyCreatedEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
+import { finishAfterReply } from '@/lib/after-reply'
 
 // Known deferred hardening for this surface (rate-limit resilience/identifier,
 // active-key-cap race, key hashing) is tracked in
@@ -162,20 +163,23 @@ export async function POST(request: NextRequest) {
       ipAddress: ip,
     }).catch(() => {})
 
-    // Notification email — fire-and-forget, respects developer preferences
+    // Notification email — finished after the reply, respects developer preferences
     try {
       const template = publisherApiKeyCreatedEmail(auth.email, prefix, {
         label: body.label,
         ip: ip !== 'unknown-ip' ? ip : undefined,
         userAgent: request.headers.get('user-agent') ?? undefined,
       })
-      sendNotificationEmail({
-        developerId: auth.id,
-        eventKey: 'api_key_created',
-        email: auth.email,
-        subject: template.subject,
-        html: template.html,
-      }).catch(() => {})
+      finishAfterReply(
+        'publisher API key created email',
+        sendNotificationEmail({
+          developerId: auth.id,
+          eventKey: 'api_key_created',
+          email: auth.email,
+          subject: template.subject,
+          html: template.html,
+        }),
+      )
     } catch {
       // Never let email generation crash the response
     }

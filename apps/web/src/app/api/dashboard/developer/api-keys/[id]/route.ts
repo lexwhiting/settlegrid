@@ -8,6 +8,7 @@ import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
 import { publisherApiKeyRevokedEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
+import { finishAfterReply } from '@/lib/after-reply'
 
 export const maxDuration = 60
 
@@ -82,19 +83,22 @@ export async function DELETE(
       ipAddress: ip,
     }).catch(() => {})
 
-    // Notification email — fire-and-forget. Revocation is a security signal.
+    // Notification email — finished after the reply. Revocation is a security signal.
     try {
       const template = publisherApiKeyRevokedEmail(auth.email, key.keyPrefix, {
         label: key.label ?? undefined,
       })
-      sendNotificationEmail({
-        developerId: auth.id,
-        eventKey: 'api_key_revoked',
-        email: auth.email,
-        subject: template.subject,
-        html: template.html,
-        critical: true, // revocation is a security signal — always notify, bypass opt-out
-      }).catch(() => {})
+      finishAfterReply(
+        'publisher API key revoked email',
+        sendNotificationEmail({
+          developerId: auth.id,
+          eventKey: 'api_key_revoked',
+          email: auth.email,
+          subject: template.subject,
+          html: template.html,
+          critical: true, // revocation is a security signal — always notify, bypass opt-out
+        }),
+      )
     } catch {
       // Never let email generation crash the response
     }

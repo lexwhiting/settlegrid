@@ -10,6 +10,7 @@ import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
 import { apiKeyCreatedEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
+import { finishAfterReply } from '@/lib/after-reply'
 
 export const maxDuration = 60
 
@@ -178,20 +179,23 @@ export async function POST(request: NextRequest) {
       ipAddress: ip,
     }).catch(() => {})
 
-    // Fire-and-forget API key creation notification email. This is an
+    // API key creation notification email, finished after the reply. This is an
     // account-security email to the consumer, so it is sent as critical and
     // is not gated on the tool developer's notification preferences.
     try {
       const toolName = tool.name ?? 'Unknown Tool'
       const template = apiKeyCreatedEmail(auth.email, prefix, toolName)
-      sendNotificationEmail({
-        developerId: tool.developerId,
-        eventKey: 'api_key_created',
-        email: auth.email,
-        subject: template.subject,
-        html: template.html,
-        critical: true,
-      }).catch(() => {})
+      finishAfterReply(
+        'consumer API key created email',
+        sendNotificationEmail({
+          developerId: tool.developerId,
+          eventKey: 'api_key_created',
+          email: auth.email,
+          subject: template.subject,
+          html: template.html,
+          critical: true,
+        }),
+      )
     } catch {
       // Never let email generation crash the response
     }
