@@ -50,7 +50,7 @@ export interface RestMiddlewareOptions {
   costCents?: number
   /** SettleGrid API base URL (defaults to 'https://settlegrid.ai') */
   apiUrl?: string
-  /** Enable debug logging and synchronous metering */
+  /** Throw when a call can't be charged, instead of logging it and returning the response */
   debug?: boolean
   /** Cache TTL in milliseconds for key validation (defaults to 300000) */
   cacheTtlMs?: number

@@ -65,7 +65,7 @@ export interface SettleGridConfig {
   apiUrl?: string
   /** Tool slug identifier (1-128 characters, must match the slug registered on SettleGrid) */
   toolSlug: string
-  /** Enable debug logging and synchronous metering (defaults to false) */
+  /** Throw when a call can't be charged, instead of logging it and returning the result (defaults to false) */
   debug?: boolean
   /** Cache TTL in milliseconds for key validation results (defaults to 300000 / 5 minutes, set 0 to disable) */
   cacheTtlMs?: number

@@ -1,6 +1,6 @@
 {
   "name": "@settlegrid/mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "The Settlement Layer for the AI Economy — monetize any MCP tool, REST API, or AI agent with per-call billing, real-time metering, and automated Stripe payouts.",
   "keywords": [
     "settlegrid",
@@ -92,7 +92,7 @@
   },
   "dependencies": {
     "@noble/hashes": "^1.8.0",
-    "zod": "^3.23.0"
+    "zod": "^4.6.6"
   },
   "peerDependencies": {
     "@modelcontextprotocol/sdk": ">=1.0.0",
@@ -111,7 +111,6 @@
     "stripe": "^17.0.0",
     "tsup": "^8.3.0",
     "typescript": "^5.7.0",
-    "vitest": "^2.1.0",
-    "zod-to-json-schema": "^3.23.0"
+    "vitest": "^2.1.0"
   }
 }

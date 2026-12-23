@@ -854,14 +854,13 @@ describe('safeValidateTemplateManifest — root-level error (empty path)', () =>
     if (!r1.success) {
       expect(r1.errors.length).toBeGreaterThan(0)
       // Should NOT start with a field name — root error has no path.
-      expect(r1.errors[0]).toMatch(/Expected object/)
-      expect(r1.errors[0]).not.toContain(':')
+      expect(r1.errors[0]).toMatch(/^Invalid input: expected object/)
     }
 
     const r2 = safeValidateTemplateManifest(42)
     expect(r2.success).toBe(false)
     if (!r2.success) {
-      expect(r2.errors[0]).toMatch(/Expected object/)
+      expect(r2.errors[0]).toMatch(/expected object/)
     }
   })
 })
@@ -881,7 +880,7 @@ describe('templateManifestSchema — httpUrl .url() branch', () => {
     })
     expect(result.success).toBe(false)
     if (!result.success) {
-      expect(result.errors.some((e) => e.includes('Invalid url'))).toBe(true)
+      expect(result.errors.some((e) => e.includes('Invalid URL'))).toBe(true)
     }
   })
 

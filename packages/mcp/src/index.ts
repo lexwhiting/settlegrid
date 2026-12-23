@@ -53,7 +53,7 @@ import type {
  * console.log(`SettleGrid SDK v${SDK_VERSION}`)
  * ```
  */
-export const SDK_VERSION = '0.3.0' as const
+export const SDK_VERSION = '0.4.0' as const
 
 // ─── Error re-exports ────────────────────────────────────────────────────────
 
