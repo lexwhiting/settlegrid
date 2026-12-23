@@ -360,6 +360,19 @@ async function collectFromBuyer(params: {
 }
 
 /**
+ * Waits for a usage record or count to be stored. Vercel can stop the function once
+ * the reply is sent, which drops writes still in flight. A failure is logged and
+ * never costs the buyer the reply.
+ */
+async function storeBeforeReply(write: PromiseLike<unknown>, context: { slug: string; requestId: string; what: string }) {
+  try {
+    await write
+  } catch (err) {
+    logger.error('proxy.usage_write_error', context, err)
+  }
+}
+
+/**
  * Builds the set of headers to forward to the upstream tool.
  * Uses a WHITELIST approach to prevent open-relay and header injection attacks.
  */
@@ -869,18 +882,21 @@ async function handleProxy(
         }
 
         // Record the (cached) invocation
-        db.insert(invocations).values({
-          toolId: auth.toolId,
-          consumerId: auth.consumerId,
-          apiKeyId: auth.keyId,
-          method: `proxy:${request.method}`,
-          costCents: auth.isTestKey ? 0 : costCents,
-          latencyMs,
-          status: 'success',
-          isTest: auth.isTestKey,
-          isFlagged: fraudResult.flagged,
-          metadata: { proxy: true, cached: true, toolSlug: slug },
-        }).then(() => {}).catch(() => {})
+        await storeBeforeReply(
+          db.insert(invocations).values({
+            toolId: auth.toolId,
+            consumerId: auth.consumerId,
+            apiKeyId: auth.keyId,
+            method: `proxy:${request.method}`,
+            costCents: auth.isTestKey ? 0 : costCents,
+            latencyMs,
+            status: 'success',
+            isTest: auth.isTestKey,
+            isFlagged: fraudResult.flagged,
+            metadata: { proxy: true, cached: true, toolSlug: slug },
+          }),
+          { slug, requestId, what: 'cached call record' },
+        )
 
         const cacheHeaders = new Headers()
         cacheHeaders.set('Content-Type', cached.contentType)
@@ -942,21 +958,22 @@ async function handleProxy(
       })
 
       // Record failed invocation (don't charge)
-      db.insert(invocations)
-        .values({
-          toolId: auth.toolId,
-          consumerId: auth.consumerId,
-          apiKeyId: auth.keyId,
-          method: `proxy:${request.method}`,
-          costCents: 0,
-          latencyMs,
-          status: 'error',
-          isTest: auth.isTestKey,
-          isFlagged: fraudResult.flagged,
-          metadata: { error: err instanceof Error ? err.name : 'unknown', proxy: true },
-        })
-        .then(() => {})
-        .catch(() => {})
+      await storeBeforeReply(
+        db.insert(invocations)
+          .values({
+            toolId: auth.toolId,
+            consumerId: auth.consumerId,
+            apiKeyId: auth.keyId,
+            method: `proxy:${request.method}`,
+            costCents: 0,
+            latencyMs,
+            status: 'error',
+            isTest: auth.isTestKey,
+            isFlagged: fraudResult.flagged,
+            metadata: { error: err instanceof Error ? err.name : 'unknown', proxy: true },
+          }),
+        { slug, requestId, what: 'failed call record' },
+      )
 
       // ── SLA Failover on upstream error ──────────────────────────────
       if (shouldAttemptFailover(0, isAbort)) {
@@ -1118,53 +1135,58 @@ async function handleProxy(
       } else {
         // Lost race: still increment invocation count so activity metrics
         // reflect reality, but do NOT touch revenue or developer balance.
+        await storeBeforeReply(
+          db
+            .update(tools)
+            .set({
+              totalInvocations: sql`${tools.totalInvocations} + 1`,
+              updatedAt: new Date(),
+            })
+            .where(eq(tools.id, auth.toolId)),
+          { slug, requestId, what: 'unpaid call count' },
+        )
+      }
+    } else if (upstreamOk) {
+      // Free tool or test key — still increment invocation count
+      await storeBeforeReply(
         db.update(tools)
           .set({
             totalInvocations: sql`${tools.totalInvocations} + 1`,
             updatedAt: new Date(),
           })
-          .where(eq(tools.id, auth.toolId))
-          .catch(() => {})
-      }
-    } else if (upstreamOk) {
-      // Free tool or test key — still increment invocation count
-      db.update(tools)
-        .set({
-          totalInvocations: sql`${tools.totalInvocations} + 1`,
-          updatedAt: new Date(),
-        })
-        .where(eq(tools.id, auth.toolId))
-        .then(() => {})
-        .catch(() => {})
+          .where(eq(tools.id, auth.toolId)),
+        { slug, requestId, what: 'free call count' },
+      )
     }
 
     // Record invocation (with fraud flag, test mode, and the balance-race
     // outcome so reconciliation queries can find unpaid invocations).
-    db.insert(invocations)
-      .values({
-        toolId: auth.toolId,
-        consumerId: auth.consumerId,
-        apiKeyId: auth.keyId,
-        method: `proxy:${request.method}`,
-        costCents: collectedCents,
-        latencyMs,
-        status: upstreamOk ? 'success' : 'error',
-        isTest: auth.isTestKey,
-        isFlagged: fraudResult.flagged,
-        metadata: {
-          proxy: true,
-          upstreamStatus,
-          toolSlug: slug,
-          // Preserve the intended vs. collected split for reconciliation.
-          intendedCostCents: actualCost,
-          collectedCostCents: collectedCents,
-          collectedFrom,
-          ...(auth.isTestKey ? { isTest: true } : {}),
-          ...(fraudResult.flagged ? { fraudRiskScore: fraudResult.riskScore, fraudSignals: fraudResult.signals } : {}),
-        },
-      })
-      .then(() => {})
-      .catch(() => {})
+    await storeBeforeReply(
+      db.insert(invocations)
+        .values({
+          toolId: auth.toolId,
+          consumerId: auth.consumerId,
+          apiKeyId: auth.keyId,
+          method: `proxy:${request.method}`,
+          costCents: collectedCents,
+          latencyMs,
+          status: upstreamOk ? 'success' : 'error',
+          isTest: auth.isTestKey,
+          isFlagged: fraudResult.flagged,
+          metadata: {
+            proxy: true,
+            upstreamStatus,
+            toolSlug: slug,
+            // Preserve the intended vs. collected split for reconciliation.
+            intendedCostCents: actualCost,
+            collectedCostCents: collectedCents,
+            collectedFrom,
+            ...(auth.isTestKey ? { isTest: true } : {}),
+            ...(fraudResult.flagged ? { fraudRiskScore: fraudResult.riskScore, fraudSignals: fraudResult.signals } : {}),
+          },
+        }),
+      { slug, requestId, what: 'call record' },
+    )
 
     // Log the proxy call
     logger.info('proxy.invocation', {
@@ -2888,34 +2910,40 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
         failover: true,
         message: 'Concurrent invocation drained balance before the failover debit. Response shipped; no charge collected; developer not credited.',
       })
-      db.update(tools)
-        .set({ totalInvocations: sql`${tools.totalInvocations} + 1`, updatedAt: new Date() })
-        .where(eq(tools.id, toolId))
-        .catch(() => {})
+      await storeBeforeReply(
+        db
+          .update(tools)
+          .set({ totalInvocations: sql`${tools.totalInvocations} + 1`, updatedAt: new Date() })
+          .where(eq(tools.id, toolId)),
+        { slug, requestId, what: 'failover unpaid call count' },
+      )
     }
 
-    // Record the invocation
-    db.insert(invocations).values({
-      toolId,
-      consumerId,
-      apiKeyId: keyId,
-      method: `proxy:${request.method}`,
-      costCents: collectedCents,
-      latencyMs,
-      status: 'success',
-      isTest: isTestKey,
-      isFlagged: flagged,
-      metadata: {
-        proxy: true,
-        failover: true,
-        originalSlug: slug,
-        fallbackSlug: fallback.slug,
-        originalStatus,
-        intendedCostCents: actualCost,
-        collectedCostCents: collectedCents,
-        collectedFrom,
-      },
-    }).then(() => {}).catch(() => {})
+    // Record the invocation, with what was collected
+    await storeBeforeReply(
+      db.insert(invocations).values({
+        toolId,
+        consumerId,
+        apiKeyId: keyId,
+        method: `proxy:${request.method}`,
+        costCents: collectedCents,
+        latencyMs,
+        status: 'success',
+        isTest: isTestKey,
+        isFlagged: flagged,
+        metadata: {
+          proxy: true,
+          failover: true,
+          originalSlug: slug,
+          fallbackSlug: fallback.slug,
+          originalStatus,
+          intendedCostCents: actualCost,
+          collectedCostCents: collectedCents,
+          collectedFrom,
+        },
+      }),
+      { slug, requestId, what: 'failover call record' },
+    )
 
     // Log the failover event
     logFailoverEvent({

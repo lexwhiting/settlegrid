@@ -9,7 +9,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
 
-const H = vi.hoisted(() => ({ db: null as unknown, store: new Map<string, string>(), mainFails: false }))
+const H = vi.hoisted(() => ({ db: null as unknown, store: new Map<string, string>(), mainFails: false as boolean | 'unreachable' }))
 
 vi.mock('@/lib/db', () => ({
   get db() {
@@ -44,6 +44,7 @@ vi.mock('@/lib/safe-egress', () => ({
   assertSafeUrlSync: () => {},
   safeFetch: async (url: string) => {
     await new Promise((r) => setTimeout(r, 20))
+    if (H.mainFails === 'unreachable') throw new Error('unreachable')
     return H.mainFails && url.includes('main') ? new Response('down', { status: 503 }) : Response.json({ ok: true })
   },
 }))
@@ -93,11 +94,11 @@ beforeAll(async () => {
 afterAll(() => pg.close())
 
 /** A 5-cent tool, a backup in the same category, and a buyer with the given credit. */
-async function setup(credit: { tool?: number; general?: number }, opts: { cache?: boolean; mainFails?: boolean } = {}) {
+async function setup(credit: { tool?: number; general?: number }, opts: { cache?: boolean; mainFails?: typeof H.mainFails; price?: number } = {}) {
   H.store.clear()
   H.mainFails = opts.mainFails ?? false
   // Caching is on unless a tool turns it off, so "cached" is the default configuration.
-  const pricing = JSON.stringify({ defaultCostCents: 5, ...(opts.cache ? {} : { cacheTtlSeconds: 0 }) })
+  const pricing = JSON.stringify({ defaultCostCents: opts.price ?? 5, ...(opts.cache ? {} : { cacheTtlSeconds: 0 }) })
   await pg.exec(`
     TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
     INSERT INTO developers (id, slug) VALUES ('${DEV}', 'dev'), ('${BACKUP_DEV}', 'backup-dev');
@@ -126,7 +127,7 @@ const statuses = (replies: Response[]) => replies.map((r) => r.status).sort()
 const charged = (replies: Response[]) =>
   replies.reduce((sum, r) => sum + Number(r.headers.get('X-SettleGrid-Cost-Cents') ?? 0), 0)
 
-/** Let the un-awaited writes (the cache entry, the invocation) finish. */
+/** Let the un-awaited cache write finish. */
 const settle = () => new Promise((r) => setTimeout(r, 50))
 
 async function money() {
@@ -192,4 +193,57 @@ it('a refused cached call is charged when it is repeated after a top-up, not ans
   expect(retry.status).toBe(200)
   expect(retry.headers.get('X-SettleGrid-Duplicate')).toBeNull()
   expect(await money()).toEqual({ tool: 0, general: 0, developers: 15, revenue: 15, recorded: 15 })
+})
+
+/** Hold every statement that matches until the returned function is called. */
+function hold(statement: RegExp) {
+  let release = () => {}
+  const released = new Promise<void>((r) => (release = r))
+  const query = pg.query.bind(pg)
+  const spy = vi.spyOn(pg, 'query').mockImplementation((async (...args: Parameters<typeof query>) => {
+    if (statement.test(args[0])) await released
+    return query(...args)
+  }) as typeof pg.query)
+  return () => {
+    release()
+    spy.mockRestore()
+  }
+}
+
+const COUNT = /^update "tools" set "total_invocations" = [^,]+, "updated_at"/
+const RECORD = /^insert into "invocations"/
+
+// Four overlapping calls. `early` is how many replies don't need the held write.
+it.each([
+  ['main path: the call record', {}, RECORD, 0],
+  ['main path: the count of unpaid calls', {}, COUNT, 1],
+  ['main path: the count of free calls', { price: 0 }, COUNT, 0],
+  ['main path: the record of a failed call', { mainFails: 'unreachable' }, RECORD, 0],
+  ['cached path: the call record', { cache: true }, RECORD, 3],
+  ['failover path: the count of unpaid calls', { mainFails: true }, COUNT, 1],
+  ['failover path: the call record', { mainFails: true }, RECORD, 0],
+] as const)('%s is stored before the reply', async (_name, opts, statement, early) => {
+  await setup({ tool: 'cache' in opts ? 10 : 5 }, opts)
+  if ('cache' in opts) await call('fills-the-cache').then(settle)
+  const release = hold(statement)
+  let replies = 0
+  const calls = [1, 2, 3, 4].map((i) => call(`held-${i}`).then(() => replies++))
+  await new Promise((r) => setTimeout(r, 300))
+  const whileHeld = replies
+  release()
+  await Promise.all(calls)
+  expect(whileHeld).toBe(early)
+})
+
+it('a call record that cannot be stored does not cost the buyer the reply', async () => {
+  await setup({ tool: 5 })
+  const query = pg.query.bind(pg)
+  const spy = vi.spyOn(pg, 'query').mockImplementation((async (...args: Parameters<typeof query>) => {
+    if (RECORD.test(args[0])) throw new Error('database unavailable')
+    return query(...args)
+  }) as typeof pg.query)
+  const reply = await call('unrecorded')
+  spy.mockRestore()
+  expect(reply.status).toBe(200)
+  expect(await money()).toEqual({ tool: 0, general: 0, developers: 5, revenue: 5, recorded: 0 })
 })
