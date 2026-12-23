@@ -14,6 +14,8 @@ const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockHashApiKey, mo
     set: vi.fn(),
     innerJoin: vi.fn(),
     transaction: vi.fn(),
+    onConflictDoNothing: vi.fn(),
+    for: vi.fn(),
     then: vi.fn(),
     catch: vi.fn(),
   }
@@ -121,7 +123,6 @@ vi.mock('@/lib/metering', () => ({
   deductCreditsRedis: mockDeductCreditsRedis,
   recordInvocationAsync: mockRecordInvocationAsync,
   incrementPeriodSpend: mockIncrementPeriodSpend,
-  incrementCachedPeriodSpend: vi.fn(),
   creditReferralCommission: vi.fn(),
 }))
 
@@ -157,10 +158,10 @@ function resetMockDb() {
       vi.mocked(mockDb.then).mockImplementation((resolve?: (v: unknown) => unknown) => {
         return Promise.resolve(undefined).then(resolve)
       })
-    } else if (key === 'catch') {
-      vi.mocked(mockDb.catch).mockReturnValue(mockDb)
     } else if (key === 'transaction') {
       vi.mocked(mockDb.transaction).mockImplementation(async (fn: (tx: unknown) => unknown) => fn(mockDb))
+    } else if (key === 'catch') {
+      vi.mocked(mockDb.catch).mockReturnValue(mockDb)
     } else {
       vi.mocked((mockDb as Record<string, ReturnType<typeof vi.fn>>)[key]).mockReturnValue(mockDb)
     }
@@ -291,9 +292,7 @@ describe('Meter — Test Mode (POST /api/sdk/meter)', () => {
       .mockResolvedValueOnce([{ isTestKey: false }])
       // apiKeys createdAt for fraud check
       .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
-
-    // DB deduction
-    mockDb.returning.mockResolvedValueOnce([{ balanceCents: 990 }])
+    mockDb.for.mockResolvedValueOnce([{ balanceCents: 1000, limitCents: null, spentCents: 0, resetAt: null }])
     // Insert invocation
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 

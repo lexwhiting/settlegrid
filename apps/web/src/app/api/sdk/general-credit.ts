@@ -11,7 +11,7 @@
  */
 import { and, eq, sql } from 'drizzle-orm'
 import type { db } from '@/lib/db'
-import { consumers, consumerToolBalances } from '@/lib/db/schema'
+import { consumers } from '@/lib/db/schema'
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
@@ -20,9 +20,8 @@ const cents = (value: unknown): number =>
 
 /**
  * The highest fixed price per call in a tool's stored pricing: its default, a
- * method's price, or the success price of outcome pricing. 0 when there is none,
- * which leaves general credit unusable for the tool. For per-unit pricing this
- * is the price of one unit, the amount the proxy charges for a call.
+ * method's price, or the success price of outcome pricing. For per-unit pricing it
+ * is the price of one unit. 0, when there is none, makes general credit unusable.
  */
 export function publishedCallPriceCents(pricingConfig: unknown): number {
   if (!pricingConfig || typeof pricingConfig !== 'object') return 0
@@ -56,15 +55,14 @@ export function spendablePerCallCents(params: {
 }
 
 /**
- * Take `costCents` from the buyer's general credit. Returns the balance left, or
- * null when nothing was taken: the cost is above the tool's published price, or
- * the balance is too low. A spending limit set on the tool counts this spend too.
+ * Take `costCents` from the buyer's general credit and return the balance left, or
+ * null if the cost is above the tool's published price or the balance is too low.
  */
 export async function spendGeneralCredit(
   tx: Tx,
-  params: { consumerId: string; toolId: string; costCents: number; pricingConfig: unknown },
+  params: { consumerId: string; costCents: number; pricingConfig: unknown },
 ): Promise<number | null> {
-  const { consumerId, toolId, costCents, pricingConfig } = params
+  const { consumerId, costCents, pricingConfig } = params
   if (costCents > publishedCallPriceCents(pricingConfig)) return null
 
   const [left] = await tx
@@ -72,16 +70,5 @@ export async function spendGeneralCredit(
     .set({ globalBalanceCents: sql`${consumers.globalBalanceCents} - ${costCents}` })
     .where(and(eq(consumers.id, consumerId), sql`${consumers.globalBalanceCents} >= ${costCents}`))
     .returning({ globalBalanceCents: consumers.globalBalanceCents })
-  if (!left) return null
-
-  await tx
-    .update(consumerToolBalances)
-    .set({
-      currentPeriodSpendCents: sql`${consumerToolBalances.currentPeriodSpendCents} + ${costCents}`,
-    })
-    .where(
-      and(eq(consumerToolBalances.consumerId, consumerId), eq(consumerToolBalances.toolId, toolId)),
-    )
-
-  return left.globalBalanceCents
+  return left ? left.globalBalanceCents : null
 }

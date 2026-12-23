@@ -7,6 +7,7 @@
  * @packageDocumentation
  */
 
+import { randomUUID } from 'crypto'
 import { LRUCache } from './cache'
 import { resolveOperationCost } from './config'
 import {
@@ -424,6 +425,8 @@ export function createMiddleware(
       method: context.method,
       costCents: context.costCents,
       latencyMs,
+      // One value for this call, repeated on every retry, so it is charged once.
+      idempotencyKey: randomUUID(),
     }, resilience, { 'X-Api-Key': apiKey })
 
     // P4.1 — fire `first_billed_call` once per (toolSlug, consumerId)
