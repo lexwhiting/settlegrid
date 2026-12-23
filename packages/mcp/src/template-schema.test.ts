@@ -855,6 +855,7 @@ describe('safeValidateTemplateManifest — root-level error (empty path)', () =>
       expect(r1.errors.length).toBeGreaterThan(0)
       // Should NOT start with a field name — root error has no path.
       expect(r1.errors[0]).toMatch(/^Invalid input: expected object/)
+      expect(r1.errors[0]).not.toMatch(/^[\w$.]+:/)
     }
 
     const r2 = safeValidateTemplateManifest(42)
