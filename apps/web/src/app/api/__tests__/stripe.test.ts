@@ -9,6 +9,8 @@ const { mockDb, mockRequireDeveloper, mockStripeAccounts, mockStripeAccountLinks
     limit: vi.fn().mockResolvedValue([]),
     update: vi.fn().mockReturnThis(),
     set: vi.fn().mockReturnThis(),
+    returning: vi.fn().mockResolvedValue([{ id: 'dev-123' }]),
+    transaction: vi.fn().mockImplementation(async (fn: (tx: unknown) => unknown) => fn(mockDb)),
   }
 
   const mockStripeAccounts = {
@@ -83,6 +85,8 @@ vi.mock('@/lib/rate-limit', () => ({
 
 vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
+  and: vi.fn().mockImplementation((...conditions: unknown[]) => ({ and: conditions })),
+  isNull: vi.fn().mockImplementation((a: unknown) => ({ isNull: a })),
 }))
 
 import { POST as connectHandler } from '@/app/api/stripe/connect/route'
@@ -170,7 +174,12 @@ describe('Stripe Connect (POST /api/stripe/connect)', () => {
 
     expect(response.status).toBe(200)
     expect(mockStripeAccounts.create).toHaveBeenCalledWith(
-      expect.objectContaining({ type: 'express', country: 'GB', business_type: 'company' })
+      expect.objectContaining({
+        type: 'express',
+        country: 'GB',
+        business_type: 'company',
+        capabilities: { transfers: { requested: true }, card_payments: { requested: true } },
+      })
     )
   })
 
@@ -186,7 +195,11 @@ describe('Stripe Connect (POST /api/stripe/connect)', () => {
 
     expect(response.status).toBe(200)
     expect(mockStripeAccounts.create).toHaveBeenCalledWith(
-      expect.objectContaining({ country: 'US', business_type: 'individual' })
+      expect.objectContaining({
+        country: 'US',
+        business_type: 'individual',
+        capabilities: { transfers: { requested: true } },
+      })
     )
   })
 
