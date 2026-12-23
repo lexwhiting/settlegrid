@@ -552,9 +552,10 @@ export function createMiddleware(
       if (config.debug) throw error
       // The handler has already run, so the caller still gets its result. Tell
       // the developer on stderr (stdout carries the protocol in MCP stdio servers).
-      const reason = error instanceof SettleGridError ? `${error.code}: ${error.message}` : String(error)
+      // Only the SDK's own error code is logged: error text can hold server or header content.
+      const code = error instanceof SettleGridError ? error.code : 'UNKNOWN'
       console.error(
-        `[settlegrid] ${JSON.stringify(config.toolSlug)} ran ${JSON.stringify(method)}, but the charge was not confirmed. ${reason}`,
+        `[settlegrid] ${JSON.stringify(config.toolSlug)} ran ${JSON.stringify(method)}, but the charge was not confirmed (${code}).`,
       )
     }
 

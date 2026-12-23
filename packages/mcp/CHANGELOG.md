@@ -13,8 +13,9 @@ All notable changes to `@settlegrid/mcp`.
 - **`sg.wrap()` and `settlegridMiddleware()` wait for the charge before they return.** A serverless
   host that stops a process after its reply can no longer interrupt it. Each call now takes one
   more request to SettleGrid before it returns.
-- **A failed charge is reported.** The tool has already run, so its result is still returned, and the
-  reason is written to stderr. With `debug: true` the call throws instead, as before.
+- **A failed charge is reported.** The tool has already run, so its result is still returned, and one
+  line with an error code is written to stderr. With `debug: true` the call throws the full error
+  instead, as before.
 - **zod 4 is now required (`^4.6.6`).** This clears the npm audit warning for GHSA-mrhx-c7xc-m3w5,
   which has no zod 3 fix. It matters to your code only if you use the zod schemas this package exports
   (`pricingConfigSchema`, `generalizedPricingConfigSchema`, `templateManifestSchema`) or read the

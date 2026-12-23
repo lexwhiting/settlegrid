@@ -49,7 +49,7 @@ Before the first billed call: create an account at [settlegrid.ai](https://settl
 - **Budget enforcement** — consumers set spending limits, get HTTP 402 when exceeded
 - **Auto-refill** — automatic Stripe charges when balance drops below threshold
 - **LRU cache** — key validation cached for 5 minutes (configurable)
-- **Charged before the reply** — a wrapped call returns after its charge is confirmed, so a serverless host can't drop the charge. If the charge fails, the result is still returned and the reason is logged to stderr
+- **Charged before the reply** — a wrapped call returns after its charge is confirmed, so a serverless host can't drop the charge. If the charge fails, the result is still returned and an error code is logged to stderr
 - **6 pricing models** — per-invocation, per-token, per-byte, per-second, tiered, outcome-based
 
 ## REST API Middleware
