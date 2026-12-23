@@ -13,6 +13,9 @@ const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockHashApiKey, mo
     update: vi.fn(),
     set: vi.fn(),
     innerJoin: vi.fn(),
+    transaction: vi.fn(),
+    onConflictDoNothing: vi.fn(),
+    for: vi.fn(),
     then: vi.fn(),
     catch: vi.fn(),
   }
@@ -47,6 +50,7 @@ vi.mock('@/lib/db', () => ({
 }))
 
 vi.mock('@/lib/db/schema', () => ({
+  consumers: { id: 'id', globalBalanceCents: 'global_balance_cents' },
   apiKeys: {
     id: 'id',
     consumerId: 'consumer_id',
@@ -120,6 +124,8 @@ vi.mock('@/lib/metering', () => ({
   recordInvocationAsync: mockRecordInvocationAsync,
   incrementPeriodSpend: mockIncrementPeriodSpend,
   creditReferralCommission: vi.fn(),
+  invalidateBalanceCache: vi.fn(),
+  syncBudgetToRedis: vi.fn(),
 }))
 
 vi.mock('@/lib/fraud', () => ({
@@ -154,6 +160,8 @@ function resetMockDb() {
       vi.mocked(mockDb.then).mockImplementation((resolve?: (v: unknown) => unknown) => {
         return Promise.resolve(undefined).then(resolve)
       })
+    } else if (key === 'transaction') {
+      vi.mocked(mockDb.transaction).mockImplementation(async (fn: (tx: unknown) => unknown) => fn(mockDb))
     } else if (key === 'catch') {
       vi.mocked(mockDb.catch).mockReturnValue(mockDb)
     } else {
@@ -215,6 +223,7 @@ describe('Validate Key — Test Mode (POST /api/sdk/validate-key)', () => {
         ipAllowlist: null,
         isTestKey: false,
         developerId: 'dev-1',
+        generalBalanceCents: 0,
       }])
       // 2nd limit: developer tier lookup
       .mockResolvedValueOnce([{ tier: 'free' }])
@@ -285,11 +294,7 @@ describe('Meter — Test Mode (POST /api/sdk/meter)', () => {
       .mockResolvedValueOnce([{ isTestKey: false }])
       // apiKeys createdAt for fraud check
       .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
-      // balance check fallback
-      .mockResolvedValueOnce([{ id: 'bal-1', balanceCents: 1000 }])
-
-    // DB deduction
-    mockDb.returning.mockResolvedValueOnce([{ balanceCents: 990 }])
+    mockDb.for.mockResolvedValueOnce([{ balanceCents: 1000, limitCents: null, spentCents: 0, resetAt: null }])
     // Insert invocation
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 

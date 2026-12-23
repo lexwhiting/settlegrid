@@ -2,13 +2,14 @@ import { NextRequest } from 'next/server'
 import { z } from 'zod'
 import { eq, and, inArray } from 'drizzle-orm'
 import { db } from '@/lib/db'
-import { apiKeys, tools, consumerToolBalances, developers } from '@/lib/db/schema'
+import { apiKeys, tools, consumers, consumerToolBalances, developers } from '@/lib/db/schema'
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { parseBody, successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
 import { isIpInAllowlist } from '@/lib/ip-validation'
 import { isIpBlocked, trackFailedAuth } from '@/lib/fraud'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
+import { spendablePerCallCents } from '../general-credit'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -51,9 +52,12 @@ export const POST = withCors(async function POST(request: NextRequest) {
         ipAllowlist: apiKeys.ipAllowlist,
         isTestKey: apiKeys.isTestKey,
         developerId: tools.developerId,
+        pricingConfig: tools.pricingConfig,
+        generalBalanceCents: consumers.globalBalanceCents,
       })
       .from(apiKeys)
       .innerJoin(tools, eq(apiKeys.toolId, tools.id))
+      .innerJoin(consumers, eq(apiKeys.consumerId, consumers.id))
       .where(inArray(apiKeys.keyHash, keyHashes))
       .limit(1)
 
@@ -134,7 +138,13 @@ export const POST = withCors(async function POST(request: NextRequest) {
       )
       .limit(1)
 
-    const balanceCents = balance?.balanceCents ?? 0
+    // What one call may cost: credit held for this tool, or general credit up
+    // to the tool's published price (the same two sources /sdk/meter charges).
+    const balanceCents = spendablePerCallCents({
+      toolBalanceCents: balance?.balanceCents ?? 0,
+      generalBalanceCents: row.generalBalanceCents,
+      pricingConfig: row.pricingConfig,
+    })
 
     // Update lastUsedAt in the background (non-blocking)
     db.update(apiKeys)

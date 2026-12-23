@@ -13,6 +13,9 @@ const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockDetectFraud } 
     update: vi.fn(),
     set: vi.fn(),
     innerJoin: vi.fn(),
+    transaction: vi.fn(),
+    onConflictDoNothing: vi.fn(),
+    for: vi.fn(),
     then: vi.fn(),
     catch: vi.fn(),
   }
@@ -36,6 +39,7 @@ vi.mock('@/lib/db', () => ({
 }))
 
 vi.mock('@/lib/db/schema', () => ({
+  consumers: { id: 'id', globalBalanceCents: 'global_balance_cents' },
   apiKeys: {
     id: 'id',
     consumerId: 'consumer_id',
@@ -117,6 +121,8 @@ vi.mock('@/lib/metering', () => ({
   deductCreditsRedis: vi.fn().mockResolvedValue(null), // null = fallback to DB
   recordInvocationAsync: vi.fn(),
   incrementPeriodSpend: vi.fn(),
+  invalidateBalanceCache: vi.fn(),
+  syncBudgetToRedis: vi.fn(),
 }))
 
 vi.mock('@/lib/ip-validation', () => ({
@@ -154,6 +160,8 @@ function resetMockDb() {
       })
     } else if (key === 'catch') {
       vi.mocked(mockDb.catch).mockReturnValue(mockDb)
+    } else if (key === 'transaction') {
+      vi.mocked(mockDb.transaction).mockImplementation(async (fn: (tx: unknown) => unknown) => fn(mockDb))
     } else {
       vi.mocked((mockDb as Record<string, ReturnType<typeof vi.fn>>)[key]).mockReturnValue(mockDb)
     }
@@ -179,6 +187,7 @@ describe('Validate Key (POST /api/sdk/validate-key)', () => {
           toolSlug: 'my-tool',
           toolStatus: 'active',
           developerId: 'dev-1',
+          generalBalanceCents: 0,
         },
       ])
       .mockResolvedValueOnce([{ tier: 'starter' }]) // developer tier lookup
@@ -313,6 +322,7 @@ describe('Validate Key (POST /api/sdk/validate-key)', () => {
           toolSlug: 'my-tool',
           toolStatus: 'active',
           developerId: 'dev-1',
+          generalBalanceCents: 0,
         },
       ])
       .mockResolvedValueOnce([{ tier: 'free' }]) // developer tier
@@ -365,17 +375,13 @@ describe('Meter (POST /api/sdk/meter)', () => {
     // 1st limit = F2 auth: api-key lookup by hash (NEW first query)
     // 2nd limit = tool+dev lookup
     // 3rd limit = apiKeys createdAt for fraud check
-    // 4th limit = balance check
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
       .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }]) // key createdAt
-      .mockResolvedValueOnce([{ id: 'balance-1', balanceCents: 5000 }]) // balance check
 
-    // Balance deduction + invocation insert: .returning()
-    mockDb.returning
-      .mockResolvedValueOnce([{ balanceCents: 4995 }])  // balance deduction
-      .mockResolvedValueOnce([{ id: 'inv-1' }]) // invocation insert
+    mockDb.for.mockResolvedValueOnce([{ balanceCents: 5000, limitCents: null, spentCents: 0, resetAt: null }])
+    mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }]) // invocation insert
 
     const request = makeRequest('/api/sdk/meter', {
       toolSlug: 'my-tool',
@@ -421,7 +427,8 @@ describe('Meter (POST /api/sdk/meter)', () => {
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
       .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
-      .mockResolvedValueOnce([{ id: 'balance-1', balanceCents: 2 }])
+    mockDb.for.mockResolvedValueOnce([{ balanceCents: 4, limitCents: null, spentCents: 0, resetAt: null }]).mockResolvedValueOnce([])
+    mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 
     const request = makeRequest('/api/sdk/meter', {
       toolSlug: 'my-tool',
@@ -444,7 +451,8 @@ describe('Meter (POST /api/sdk/meter)', () => {
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
       .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
-      .mockResolvedValueOnce([]) // no balance
+    mockDb.for.mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 
     const request = makeRequest('/api/sdk/meter', {
       toolSlug: 'my-tool',

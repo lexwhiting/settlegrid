@@ -1,17 +1,20 @@
+import { createHash, randomUUID } from 'node:crypto'
 import { NextRequest } from 'next/server'
 import { z } from 'zod'
 import { eq, and, sql, inArray } from 'drizzle-orm'
 import { db } from '@/lib/db'
-import { tools, developers, consumers, consumerToolBalances, invocations, apiKeys } from '@/lib/db/schema'
+import { tools, developers, consumers, consumerToolBalances, invocations, apiKeys, referrals } from '@/lib/db/schema'
 import { successResponse, errorResponse, internalErrorResponse, parseBody } from '@/lib/api'
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
-import { checkBudget, deductCreditsRedis, recordInvocationAsync, incrementPeriodSpend } from '@/lib/metering'
+import { invalidateBalanceCache, syncBudgetToRedis } from '@/lib/metering'
+import { tryRedis } from '@/lib/redis'
 import { detectFraud } from '@/lib/fraud'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { suspiciousActivityEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
+import { publishedCallPriceCents } from '../general-credit'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -27,7 +30,27 @@ const meterSchema = z.object({
   latencyMs: z.number().int().min(0).optional(),
   isTestKey: z.boolean().optional(),
   referralCode: z.string().optional(),
+  // Same value on every retry of one call, so the call is charged once.
+  idempotencyKey: z.string().min(8).max(200).optional(),
 })
+
+/** Thrown inside the charge transaction, so that nothing it wrote is kept. */
+class ChargeRefused extends Error {
+  constructor(readonly code: 'BUDGET_EXCEEDED' | 'INSUFFICIENT_CREDITS') {
+    super(code)
+  }
+}
+
+/**
+ * One invocation id per API key and idempotency key. A repeat of the call then
+ * meets the invocations primary key instead of being stored and charged again.
+ */
+function invocationIdFor(keyId: string, idempotencyKey: string): string {
+  const hex = createHash('sha256').update(`${keyId}:${idempotencyKey}`).digest('hex')
+  return hex.slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')
+}
+
+const PERIOD_DAYS: Record<string, number> = { daily: 1, weekly: 7, monthly: 30 }
 
 export const POST = withCors(async function POST(request: NextRequest) {
   try {
@@ -77,6 +100,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
         developerId: tools.developerId,
         developerTier: developers.tier,
         developerIsFoundingMember: developers.isFoundingMember,
+        pricingConfig: tools.pricingConfig,
       })
       .from(tools)
       .innerJoin(developers, eq(tools.developerId, developers.id))
@@ -241,136 +265,147 @@ export const POST = withCors(async function POST(request: NextRequest) {
         .catch(() => {})
     }
 
-    // ── Budget check ──────────────────────────────────────────────────────────
-    const budgetResult = await checkBudget(body.consumerId, body.toolId, body.costCents)
-    if (!budgetResult.allowed) {
-      return errorResponse(
-        'Spending budget exceeded for this billing period.',
-        402,
-        'BUDGET_EXCEEDED'
-      )
+    // ── Charge ────────────────────────────────────────────────────────────────
+    // Always from the stored balances, which the proxy and top-ups also change.
+    // The spending limit, the buyer's debit, the developer's credit, a referral
+    // commission and the invocation are settled in one transaction, or not at all.
+    const { consumerId, toolId, costCents } = body
+    const heldForTool = and(eq(consumerToolBalances.consumerId, consumerId), eq(consumerToolBalances.toolId, toolId))
+    const charge = await db.transaction(async (tx) => {
+      // Locked until commit, so overlapping calls are checked one after another.
+      const [held] = await tx
+        .select({
+          balanceCents: consumerToolBalances.balanceCents,
+          limitCents: consumerToolBalances.spendingLimitCents,
+          period: consumerToolBalances.spendingLimitPeriod,
+          spentCents: consumerToolBalances.currentPeriodSpendCents,
+          resetAt: consumerToolBalances.periodResetAt,
+        })
+        .from(consumerToolBalances)
+        .where(heldForTool)
+        .for('update')
+      // Same order as the proxy: credit held for the tool, then general credit.
+      const fromTool = !!held && held.balanceCents >= costCents
+      const [general] = fromTool
+        ? []
+        : await tx
+            .select({ cents: consumers.globalBalanceCents })
+            .from(consumers)
+            .where(eq(consumers.id, consumerId))
+            .for('no key update')
+      const remainingBalanceCents = (fromTool ? held.balanceCents : (general?.cents ?? 0)) - costCents
+
+      // Stored before any money moves, so a repeated call stops here.
+      const id = body.idempotencyKey ? invocationIdFor(body.keyId, body.idempotencyKey) : randomUUID()
+      const [invocation] = await tx
+        .insert(invocations)
+        .values({
+          id,
+          toolId,
+          consumerId,
+          apiKeyId: body.keyId,
+          method: body.method,
+          costCents,
+          latencyMs: body.latencyMs ?? null,
+          status: 'success',
+          referralCode: body.referralCode ?? null,
+          isFlagged: fraudResult.flagged,
+          metadata: {
+            // Same marker the proxy records for a call paid from general credit.
+            ...(fromTool ? {} : { collectedFrom: 'global' }),
+            // For the reply to a repeat of this call.
+            ...(body.idempotencyKey ? { remainingBalanceCents } : {}),
+          },
+        })
+        .onConflictDoNothing({ target: invocations.id })
+        .returning({ id: invocations.id })
+
+      if (!invocation) {
+        const [first] = await tx.select().from(invocations).where(eq(invocations.id, id))
+        if (first?.method !== body.method || first.costCents !== costCents) return 'KEY_REUSED' as const
+        const stored = first.metadata as { remainingBalanceCents?: number } | null
+        return { id, remainingBalanceCents: stored?.remainingBalanceCents ?? 0, isFlagged: first.isFlagged }
+      }
+
+      if (held) {
+        const elapsed = held.resetAt !== null && held.resetAt <= new Date()
+        const spentCents = (elapsed ? 0 : held.spentCents) + costCents
+        if (held.limitCents !== null && spentCents > held.limitCents) throw new ChargeRefused('BUDGET_EXCEEDED')
+        await tx
+          .update(consumerToolBalances)
+          .set({
+            ...(fromTool ? { balanceCents: remainingBalanceCents } : {}),
+            currentPeriodSpendCents: spentCents,
+            ...(elapsed
+              ? { periodResetAt: new Date(Date.now() + (PERIOD_DAYS[held.period ?? ''] ?? 30) * 86_400_000) }
+              : {}),
+          })
+          .where(heldForTool)
+      }
+      if (!fromTool) {
+        const allowed = costCents <= publishedCallPriceCents(toolDev.pricingConfig) && remainingBalanceCents >= 0
+        if (!allowed) throw new ChargeRefused('INSUFFICIENT_CREDITS')
+        await tx.update(consumers).set({ globalBalanceCents: remainingBalanceCents }).where(eq(consumers.id, consumerId))
+      }
+
+      // Increment tool totalInvocations and totalRevenueCents
+      const now = new Date()
+      await tx
+        .update(tools)
+        .set({
+          totalInvocations: sql`${tools.totalInvocations} + 1`,
+          totalRevenueCents: sql`${tools.totalRevenueCents} + ${body.costCents}`,
+          updatedAt: sql`${now.toISOString()}::timestamptz`,
+        })
+        .where(eq(tools.id, body.toolId))
+
+      // Add developer share (gross — progressive take is applied at payout time)
+      await tx
+        .update(developers)
+        .set({
+          balanceCents: sql`${developers.balanceCents} + ${body.costCents}`,
+          updatedAt: sql`${now.toISOString()}::timestamptz`,
+        })
+        .where(eq(developers.id, toolDev.developerId))
+
+      if (body.referralCode) {
+        const commission = sql`(${costCents}::bigint * ${referrals.commissionPct} / 100)::int`
+        await tx
+          .update(referrals)
+          .set({ totalEarnedCents: sql`${referrals.totalEarnedCents} + ${commission}` })
+          .where(and(eq(referrals.referralCode, body.referralCode), eq(referrals.status, 'active')))
+      }
+
+      return { id, remainingBalanceCents, isFlagged: fraudResult.flagged }
+    }).catch((err: unknown) => {
+      if (err instanceof ChargeRefused) return err.code
+      throw err
+    })
+
+    if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
+    if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
+    if (charge === 'KEY_REUSED') {
+      return errorResponse('This idempotency key was used for a different call.', 409, 'IDEMPOTENCY_KEY_REUSED')
     }
 
-    // ── Try Redis-accelerated deduction (fast path) ───────────────────────────
-    const redisRemaining = await deductCreditsRedis(body.consumerId, body.toolId, body.costCents)
-
-    if (redisRemaining !== null) {
-      // Redis deduction succeeded — fire-and-forget DB writeback
-      recordInvocationAsync({
-        toolId: body.toolId,
-        consumerId: body.consumerId,
-        keyId: body.keyId,
-        method: body.method,
-        costCents: body.costCents,
-        latencyMs: body.latencyMs ?? null,
-        developerId: toolDev.developerId,
-        referralCode: body.referralCode,
-        isFlagged: fraudResult.flagged,
-      })
-
-      // Track budget spend
-      incrementPeriodSpend(body.consumerId, body.toolId, body.costCents)
-
-      // Fire-and-forget: mark tool as verified after first real invocation
-      markToolVerified(body.toolId)
-
-      return successResponse({
-        success: true,
-        remainingBalanceCents: redisRemaining,
-        costCents: body.costCents,
-        isFlagged: fraudResult.flagged || undefined,
-      })
-    }
-
-    // ── DB-only fallback (Redis unavailable or no cached balance) ─────────────
-    const [balance] = await db
-      .select({
-        id: consumerToolBalances.id,
-        balanceCents: consumerToolBalances.balanceCents,
-      })
-      .from(consumerToolBalances)
-      .where(
-        and(
-          eq(consumerToolBalances.consumerId, body.consumerId),
-          eq(consumerToolBalances.toolId, body.toolId)
-        )
-      )
-      .limit(1)
-
-    if (!balance || balance.balanceCents < body.costCents) {
-      return errorResponse('Insufficient credits.', 402, 'INSUFFICIENT_CREDITS')
-    }
-
-    // Atomic DB deduction
-    const [updatedBalance] = await db
-      .update(consumerToolBalances)
-      .set({
-        balanceCents: sql`${consumerToolBalances.balanceCents} - ${body.costCents}`,
-        currentPeriodSpendCents: sql`${consumerToolBalances.currentPeriodSpendCents} + ${body.costCents}`,
-      })
-      .where(
-        and(
-          eq(consumerToolBalances.id, balance.id),
-          sql`${consumerToolBalances.balanceCents} >= ${body.costCents}`
-        )
-      )
-      .returning({ balanceCents: consumerToolBalances.balanceCents })
-
-    if (!updatedBalance) {
-      return errorResponse('Insufficient credits (race condition).', 402, 'INSUFFICIENT_CREDITS')
-    }
-
-    // Increment tool totalInvocations and totalRevenueCents
-    const now = new Date()
-    await db
-      .update(tools)
-      .set({
-        totalInvocations: sql`${tools.totalInvocations} + 1`,
-        totalRevenueCents: sql`${tools.totalRevenueCents} + ${body.costCents}`,
-        updatedAt: sql`${now.toISOString()}::timestamptz`,
-      })
-      .where(eq(tools.id, body.toolId))
-
-    // Add developer share (gross — progressive take is applied at payout time)
-    await db
-      .update(developers)
-      .set({
-        balanceCents: sql`${developers.balanceCents} + ${body.costCents}`,
-        updatedAt: sql`${now.toISOString()}::timestamptz`,
-      })
-      .where(eq(developers.id, toolDev.developerId))
-
-    // Insert invocation record (with fraud flag if applicable)
-    const [invocation] = await db
-      .insert(invocations)
-      .values({
-        toolId: body.toolId,
-        consumerId: body.consumerId,
-        apiKeyId: body.keyId,
-        method: body.method,
-        costCents: body.costCents,
-        latencyMs: body.latencyMs ?? null,
-        status: 'success',
-        referralCode: body.referralCode ?? null,
-        isFlagged: fraudResult.flagged,
-      })
-      .returning({ id: invocations.id })
-
-    // Credit referral commission if applicable
-    if (body.referralCode && body.costCents > 0) {
-      const { creditReferralCommission } = await import('@/lib/metering')
-      creditReferralCommission(body.referralCode, body.costCents)
-    }
+    // Nothing reads the balance and limit saved in Redis any more. Clear them, so an
+    // earlier version (mid-deploy, or restored) starts again from the stored values.
+    await tryRedis(() =>
+      Promise.all([
+        invalidateBalanceCache(consumerId, toolId),
+        syncBudgetToRedis(consumerId, toolId, null, 0, null),
+      ]),
+    )
 
     // Fire-and-forget: mark tool as verified after first real invocation
     markToolVerified(body.toolId)
 
     return successResponse({
       success: true,
-      remainingBalanceCents: updatedBalance.balanceCents,
+      remainingBalanceCents: charge.remainingBalanceCents,
       costCents: body.costCents,
-      invocationId: invocation.id,
-      isFlagged: fraudResult.flagged || undefined,
+      invocationId: charge.id,
+      isFlagged: charge.isFlagged || undefined,
     })
   } catch (error) {
     return internalErrorResponse(error)

@@ -1,0 +1,426 @@
+/**
+ * Charges on the SDK path: tool credit, then general credit (credit packs, grants).
+ * Runs the real validate-key and meter routes, and in the last group the real SDK
+ * calling them. Redis, key hashing, fraud, rate limiting, email and logging are faked.
+ *
+ * pglite runs transactions one at a time. To run the overlap tests with real lock
+ * contention, point SDK_CHARGE_TEST_PG_URL at any scratch PostgreSQL server: every
+ * test here then runs on 12 connections, in a temporary schema that is dropped after.
+ */
+import { readdirSync, readFileSync } from 'node:fs'
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { PGlite } from '@electric-sql/pglite'
+import { drizzle } from 'drizzle-orm/pglite'
+import { drizzle as drizzleServer } from 'drizzle-orm/postgres-js'
+import postgres from 'postgres'
+import { NextRequest } from 'next/server'
+
+const holder = vi.hoisted(() => ({ db: null as unknown }))
+const redis = vi.hoisted(() => ({ store: new Map<string, unknown>() }))
+
+vi.mock('@/lib/db', () => ({ get db() { return holder.db } }))
+vi.mock('@/lib/redis', () => {
+  const add = (key: string, by: number) => {
+    const next = Number(redis.store.get(key) ?? 0) + by
+    redis.store.set(key, next)
+    return next
+  }
+  const client = {
+    exists: async (key: string) => (redis.store.has(key) ? 1 : 0),
+    get: async (key: string) => redis.store.get(key) ?? null,
+    set: async (key: string, value: unknown) => void redis.store.set(key, value),
+    incrby: async (key: string, by: number) => add(key, by),
+    decrby: async (key: string, by: number) => add(key, -by),
+    del: async (key: string) => void redis.store.delete(key),
+  }
+  return { getRedis: () => client, tryRedis: async (fn: () => Promise<unknown>) => fn() }
+})
+vi.mock('@/lib/crypto', () => ({ apiKeyHashCandidates: (key: string) => [key] }))
+vi.mock('@/lib/fraud', () => ({
+  detectFraud: vi.fn(async () => ({ flagged: false, reasons: [], signals: [], riskScore: 0 })),
+  isIpBlocked: vi.fn(async () => false),
+  trackFailedAuth: vi.fn(async () => undefined),
+}))
+vi.mock('@/lib/rate-limit', () => ({
+  sdkLimiter: {},
+  checkRateLimit: vi.fn(async () => ({ success: true })),
+  checkTieredRateLimit: vi.fn(async () => ({ success: true })),
+  getClientIp: () => '203.0.113.9',
+}))
+vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: vi.fn() }))
+vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn() }))
+vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
+
+import { settlegrid } from '@settlegrid/mcp'
+import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
+import { POST as meter } from '@/app/api/sdk/meter/route'
+import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/route'
+import { checkBudget, deductCreditsRedis, incrementPeriodSpend, recordInvocationAsync } from '@/lib/metering'
+import { publishedCallPriceCents } from '@/app/api/sdk/general-credit'
+
+const DEV = '10000000-0000-4000-8000-000000000001'
+const TOOL = '20000000-0000-4000-8000-000000000001'
+const BUYER = '30000000-0000-4000-8000-000000000001'
+const OTHER_BUYER = '30000000-0000-4000-8000-000000000002'
+const KEY_ID = '40000000-0000-4000-8000-000000000001'
+const KEY = 'sg_live_general_credit_test_key'
+const PRICE = { model: 'per-invocation', defaultCostCents: 5 }
+
+interface TestDb {
+  exec(sql: string): Promise<unknown>
+  query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>
+  close(): Promise<void>
+}
+let pg: TestDb
+
+async function openDb(): Promise<TestDb> {
+  const url = process.env.SDK_CHARGE_TEST_PG_URL
+  if (!url) {
+    const lite = new PGlite()
+    holder.db = drizzle(lite)
+    return lite
+  }
+  const schema = `sdk_charge_${Date.now()}`
+  const server = postgres(url, { max: 12, onnotice: () => {}, connection: { search_path: schema } })
+  await server.unsafe(`CREATE SCHEMA ${schema}`)
+  holder.db = drizzleServer(server)
+  return {
+    exec: async (sql) => server.unsafe(sql),
+    query: async <T,>(sql: string, params: unknown[] = []) => ({
+      rows: [...(await server.unsafe(sql, params as never[]))] as T[],
+    }),
+    close: async () => {
+      await server.unsafe(`DROP SCHEMA ${schema} CASCADE`)
+      await server.end()
+    },
+  }
+}
+
+beforeAll(async () => {
+  pg = await openDb()
+  await pg.exec(`
+    CREATE TABLE developers (
+      id uuid PRIMARY KEY, tier text NOT NULL DEFAULT 'free', is_founding_member boolean NOT NULL DEFAULT false,
+      balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE tools (
+      id uuid PRIMARY KEY, developer_id uuid NOT NULL, slug text NOT NULL, status text NOT NULL DEFAULT 'active',
+      pricing_config jsonb, total_invocations integer NOT NULL DEFAULT 0,
+      total_revenue_cents integer NOT NULL DEFAULT 0, verified boolean NOT NULL DEFAULT false,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE consumers (id uuid PRIMARY KEY, global_balance_cents integer NOT NULL DEFAULT 0);
+    CREATE TABLE consumer_tool_balances (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid NOT NULL, tool_id uuid NOT NULL,
+      balance_cents integer NOT NULL DEFAULT 0, spending_limit_cents integer, spending_limit_period text,
+      current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz,
+      UNIQUE (consumer_id, tool_id)
+    );
+    CREATE TABLE api_keys (
+      id uuid PRIMARY KEY, consumer_id uuid NOT NULL, tool_id uuid NOT NULL, key_hash text NOT NULL,
+      status text NOT NULL DEFAULT 'active', is_test_key boolean NOT NULL DEFAULT false,
+      ip_allowlist jsonb, last_used_at timestamptz, created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE invocations (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tool_id uuid NOT NULL, consumer_id uuid NOT NULL,
+      api_key_id uuid NOT NULL, method text NOT NULL, cost_cents integer NOT NULL, latency_ms integer,
+      status text NOT NULL, session_id text, is_test boolean NOT NULL DEFAULT false, referral_code text,
+      is_flagged boolean NOT NULL DEFAULT false, metadata jsonb, created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE referrals (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), referral_code text NOT NULL, commission_pct integer NOT NULL,
+      total_earned_cents integer NOT NULL DEFAULT 0, status text NOT NULL
+    );
+  `)
+}, 60_000)
+
+afterAll(async () => {
+  await pg?.close()
+})
+
+/** Reset to one priced tool and a buyer with the given credit. `tool: null` stores no per-tool row. */
+async function setup(opts: { tool?: number | null; general?: number; pricing?: unknown; limit?: number }) {
+  const { tool = null, general = 0, pricing = PRICE, limit = null } = opts
+  redis.store.clear()
+  await pg.exec('TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations, referrals')
+  await pg.exec(`
+    INSERT INTO developers (id) VALUES ('${DEV}');
+    INSERT INTO tools (id, developer_id, slug) VALUES ('${TOOL}', '${DEV}', 'my-tool');
+    INSERT INTO consumers VALUES ('${BUYER}', ${general}), ('${OTHER_BUYER}', 700);
+    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
+    INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents, spending_limit_cents)
+      SELECT '${BUYER}', '${TOOL}', ${tool}, ${limit} WHERE ${tool !== null};
+    INSERT INTO referrals (referral_code, commission_pct, status) VALUES ('REF1', 20, 'active'), ('OLD', 20, 'revoked');
+  `)
+  if (pricing) await pg.query('UPDATE tools SET pricing_config = $1', [JSON.stringify(pricing)])
+}
+
+/** Every amount a charge can move. */
+async function money() {
+  const one = async (sql: string) => (await pg.query<{ v: number | null }>(sql)).rows[0]?.v ?? null
+  return {
+    tool: await one('SELECT balance_cents v FROM consumer_tool_balances'),
+    general: await one(`SELECT global_balance_cents v FROM consumers WHERE id = '${BUYER}'`),
+    developer: await one('SELECT balance_cents v FROM developers'),
+    revenue: await one('SELECT total_revenue_cents v FROM tools'),
+    calls: await one('SELECT count(*)::int v FROM invocations'),
+  }
+}
+
+const commissions = async () =>
+  (await pg.query('SELECT total_earned_cents v FROM referrals ORDER BY referral_code DESC')).rows.map((r) => r.v)
+
+const request = (path: string, body: unknown) =>
+  new NextRequest(`https://settlegrid.ai${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': KEY },
+    body: JSON.stringify(body),
+  })
+
+const charge = (costCents: number, extra: Record<string, unknown> = {}, route = meter) =>
+  route(
+    request('/api/sdk/meter', {
+      ...{ toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents },
+      ...extra,
+    }),
+  )
+
+beforeEach(() => setup({}))
+
+describe('POST /api/sdk/validate-key balance', () => {
+  it.each([
+    ['general credit only, up to the published price', { general: 1000 }, 5],
+    ['general credit below the published price', { general: 3 }, 3],
+    ['tool credit above the published price', { tool: 400, general: 1000 }, 400],
+    ['neither is enough alone: the larger, never the sum', { tool: 3, general: 4 }, 4],
+    ['no credit', {}, 0],
+    ['general credit, but the tool has no published price', { general: 1000, pricing: null }, 0],
+  ])('%s', async (_name, credit, expected) => {
+    await setup(credit)
+    const res = await validateKey(request('/api/sdk/validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
+    expect(await res.json()).toMatchObject({ valid: true, isTestKey: false, balanceCents: expected })
+  })
+})
+
+describe('POST /api/sdk/meter with general credit', () => {
+  it('charges general credit when the buyer holds none for the tool', async () => {
+    await setup({ general: 100 })
+    const res = await charge(5)
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({ success: true, costCents: 5, remainingBalanceCents: 95 })
+    expect(await money()).toEqual({ tool: null, general: 95, developer: 5, revenue: 5, calls: 1 })
+    const { rows } = await pg.query('SELECT cost_cents, status, metadata FROM invocations')
+    expect(rows).toEqual([{ cost_cents: 5, status: 'success', metadata: { collectedFrom: 'global' } }])
+    const other = await pg.query(`SELECT global_balance_cents v FROM consumers WHERE id = '${OTHER_BUYER}'`)
+    expect(other.rows).toEqual([{ v: 700 }])
+  })
+
+  it('uses credit held for the tool first, free of the published-price cap', async () => {
+    await setup({ tool: 303, general: 100 })
+    expect((await charge(300)).status).toBe(200)
+    expect(await money()).toEqual({ tool: 3, general: 100, developer: 300, revenue: 300, calls: 1 })
+
+    // 3 cents are left for the tool, so the next call moves on to general credit whole.
+    expect((await charge(5)).status).toBe(200)
+    expect(await money()).toEqual({ tool: 3, general: 95, developer: 305, revenue: 305, calls: 2 })
+  })
+
+  it.each([
+    ['above the published price', { general: 1000 }, 6],
+    ['when the tool has no published price', { general: 1000, pricing: null }, 1],
+    ['above both balances, even if their sum covers it', { tool: 3, general: 4 }, 5],
+  ])('refuses a cost %s and moves nothing', async (_name, credit, cost) => {
+    await setup(credit)
+    const before = await money()
+    const res = await charge(cost)
+
+    expect(res.status).toBe(402)
+    expect(await res.json()).toMatchObject({ code: 'INSUFFICIENT_CREDITS' })
+    expect(await money()).toEqual(before)
+  })
+
+  it.each([
+    ['general credit', { general: 100 }],
+    ['tool credit', { tool: 100 }],
+  ])('a failure at the last write keeps nothing (%s), and a retry charges once', async (_name, credit) => {
+    await setup(credit)
+    const before = await money()
+    const send = () => charge(5, { idempotencyKey: 'call-0001', referralCode: 'REF1' })
+    await pg.exec('ALTER TABLE referrals ADD CONSTRAINT referrals_down CHECK (total_earned_cents = 0) NOT VALID')
+    try {
+      expect((await send()).status).toBe(500)
+    } finally {
+      await pg.exec('ALTER TABLE referrals DROP CONSTRAINT referrals_down')
+    }
+    expect([await money(), await commissions()]).toEqual([before, [0, 0]])
+
+    expect((await send()).status).toBe(200)
+    expect(await money()).toMatchObject({ developer: 5, revenue: 5, calls: 1 })
+    expect(await commissions()).toEqual([1, 0])
+  })
+})
+
+describe('POST /api/sdk/meter and the other charge paths share the stored values', () => {
+  it('counts the credit and the period spend that the proxy has stored', async () => {
+    await setup({ tool: 100, limit: 40 })
+    expect((await charge(10)).status).toBe(200)
+    const proxyCharge = `UPDATE consumer_tool_balances
+      SET balance_cents = balance_cents - 25, current_period_spend_cents = current_period_spend_cents + 25`
+    await pg.exec(proxyCharge)
+    expect(await (await charge(10)).json()).toMatchObject({ code: 'BUDGET_EXCEEDED' })
+
+    await pg.exec(`${proxyCharge}, spending_limit_cents = NULL`)
+    await pg.exec(proxyCharge) // 15 cents are left
+    expect((await charge(10)).status).toBe(200)
+    expect(await (await charge(10)).json()).toMatchObject({ code: 'INSUFFICIENT_CREDITS' })
+    expect(await money()).toMatchObject({ tool: 5, developer: 20, calls: 2 })
+  })
+
+  it('never takes more than the credit when /meter-with-metadata calls overlap', async () => {
+    await setup({ tool: 12 })
+    const calls = [meter, meterWithMetadata, meter, meterWithMetadata].map((route) => charge(5, {}, route))
+    expect((await Promise.all(calls)).map((r) => r.status).sort()).toEqual([200, 200, 402, 402])
+    expect(await money()).toMatchObject({ tool: 2, developer: 10, revenue: 10, calls: 2 })
+  })
+
+  it('works beside a charge that the earlier version accepted from its saved balance', async () => {
+    await setup({ tool: 20, limit: 20 })
+    await checkBudget(BUYER, TOOL, 5)
+    expect(await deductCreditsRedis(BUYER, TOOL, 5)).toBe(15)
+    expect((await charge(10)).status).toBe(200) // before the earlier version stores its 5 cents
+    const call = { toolId: TOOL, consumerId: BUYER, keyId: KEY_ID, developerId: DEV, method: 'search', latencyMs: 1 }
+    recordInvocationAsync({ ...call, costCents: 5 })
+    incrementPeriodSpend(BUYER, TOOL, 5)
+    await vi.waitFor(async () => expect(await money()).toMatchObject({ tool: 5, developer: 15, revenue: 15, calls: 2 }))
+
+    // Its saved copies were cleared, so it too now sees both charges.
+    expect(await deductCreditsRedis(BUYER, TOOL, 6)).toBeNull()
+    expect(await checkBudget(BUYER, TOOL, 6)).toMatchObject({ allowed: false, currentSpendCents: 15 })
+  })
+
+  it('leaves the saved-balance helpers without a caller', () => {
+    const helper = /\b(deductCreditsRedis|recordInvocationAsync|incrementPeriodSpend|checkBudget|hydrateBalance)\b/
+    const files = (readdirSync('src', { recursive: true }) as string[]).filter((f) => /^(?!.*__tests__).*\.tsx?$/.test(f))
+    expect(files.filter((f) => helper.test(readFileSync(`src/${f}`, 'utf8')))).toEqual(['lib/metering.ts'])
+  })
+
+  it.each([
+    ['general credit', { general: 12 }, { tool: null, general: 2 }],
+    ['tool credit', { tool: 12 }, { tool: 2, general: 0 }],
+  ])('never takes more than the balance when calls overlap (%s)', async (_name, credit, left) => {
+    await setup(credit)
+    const statuses = (await Promise.all([1, 2, 3, 4].map(() => charge(5)))).map((r) => r.status)
+
+    expect(statuses.sort()).toEqual([200, 200, 402, 402])
+    expect(await money()).toEqual({ ...left, developer: 10, revenue: 10, calls: 2 })
+  })
+})
+
+describe('POST /api/sdk/meter spending limit', () => {
+  it.each([
+    ['general credit', { tool: 0, general: 1000 }],
+    ['tool credit', { tool: 1000 }],
+  ])('overlapping calls cannot pass it together (%s)', async (_name, credit) => {
+    await setup({ ...credit, limit: 5 })
+    const replies = await Promise.all([1, 2, 3].map(() => charge(5)))
+
+    expect(replies.map((r) => r.status).sort()).toEqual([200, 402, 402])
+    const refused = replies.find((r) => r.status === 402)
+    expect(await refused?.json()).toMatchObject({ code: 'BUDGET_EXCEEDED' })
+    expect(await money()).toMatchObject({ developer: 5, revenue: 5, calls: 1 })
+  })
+
+  it.each([
+    ['daily', 1],
+    ['weekly', 7],
+    ['monthly', 30],
+  ])('starts a new %s period once, then applies again', async (period, days) => {
+    await setup({ tool: 100, limit: 5 })
+    await pg.query(
+      `UPDATE consumer_tool_balances SET current_period_spend_cents = 5, spending_limit_period = $1,
+       period_reset_at = now() - interval '1 hour'`,
+      [period],
+    )
+    expect((await charge(5)).status).toBe(200)
+    expect((await charge(5)).status).toBe(402)
+    const { rows } = await pg.query(
+      `SELECT current_period_spend_cents spent, round(extract(epoch FROM period_reset_at - now()) / 86400)::int days
+       FROM consumer_tool_balances`,
+    )
+    expect(rows).toEqual([{ spent: 5, days }])
+  })
+})
+
+describe('POST /api/sdk/meter with an idempotency key', () => {
+  const KEYED = { idempotencyKey: 'call-0001' }
+
+  it.each([
+    ['general credit', { general: 100 }],
+    ['tool credit', { tool: 100 }],
+  ])('charges competing and later repeats once, with the first reply (%s)', async (_name, credit) => {
+    await setup(credit)
+    const send = () => charge(5, { ...KEYED, referralCode: 'REF1' })
+    const replies = await Promise.all([1, 2, 3, 4].map(send)) // none has been stored yet
+    expect((await charge(5, { idempotencyKey: 'call-0002', referralCode: 'OLD' })).status).toBe(200)
+    replies.push(await send()) // after another charge has changed the balance
+
+    expect(replies.map((r) => r.status)).toEqual([200, 200, 200, 200, 200])
+    const bodies = await Promise.all(replies.map((r) => r.json()))
+    expect(bodies[0]).toMatchObject({ remainingBalanceCents: 95, costCents: 5 })
+    for (const body of bodies) expect(body).toEqual(bodies[0])
+    expect(await money()).toMatchObject({ developer: 10, revenue: 10, calls: 2 })
+    expect(await commissions()).toEqual([1, 0])
+  })
+
+  it('refuses a key reused for another call', async () => {
+    await setup({ tool: 100 })
+    expect((await charge(5, KEYED)).status).toBe(200)
+    const reused = await charge(6, KEYED)
+    expect(reused.status).toBe(409)
+    expect(await reused.json()).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' })
+    expect(await money()).toMatchObject({ tool: 95, developer: 5, calls: 1 })
+  })
+
+  it('keeps the key free after a refusal, and answers a repeat with no credit or limit left', async () => {
+    await setup({ tool: 0, limit: 5 })
+    expect((await charge(5, KEYED)).status).toBe(402)
+    await pg.exec('UPDATE consumer_tool_balances SET balance_cents = 5')
+    for (let i = 0; i < 2; i++) expect((await charge(5, KEYED)).status).toBe(200)
+    expect(await money()).toMatchObject({ tool: 0, developer: 5, calls: 1 })
+  })
+})
+
+describe('publishedCallPriceCents', () => {
+  it.each([
+    [{ model: 'per-invocation', defaultCostCents: 1, methods: { a: { costCents: 9 }, b: { costCents: 2 } } }, 9],
+    [{ model: 'outcome', outcomeConfig: { successCostCents: 30 } }, 30],
+    [{ model: 'per-invocation', defaultCostCents: 5, outcomeConfig: { successCostCents: 30 } }, 5],
+    [{ defaultCostCents: '900' }, 0],
+  ])('%j is %i', (pricing, expected) => {
+    expect(publishedCallPriceCents(pricing)).toBe(expected)
+  })
+})
+
+describe('the SDK, for a buyer with only general credit', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('runs the tool, and charges once when the first reply is lost and it retries', async () => {
+    await setup({ general: 100 })
+    let charges = 0
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
+      if (url.endsWith('/validate-key')) return validateKey(req)
+      const reply = await meter(req)
+      return url.endsWith('/meter') && ++charges === 1 ? new Response('{}', { status: 503 }) : reply
+    })
+    // `debug` makes the SDK wait for the charge.
+    const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: { defaultCostCents: 5 } })
+
+    expect(await sg.wrap(async () => 'result')({}, { headers: { 'x-api-key': KEY } })).toBe('result')
+    expect(charges).toBe(2)
+    expect(await money()).toEqual({ tool: null, general: 95, developer: 5, revenue: 5, calls: 1 })
+  })
+})

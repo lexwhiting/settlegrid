@@ -1,0 +1,49 @@
+/**
+ * General credit (credit packs, referral and academic grants) on the SDK path.
+ *
+ * The proxy accepts a buyer's general credit when the credit held for the tool
+ * can't cover a call. These helpers give the SDK routes the same rule.
+ *
+ * One difference needs a guard. The proxy prices a call from the tool's stored
+ * pricing, but on the SDK path the tool's own code reports the cost. Credit held
+ * for a tool can only ever be spent on that tool; general credit can be spent
+ * anywhere, so a single call may take at most the tool's published price.
+ */
+const cents = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
+
+/**
+ * The highest fixed price per call in a tool's stored pricing: its default, a
+ * method's price, or the success price of outcome pricing. For per-unit pricing it
+ * is the price of one unit. 0, when there is none, makes general credit unusable.
+ */
+export function publishedCallPriceCents(pricingConfig: unknown): number {
+  if (!pricingConfig || typeof pricingConfig !== 'object') return 0
+  const config = pricingConfig as {
+    model?: unknown
+    defaultCostCents?: unknown
+    methods?: Record<string, { costCents?: unknown } | null> | null
+    outcomeConfig?: { successCostCents?: unknown } | null
+  }
+  return Math.max(
+    cents(config.defaultCostCents),
+    config.model === 'outcome' ? cents(config.outcomeConfig?.successCostCents) : 0,
+    ...Object.values(config.methods ?? {}).map((method) => cents(method?.costCents)),
+  )
+}
+
+/**
+ * The most one call to this tool can cost the buyer. A call is paid from one
+ * source, never split, so this is the larger of the two and not their sum. The
+ * SDK compares it with a call's cost before running the tool.
+ */
+export function spendablePerCallCents(params: {
+  toolBalanceCents: number
+  generalBalanceCents: number
+  pricingConfig: unknown
+}): number {
+  return Math.max(
+    params.toolBalanceCents,
+    Math.min(params.generalBalanceCents, publishedCallPriceCents(params.pricingConfig)),
+  )
+}
