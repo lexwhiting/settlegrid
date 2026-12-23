@@ -321,6 +321,45 @@ function getCostCents(pricingConfig: unknown): number {
 }
 
 /**
+ * Takes the cost of one call from the buyer: whole from the credit held for the
+ * tool, or else whole from general credit. Each UPDATE applies only if the balance
+ * covers the cost, so overlapping calls can leave nothing to take. `cents` is what
+ * was really taken; callers credit the developer with that, never with the price.
+ */
+async function collectFromBuyer(params: {
+  consumerId: string
+  toolId: string
+  costCents: number
+}): Promise<{ cents: number; from: 'per_tool' | 'global' | 'none' }> {
+  const { consumerId, toolId, costCents } = params
+
+  const [toolDebit] = await db
+    .update(consumerToolBalances)
+    .set({
+      balanceCents: sql`${consumerToolBalances.balanceCents} - ${costCents}`,
+      currentPeriodSpendCents: sql`${consumerToolBalances.currentPeriodSpendCents} + ${costCents}`,
+    })
+    .where(
+      and(
+        eq(consumerToolBalances.consumerId, consumerId),
+        eq(consumerToolBalances.toolId, toolId),
+        sql`${consumerToolBalances.balanceCents} >= ${costCents}`
+      )
+    )
+    .returning({ balanceCents: consumerToolBalances.balanceCents })
+  if (toolDebit) return { cents: costCents, from: 'per_tool' }
+
+  const [globalDebit] = await db
+    .update(consumers)
+    .set({ globalBalanceCents: sql`${consumers.globalBalanceCents} - ${costCents}` })
+    .where(and(eq(consumers.id, consumerId), sql`${consumers.globalBalanceCents} >= ${costCents}`))
+    .returning({ globalBalanceCents: consumers.globalBalanceCents })
+  if (globalDebit) return { cents: costCents, from: 'global' }
+
+  return { cents: 0, from: 'none' }
+}
+
+/**
  * Builds the set of headers to forward to the upstream tool.
  * Uses a WHITELIST approach to prevent open-relay and header injection attacks.
  */
@@ -796,33 +835,19 @@ async function handleProxy(
         const latencyMs = Date.now() - startTime
 
         if (!auth.isTestKey && costCents > 0) {
-          // Deduct from per-tool balance first; fallback to global
-          const [updatedBalance] = await db
-            .update(consumerToolBalances)
-            .set({
-              balanceCents: sql`${consumerToolBalances.balanceCents} - ${costCents}`,
-              currentPeriodSpendCents: sql`${consumerToolBalances.currentPeriodSpendCents} + ${costCents}`,
-            })
-            .where(
-              and(
-                eq(consumerToolBalances.consumerId, auth.consumerId),
-                eq(consumerToolBalances.toolId, auth.toolId),
-                sql`${consumerToolBalances.balanceCents} >= ${costCents}`
-              )
+          const collected = await collectFromBuyer({ consumerId: auth.consumerId, toolId: auth.toolId, costCents })
+          if (collected.cents === 0) {
+            // Overlapping calls spent the credit after the check above. No tool has
+            // run for this call, so refuse it, and release the claim: a retry must be
+            // charged, not answered as a duplicate.
+            if (idemKey && claimOwned) await releaseCharge(idemKey)
+            return errorResponse(
+              `Insufficient balance. Required: ${costCents} cents.`,
+              402,
+              'INSUFFICIENT_BALANCE',
+              requestId,
+              { requiredCents: costCents }
             )
-            .returning({ balanceCents: consumerToolBalances.balanceCents })
-
-          if (!updatedBalance) {
-            // Try global balance fallback
-            await db
-              .update(consumers)
-              .set({ globalBalanceCents: sql`${consumers.globalBalanceCents} - ${costCents}` })
-              .where(
-                and(
-                  eq(consumers.id, auth.consumerId),
-                  sql`${consumers.globalBalanceCents} >= ${costCents}`
-                )
-              )
           }
 
           // Awaited — see proxy.billing_update_error rationale above.
@@ -1043,58 +1068,24 @@ async function handleProxy(
     let collectedFrom: 'per_tool' | 'global' | 'none' = 'none'
 
     if (actualCost > 0) {
-      // Atomic per-tool balance deduction (conditional on sufficient funds).
-      const [updatedBalance] = await db
-        .update(consumerToolBalances)
-        .set({
-          balanceCents: sql`${consumerToolBalances.balanceCents} - ${actualCost}`,
-          currentPeriodSpendCents: sql`${consumerToolBalances.currentPeriodSpendCents} + ${actualCost}`,
+      const collected = await collectFromBuyer({ consumerId: auth.consumerId, toolId: auth.toolId, costCents: actualCost })
+      collectedCents = collected.cents
+      collectedFrom = collected.from
+
+      if (collectedCents === 0) {
+        // Both conditional UPDATEs failed — the consumer's balance was
+        // drained by a concurrent invocation between our pre-check and
+        // this deduct. The upstream already ran. Log at ERROR level (not
+        // warn) so ops can reconcile, and return the response to the
+        // consumer without crediting the developer.
+        logger.error('proxy.balance_race_unpaid_invocation', {
+          slug,
+          consumerId: auth.consumerId,
+          toolId: auth.toolId,
+          costCents: actualCost,
+          requestId,
+          message: 'Concurrent invocation drained balance between pre-check and deduct. Upstream shipped; no charge collected; developer not credited.',
         })
-        .where(
-          and(
-            eq(consumerToolBalances.consumerId, auth.consumerId),
-            eq(consumerToolBalances.toolId, auth.toolId),
-            sql`${consumerToolBalances.balanceCents} >= ${actualCost}`
-          )
-        )
-        .returning({ balanceCents: consumerToolBalances.balanceCents })
-
-      if (updatedBalance) {
-        collectedCents = actualCost
-        collectedFrom = 'per_tool'
-      } else {
-        // Per-tool balance insufficient — fallback to global balance.
-        const [globalDeduct] = await db
-          .update(consumers)
-          .set({
-            globalBalanceCents: sql`${consumers.globalBalanceCents} - ${actualCost}`,
-          })
-          .where(
-            and(
-              eq(consumers.id, auth.consumerId),
-              sql`${consumers.globalBalanceCents} >= ${actualCost}`
-            )
-          )
-          .returning({ globalBalanceCents: consumers.globalBalanceCents })
-
-        if (globalDeduct) {
-          collectedCents = actualCost
-          collectedFrom = 'global'
-        } else {
-          // Both conditional UPDATEs failed — the consumer's balance was
-          // drained by a concurrent invocation between our pre-check and
-          // this deduct. The upstream already ran. Log at ERROR level (not
-          // warn) so ops can reconcile, and return the response to the
-          // consumer without crediting the developer.
-          logger.error('proxy.balance_race_unpaid_invocation', {
-            slug,
-            consumerId: auth.consumerId,
-            toolId: auth.toolId,
-            costCents: actualCost,
-            requestId,
-            message: 'Concurrent invocation drained balance between pre-check and deduct. Upstream shipped; no charge collected; developer not credited.',
-          })
-        }
       }
       // Only credit tool revenue + developer balance if we actually collected.
       if (collectedCents > 0) {
@@ -2862,54 +2853,45 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
     const latencyMs = Date.now() - startTime
     const actualCost = !isTestKey ? costCents : 0
 
-    // Bill at original tool's rate
-    if (actualCost > 0) {
-      const [updatedBalance] = await db
-        .update(consumerToolBalances)
-        .set({
-          balanceCents: sql`${consumerToolBalances.balanceCents} - ${actualCost}`,
-          currentPeriodSpendCents: sql`${consumerToolBalances.currentPeriodSpendCents} + ${actualCost}`,
-        })
-        .where(
-          and(
-            eq(consumerToolBalances.consumerId, consumerId),
-            eq(consumerToolBalances.toolId, toolId),
-            sql`${consumerToolBalances.balanceCents} >= ${actualCost}`
-          )
-        )
-        .returning({ balanceCents: consumerToolBalances.balanceCents })
+    // Bill at original tool's rate, and credit only what was collected.
+    const { cents: collectedCents, from: collectedFrom } = actualCost > 0
+      ? await collectFromBuyer({ consumerId, toolId, costCents: actualCost })
+      : { cents: 0, from: 'none' as const }
 
-      if (!updatedBalance) {
-        await db
-          .update(consumers)
-          .set({
-            globalBalanceCents: sql`${consumers.globalBalanceCents} - ${actualCost}`,
-          })
-          .where(
-            and(
-              eq(consumers.id, consumerId),
-              sql`${consumers.globalBalanceCents} >= ${actualCost}`
-            )
-          )
-      }
-
+    if (collectedCents > 0) {
       // Credit the original developer
       // Awaited — see proxy.billing_update_error rationale above.
       try {
         await Promise.all([
           db.update(tools).set({
             totalInvocations: sql`${tools.totalInvocations} + 1`,
-            totalRevenueCents: sql`${tools.totalRevenueCents} + ${actualCost}`,
+            totalRevenueCents: sql`${tools.totalRevenueCents} + ${collectedCents}`,
             updatedAt: new Date(),
           }).where(eq(tools.id, toolId)),
           db.update(developers).set({
-            balanceCents: sql`${developers.balanceCents} + ${actualCost}`,
+            balanceCents: sql`${developers.balanceCents} + ${collectedCents}`,
             updatedAt: new Date(),
           }).where(eq(developers.id, developerId)),
         ])
       } catch (err) {
         logger.error('proxy.failover_billing_update_error', { slug, requestId }, err)
       }
+    } else if (actualCost > 0) {
+      // As on the main path: the fallback tool has already run, so deliver its
+      // response, credit no one, and log it for reconciliation.
+      logger.error('proxy.balance_race_unpaid_invocation', {
+        slug,
+        consumerId,
+        toolId,
+        costCents: actualCost,
+        requestId,
+        failover: true,
+        message: 'Concurrent invocation drained balance before the failover debit. Response shipped; no charge collected; developer not credited.',
+      })
+      db.update(tools)
+        .set({ totalInvocations: sql`${tools.totalInvocations} + 1`, updatedAt: new Date() })
+        .where(eq(tools.id, toolId))
+        .catch(() => {})
     }
 
     // Record the invocation
@@ -2918,7 +2900,7 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
       consumerId,
       apiKeyId: keyId,
       method: `proxy:${request.method}`,
-      costCents: actualCost,
+      costCents: collectedCents,
       latencyMs,
       status: 'success',
       isTest: isTestKey,
@@ -2929,6 +2911,9 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
         originalSlug: slug,
         fallbackSlug: fallback.slug,
         originalStatus,
+        intendedCostCents: actualCost,
+        collectedCostCents: collectedCents,
+        collectedFrom,
       },
     }).then(() => {}).catch(() => {})
 
@@ -2937,7 +2922,7 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
       originalSlug: slug,
       fallbackSlug: fallback.slug,
       consumerId,
-      costCents: actualCost,
+      costCents: collectedCents,
       originalStatus,
       fallbackStatus,
       latencyMs,
@@ -2954,7 +2939,7 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
     })
 
     responseHeaders.set('X-SettleGrid-Proxy', 'true')
-    responseHeaders.set('X-SettleGrid-Cost-Cents', String(actualCost))
+    responseHeaders.set('X-SettleGrid-Cost-Cents', String(collectedCents))
     responseHeaders.set('X-SettleGrid-Latency-Ms', String(latencyMs))
     responseHeaders.set('X-Powered-By', 'SettleGrid (settlegrid.ai)')
     responseHeaders.set('X-SettleGrid-Tool', slug)
@@ -2965,7 +2950,7 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
 
     // Return the fallback response
     return injectAttributionAndReturn(
-      fallbackResponse, responseHeaders, fallbackStatus, slug, actualCost, 'api-key'
+      fallbackResponse, responseHeaders, fallbackStatus, slug, collectedCents, 'api-key'
     )
   } catch (err) {
     logger.error('proxy.failover_error', {

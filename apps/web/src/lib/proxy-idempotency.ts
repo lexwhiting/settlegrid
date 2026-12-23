@@ -103,7 +103,8 @@ export async function claimCharge(
  * Called ONLY at known no-charge exits (upstream error, SSRF block,
  * non-2xx-without-failover, pre-debit returns) — NEVER on a successful charge
  * (that would re-open the double-charge) and NEVER on a debit-time CAS-miss
- * (accept the TTL-bounded missed charge). Best-effort: a Redis outage here just
+ * after a tool has run (accept the TTL-bounded missed charge). A cache hit whose
+ * debit misses is refused with nothing delivered, so it does release. Best-effort: a Redis outage here just
  * leaves the key to self-expire at the TTL.
  */
 export async function releaseCharge(key: string): Promise<void> {
