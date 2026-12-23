@@ -174,7 +174,12 @@ describe('Stripe Connect (POST /api/stripe/connect)', () => {
 
     expect(response.status).toBe(200)
     expect(mockStripeAccounts.create).toHaveBeenCalledWith(
-      expect.objectContaining({ type: 'express', country: 'GB', business_type: 'company' })
+      expect.objectContaining({
+        type: 'express',
+        country: 'GB',
+        business_type: 'company',
+        capabilities: { transfers: { requested: true }, card_payments: { requested: true } },
+      })
     )
   })
 
@@ -190,7 +195,11 @@ describe('Stripe Connect (POST /api/stripe/connect)', () => {
 
     expect(response.status).toBe(200)
     expect(mockStripeAccounts.create).toHaveBeenCalledWith(
-      expect.objectContaining({ country: 'US', business_type: 'individual' })
+      expect.objectContaining({
+        country: 'US',
+        business_type: 'individual',
+        capabilities: { transfers: { requested: true } },
+      })
     )
   })
 

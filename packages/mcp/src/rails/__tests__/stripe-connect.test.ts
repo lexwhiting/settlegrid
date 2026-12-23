@@ -179,10 +179,21 @@ describe('startOnboarding', () => {
       type: 'express',
       email: 'gb@example.com',
       metadata: { developerId: 'dev_gb' },
-      capabilities: { transfers: { requested: true } },
+      capabilities: {
+        transfers: { requested: true },
+        card_payments: { requested: true },
+      },
       country: 'GB',
       business_type: 'company',
     })
+  })
+
+  it.each(['US', ' us '])('asks for transfers only for a US account (%j)', async (country) => {
+    mocks.accountsCreate.mockResolvedValue({ id: 'acct_US' })
+    await adapter.startOnboarding({ developerId: 'dev_us', email: 'us@example.com', country })
+    expect(mocks.accountsCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ country: 'US', capabilities: { transfers: { requested: true } } }),
+    )
   })
 
   it('rejects a country that is not an ISO alpha-2 code, before calling Stripe', async () => {
