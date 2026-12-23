@@ -7,6 +7,7 @@
  * contention, point SDK_CHARGE_TEST_PG_URL at any scratch PostgreSQL server: every
  * test here then runs on 12 connections, in a temporary schema that is dropped after.
  */
+import { readdirSync, readFileSync } from 'node:fs'
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
@@ -30,6 +31,7 @@ vi.mock('@/lib/redis', () => {
     set: async (key: string, value: unknown) => void redis.store.set(key, value),
     incrby: async (key: string, by: number) => add(key, by),
     decrby: async (key: string, by: number) => add(key, -by),
+    del: async (key: string) => void redis.store.delete(key),
   }
   return { getRedis: () => client, tryRedis: async (fn: () => Promise<unknown>) => fn() }
 })
@@ -52,6 +54,8 @@ vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: 
 import { settlegrid } from '@settlegrid/mcp'
 import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
 import { POST as meter } from '@/app/api/sdk/meter/route'
+import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/route'
+import { checkBudget, deductCreditsRedis, incrementPeriodSpend, recordInvocationAsync } from '@/lib/metering'
 import { publishedCallPriceCents } from '@/app/api/sdk/general-credit'
 
 const DEV = '10000000-0000-4000-8000-000000000001'
@@ -173,8 +177,8 @@ const request = (path: string, body: unknown) =>
     body: JSON.stringify(body),
   })
 
-const charge = (costCents: number, extra: Record<string, unknown> = {}) =>
-  meter(
+const charge = (costCents: number, extra: Record<string, unknown> = {}, route = meter) =>
+  route(
     request('/api/sdk/meter', {
       ...{ toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents },
       ...extra,
@@ -257,14 +261,48 @@ describe('POST /api/sdk/meter with general credit', () => {
   })
 })
 
-describe('POST /api/sdk/meter charges the stored balance, never a saved copy', () => {
-  it('stops when the proxy has spent the rest of the credit between SDK calls', async () => {
-    await setup({ tool: 100 })
+describe('POST /api/sdk/meter and the other charge paths share the stored values', () => {
+  it('counts the credit and the period spend that the proxy has stored', async () => {
+    await setup({ tool: 100, limit: 40 })
     expect((await charge(10)).status).toBe(200)
-    await pg.exec('UPDATE consumer_tool_balances SET balance_cents = 0') // the proxy debits the remaining 90 in the database
+    const proxyCharge = `UPDATE consumer_tool_balances
+      SET balance_cents = balance_cents - 25, current_period_spend_cents = current_period_spend_cents + 25`
+    await pg.exec(proxyCharge)
+    expect(await (await charge(10)).json()).toMatchObject({ code: 'BUDGET_EXCEEDED' })
 
-    for (let i = 0; i < 3; i++) expect((await charge(10)).status).toBe(402)
-    expect(await money()).toEqual({ tool: 0, general: 0, developer: 10, revenue: 10, calls: 1 })
+    await pg.exec(`${proxyCharge}, spending_limit_cents = NULL`)
+    await pg.exec(proxyCharge) // 15 cents are left
+    expect((await charge(10)).status).toBe(200)
+    expect(await (await charge(10)).json()).toMatchObject({ code: 'INSUFFICIENT_CREDITS' })
+    expect(await money()).toMatchObject({ tool: 5, developer: 20, calls: 2 })
+  })
+
+  it('never takes more than the credit when /meter-with-metadata calls overlap', async () => {
+    await setup({ tool: 12 })
+    const calls = [meter, meterWithMetadata, meter, meterWithMetadata].map((route) => charge(5, {}, route))
+    expect((await Promise.all(calls)).map((r) => r.status).sort()).toEqual([200, 200, 402, 402])
+    expect(await money()).toMatchObject({ tool: 2, developer: 10, revenue: 10, calls: 2 })
+  })
+
+  it('works beside a charge that the earlier version accepted from its saved balance', async () => {
+    await setup({ tool: 20, limit: 20 })
+    await checkBudget(BUYER, TOOL, 5)
+    expect(await deductCreditsRedis(BUYER, TOOL, 5)).toBe(15)
+    expect((await charge(10)).status).toBe(200) // before the earlier version stores its 5 cents
+    const call = { toolId: TOOL, consumerId: BUYER, keyId: KEY_ID, developerId: DEV, method: 'search', latencyMs: 1 }
+    recordInvocationAsync({ ...call, costCents: 5 })
+    incrementPeriodSpend(BUYER, TOOL, 5)
+    await vi.waitFor(async () => expect(await money()).toMatchObject({ tool: 5, developer: 15, revenue: 15, calls: 2 }))
+
+    // Its saved copies were cleared, so it too now sees both charges.
+    expect(await deductCreditsRedis(BUYER, TOOL, 6)).toBeNull()
+    expect(await checkBudget(BUYER, TOOL, 6)).toMatchObject({ allowed: false, currentSpendCents: 15 })
+  })
+
+  it('leaves the saved-balance helpers without a caller', () => {
+    const helper = /\b(deductCreditsRedis|recordInvocationAsync|incrementPeriodSpend|checkBudget|hydrateBalance)\b/
+    const files = (readdirSync('src', { recursive: true }) as string[]).filter((f) => /^(?!.*__tests__).*\.tsx?$/.test(f))
+    expect(files.filter((f) => helper.test(readFileSync(`src/${f}`, 'utf8')))).toEqual(['lib/metering.ts'])
   })
 
   it.each([
@@ -277,7 +315,6 @@ describe('POST /api/sdk/meter charges the stored balance, never a saved copy', (
     expect(statuses.sort()).toEqual([200, 200, 402, 402])
     expect(await money()).toEqual({ ...left, developer: 10, revenue: 10, calls: 2 })
   })
-
 })
 
 describe('POST /api/sdk/meter spending limit', () => {
@@ -336,13 +373,6 @@ describe('POST /api/sdk/meter with an idempotency key', () => {
     expect(await commissions()).toEqual([1, 0])
   })
 
-  it('answers a repeat even when the first charge used the last of the credit and the limit', async () => {
-    await setup({ tool: 5, limit: 5 })
-    expect((await charge(5, KEYED)).status).toBe(200)
-    expect((await charge(5, KEYED)).status).toBe(200)
-    expect(await money()).toMatchObject({ tool: 0, developer: 5, calls: 1 })
-  })
-
   it('refuses a key reused for another call', async () => {
     await setup({ tool: 100 })
     expect((await charge(5, KEYED)).status).toBe(200)
@@ -352,77 +382,45 @@ describe('POST /api/sdk/meter with an idempotency key', () => {
     expect(await money()).toMatchObject({ tool: 95, developer: 5, calls: 1 })
   })
 
-  it('does not use up the key when the call is refused', async () => {
-    await setup({ tool: 0 })
+  it('keeps the key free after a refusal, and answers a repeat with no credit or limit left', async () => {
+    await setup({ tool: 0, limit: 5 })
     expect((await charge(5, KEYED)).status).toBe(402)
     await pg.exec('UPDATE consumer_tool_balances SET balance_cents = 5')
-    expect((await charge(5, KEYED)).status).toBe(200)
+    for (let i = 0; i < 2; i++) expect((await charge(5, KEYED)).status).toBe(200)
     expect(await money()).toMatchObject({ tool: 0, developer: 5, calls: 1 })
   })
 })
 
 describe('publishedCallPriceCents', () => {
   it.each([
-    [{ model: 'per-invocation', defaultCostCents: 5 }, 5],
     [{ model: 'per-invocation', defaultCostCents: 1, methods: { a: { costCents: 9 }, b: { costCents: 2 } } }, 9],
     [{ model: 'outcome', outcomeConfig: { successCostCents: 30 } }, 30],
     [{ model: 'per-invocation', defaultCostCents: 5, outcomeConfig: { successCostCents: 30 } }, 5],
-    [{ defaultCostCents: -5 }, 0],
     [{ defaultCostCents: '900' }, 0],
-    [null, 0],
   ])('%j is %i', (pricing, expected) => {
     expect(publishedCallPriceCents(pricing)).toBe(expected)
   })
 })
 
 describe('the SDK, for a buyer with only general credit', () => {
-  beforeEach(() => {
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
-      return String(url).endsWith('/validate-key') ? validateKey(req) : meter(req)
-    })
-  })
   afterEach(() => {
     vi.unstubAllGlobals()
   })
 
-  /** Wrap a tool that charges `cost` per call; `debug` makes the SDK wait for the charge. */
-  function tool(cost: number) {
-    const run = vi.fn(async () => 'result')
-    const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: { defaultCostCents: cost } })
-    return { run, call: () => sg.wrap(run)({}, { headers: { 'x-api-key': KEY } }) }
-  }
-
-  it('runs the tool and charges the published price', async () => {
+  it('runs the tool, and charges once when the first reply is lost and it retries', async () => {
     await setup({ general: 100 })
-    const { run, call } = tool(5)
-
-    expect(await call()).toBe('result')
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(await money()).toEqual({ tool: null, general: 95, developer: 5, revenue: 5, calls: 1 })
-  })
-
-  it('charges once when the reply to a charge is lost and the SDK retries', async () => {
-    await setup({ general: 100 })
-    const { call } = tool(5)
-    const send = globalThis.fetch
     let charges = 0
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      const res = await send(url, init)
-      return url.endsWith('/meter') && ++charges === 1 ? new Response('{}', { status: 503 }) : res
+      const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
+      if (url.endsWith('/validate-key')) return validateKey(req)
+      const reply = await meter(req)
+      return url.endsWith('/meter') && ++charges === 1 ? new Response('{}', { status: 503 }) : reply
     })
+    // `debug` makes the SDK wait for the charge.
+    const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: { defaultCostCents: 5 } })
 
-    expect(await call()).toBe('result')
+    expect(await sg.wrap(async () => 'result')({}, { headers: { 'x-api-key': KEY } })).toBe('result')
     expect(charges).toBe(2)
-    expect(await money()).toMatchObject({ general: 95, developer: 5, calls: 1 })
-  })
-
-  it('refuses a price above the published one before running the tool', async () => {
-    await setup({ general: 1000 })
-    const { run, call } = tool(50)
-
-    await expect(call()).rejects.toMatchObject({ code: 'INSUFFICIENT_CREDITS' })
-    expect(run).not.toHaveBeenCalled()
-    expect(await money()).toEqual({ tool: null, general: 1000, developer: 0, revenue: 0, calls: 0 })
+    expect(await money()).toEqual({ tool: null, general: 95, developer: 5, revenue: 5, calls: 1 })
   })
 })

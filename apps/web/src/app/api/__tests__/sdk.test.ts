@@ -121,6 +121,8 @@ vi.mock('@/lib/metering', () => ({
   deductCreditsRedis: vi.fn().mockResolvedValue(null), // null = fallback to DB
   recordInvocationAsync: vi.fn(),
   incrementPeriodSpend: vi.fn(),
+  invalidateBalanceCache: vi.fn(),
+  syncBudgetToRedis: vi.fn(),
 }))
 
 vi.mock('@/lib/ip-validation', () => ({

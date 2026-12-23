@@ -2,12 +2,6 @@
 
 All notable changes to `@settlegrid/mcp`.
 
-## Unreleased
-
-### Added
-- **Each metering call carries an `idempotencyKey`.** Retries of one call send the same key, so the
-  server charges the call once even when its first response is lost. No code change is needed.
-
 ## 0.3.0 — 2026-06-06
 
 Security release. The metering call now authenticates.

@@ -7,6 +7,8 @@ import { tools, developers, consumers, consumerToolBalances, invocations, apiKey
 import { successResponse, errorResponse, internalErrorResponse, parseBody } from '@/lib/api'
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
+import { invalidateBalanceCache, syncBudgetToRedis } from '@/lib/metering'
+import { tryRedis } from '@/lib/redis'
 import { detectFraud } from '@/lib/fraud'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
@@ -385,6 +387,15 @@ export const POST = withCors(async function POST(request: NextRequest) {
     if (charge === 'KEY_REUSED') {
       return errorResponse('This idempotency key was used for a different call.', 409, 'IDEMPOTENCY_KEY_REUSED')
     }
+
+    // Nothing reads the balance and limit saved in Redis any more. Clear them, so an
+    // earlier version (mid-deploy, or restored) starts again from the stored values.
+    await tryRedis(() =>
+      Promise.all([
+        invalidateBalanceCache(consumerId, toolId),
+        syncBudgetToRedis(consumerId, toolId, null, 0, null),
+      ]),
+    )
 
     // Fire-and-forget: mark tool as verified after first real invocation
     markToolVerified(body.toolId)

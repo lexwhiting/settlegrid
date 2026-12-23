@@ -124,6 +124,8 @@ vi.mock('@/lib/metering', () => ({
   recordInvocationAsync: mockRecordInvocationAsync,
   incrementPeriodSpend: mockIncrementPeriodSpend,
   creditReferralCommission: vi.fn(),
+  invalidateBalanceCache: vi.fn(),
+  syncBudgetToRedis: vi.fn(),
 }))
 
 vi.mock('@/lib/fraud', () => ({
