@@ -534,11 +534,23 @@ export async function processPayout(
           .set({
             balanceCents: sql`${developers.balanceCents} + ${grossCents}`,
             updatedAt: new Date(),
-            ...(isTerminal
-              ? { stripeConnectStatus: 'needs_reconnect' as const }
-              : {}),
           })
           .where(eq(developers.id, developerId))
+
+        if (isTerminal) {
+          // Flag only the account this payout was sent to. The developer
+          // may have replaced it while the transfer was in flight, and
+          // the replacement must not inherit the old account's failure.
+          await tx
+            .update(developers)
+            .set({ stripeConnectStatus: 'needs_reconnect' })
+            .where(
+              and(
+                eq(developers.id, developerId),
+                eq(developers.stripeConnectId, stripeConnectId),
+              ),
+            )
+        }
 
         await tx
           .update(payouts)

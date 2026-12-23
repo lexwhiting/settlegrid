@@ -1,8 +1,8 @@
 import { NextRequest } from 'next/server'
 import { z } from 'zod'
-import { eq } from 'drizzle-orm'
+import { and, eq, isNull } from 'drizzle-orm'
 import { db } from '@/lib/db'
-import { developers } from '@/lib/db/schema'
+import { auditLogs, developers } from '@/lib/db/schema'
 import { requireDeveloper } from '@/lib/middleware/auth'
 import {
   parseBody,
@@ -13,10 +13,12 @@ import {
 } from '@/lib/api'
 import { getAppUrl } from '@/lib/env'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
-import { writeAuditLog } from '@/lib/audit'
+import { writeAuditLog, type AuditAction } from '@/lib/audit'
 import { createStripeRailAdapter } from '@settlegrid/mcp'
 import type { StripeClient } from '@settlegrid/mcp'
 import { getStripeClient } from '@/lib/rails'
+import { isConnectAccountGone } from '@/lib/stripe-connect-account'
+import { logger } from '@/lib/logger'
 import {
   routeDeveloper,
   UnsupportedCountryError,
@@ -161,8 +163,9 @@ export async function POST(request: NextRequest) {
       throw err
     }
 
+    const stripe = getStripeClient()
     const adapter = createStripeRailAdapter({
-      stripe: getStripeClient() as unknown as StripeClient,
+      stripe: stripe as unknown as StripeClient,
       appUrl: getAppUrl(),
       // P3.RAIL1 D15 fix: pass the router-decided account type
       // explicitly so the adapter no longer defaults it. router.ts
@@ -175,7 +178,17 @@ export async function POST(request: NextRequest) {
     // link step fails, the next retry reuses the already-persisted ID
     // instead of creating an orphan duplicate account. Matches the
     // pre-refactor persist order exactly.
-    const existingAccountId = developer.stripeConnectId ?? undefined
+    //
+    // A stored account that Stripe says is gone (deleted, or no longer
+    // connected to the platform) can never be onboarded again, so reusing
+    // it would fail on every attempt. Start a new account instead. Any
+    // other Stripe error is thrown and leaves the stored account alone.
+    const storedAccountId = developer.stripeConnectId ?? undefined
+    const replacedAccountId =
+      storedAccountId && (await isConnectAccountGone(stripe, storedAccountId))
+        ? storedAccountId
+        : undefined
+    const existingAccountId = replacedAccountId ? undefined : storedAccountId
     const { externalId, created } = await adapter.ensureAccount({
       developerId: auth.id,
       email: auth.email,
@@ -187,26 +200,85 @@ export async function POST(request: NextRequest) {
       businessType: body.entityType,
     })
 
+    // The account this developer is onboarded with. Usually the one
+    // ensureAccount returned; see the lost-race case below.
+    let accountId = externalId
+
     if (created) {
-      await db
-        .update(developers)
-        .set({
-          stripeConnectId: externalId,
-          stripeConnectStatus: 'pending',
-          updatedAt: new Date(),
+      // Store the new account only if the record still holds what this
+      // request read. Two overlapping requests can each create an account;
+      // the first to store wins, and the other must not overwrite it.
+      // A replacement and its audit entry are stored together or not at
+      // all, so the old-to-new link is never lost: if the entry can't be
+      // written, the old account stays on record and a retry starts over.
+      const stored = await db.transaction(async (tx) => {
+        const updated = await tx
+          .update(developers)
+          .set({
+            stripeConnectId: externalId,
+            stripeConnectStatus: 'pending',
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(developers.id, auth.id),
+              storedAccountId
+                ? eq(developers.stripeConnectId, storedAccountId)
+                : isNull(developers.stripeConnectId),
+            ),
+          )
+          .returning({ id: developers.id })
+
+        if (updated.length > 0 && replacedAccountId) {
+          await tx.insert(auditLogs).values({
+            developerId: auth.id,
+            action: 'billing.stripe_connect_account_replaced' satisfies AuditAction,
+            resourceType: 'stripe_account',
+            resourceId: externalId,
+            details: { replacedAccountId, newAccountId: externalId },
+            ipAddress: request.headers.get('x-forwarded-for') ?? null,
+            userAgent: request.headers.get('user-agent') ?? null,
+          })
+        }
+        return updated
+      })
+
+      if (stored.length === 0) {
+        // Another request stored its account first. Onboard with that one,
+        // so every link we return points at the account on record. The one
+        // created here stays empty and is never linked.
+        const [current] = await db
+          .select({ stripeConnectId: developers.stripeConnectId })
+          .from(developers)
+          .where(eq(developers.id, auth.id))
+          .limit(1)
+        if (!current?.stripeConnectId) {
+          throw new Error('stripe connect: account changed while onboarding started')
+        }
+        accountId = current.stripeConnectId
+        logger.warn('stripe.connect.duplicate_account_unused', {
+          developerId: auth.id,
+          unusedAccountId: externalId,
+          accountId,
         })
-        .where(eq(developers.id, auth.id))
+      } else if (replacedAccountId) {
+        logger.warn('stripe.connect.account_replaced', {
+          developerId: auth.id,
+          replacedAccountId,
+          newAccountId: externalId,
+        })
+      }
     }
 
-    const { url } = await adapter.createOnboardingLink(externalId)
+    const { url } = await adapter.createOnboardingLink(accountId)
 
     writeAuditLog({
       developerId: auth.id,
       action: 'billing.stripe_connect_started',
       resourceType: 'stripe_account',
-      resourceId: externalId,
+      resourceId: accountId,
       details: {
-        stripeAccountId: externalId,
+        stripeAccountId: accountId,
         accountType,
         countryIso: body.countryIso.toUpperCase(),
         entityType: body.entityType,
