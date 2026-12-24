@@ -11,7 +11,7 @@ import { addRestTransform } from './add-rest.js'
  * mutates the target repo's package.json to add this dep (without
  * running npm install).
  */
-export const SETTLEGRID_MCP_RANGE = '^0.1.1'
+export const SETTLEGRID_MCP_RANGE = '^0.4.0'
 
 // Cap for how many source files the runner will consider — bounded so
 // pathologically large repos can't stall the add command. Mirrors the

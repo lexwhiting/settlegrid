@@ -9,7 +9,7 @@
  *   - sg.wrap(handler, { method })
  * Emitting real-API code per step 1 of the prompt ("confirm the exact
  * signatures; cite line numbers"). The generated code compiles + runs
- * against the actually-published @settlegrid/mcp@0.1.1.
+ * against the actually-published @settlegrid/mcp@0.4.0.
  */
 import type { Collection, JSCodeshift } from 'jscodeshift'
 
