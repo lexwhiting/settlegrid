@@ -1415,14 +1415,12 @@ export default function SettingsPage() {
                               </Link>
                             )}
                             {profile?.stripeConnectStatus === 'needs_reconnect' && (
-                              // The trigger route flips this status when
-                              // Stripe returns account_invalid or
-                              // insufficient_capabilities — both signal
-                              // the connected account stopped accepting
-                              // payouts. Re-onboarding through Stripe's
-                              // Express flow is the recovery path.
+                              // Set when a payout fails for good, when the
+                              // developer's bank refuses one, or when Stripe
+                              // restricts the account. Stripe's Express
+                              // onboarding shows what it still needs.
                               <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">
-                                Stripe rejected a recent payout because your connected account stopped accepting transfers. Re-onboard to restore payouts.
+                                Your payouts are paused because Stripe can&apos;t pay your connected account right now. Reconnect to see what Stripe needs. Your balance is not affected.
                               </p>
                             )}
                           </>
