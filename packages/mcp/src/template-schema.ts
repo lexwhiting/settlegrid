@@ -37,7 +37,7 @@ import { z } from 'zod'
  * Implementation note: the http/https restriction is expressed as a
  * `.regex()` rather than a `.refine()` callback. Both forms enforce
  * the rule at runtime, but only `.regex()` survives the round-trip
- * through `zod-to-json-schema` — a refine is a user-supplied JS
+ * through `z.toJSONSchema` — a refine is a user-supplied JS
  * predicate that has no JSON Schema equivalent and is silently
  * dropped, which would mean external validators consuming
  * `schemas/template.schema.json` wouldn't enforce the scheme
@@ -258,7 +258,7 @@ export function safeValidateTemplateManifest(
   if (result.success) {
     return { success: true, data: result.data }
   }
-  const errors = result.error.errors.map((e) => {
+  const errors = result.error.issues.map((e) => {
     const pathStr = e.path.join('.')
     return pathStr ? `${pathStr}: ${e.message}` : e.message
   })

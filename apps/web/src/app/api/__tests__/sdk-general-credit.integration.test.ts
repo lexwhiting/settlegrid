@@ -51,7 +51,7 @@ vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: vi.fn() }))
 vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn() }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 
-import { settlegrid } from '@settlegrid/mcp'
+import { settlegrid, settlegridMiddleware } from '@settlegrid/mcp'
 import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
 import { POST as meter } from '@/app/api/sdk/meter/route'
 import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/route'
@@ -416,11 +416,46 @@ describe('the SDK, for a buyer with only general credit', () => {
       const reply = await meter(req)
       return url.endsWith('/meter') && ++charges === 1 ? new Response('{}', { status: 503 }) : reply
     })
-    // `debug` makes the SDK wait for the charge.
     const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: { defaultCostCents: 5 } })
 
     expect(await sg.wrap(async () => 'result')({}, { headers: { 'x-api-key': KEY } })).toBe('result')
     expect(charges).toBe(2)
     expect(await money()).toEqual({ tool: null, general: 95, developer: 5, revenue: 5, calls: 1 })
+  })
+
+  const pricing = { defaultCostCents: 5 }
+  it.each([
+    ['sg.wrap()', () => settlegrid.init({ toolSlug: 'my-tool', pricing }).wrap(async () => 'result')({}, { headers: { 'x-api-key': KEY } })],
+    [
+      'settlegridMiddleware()',
+      () =>
+        settlegridMiddleware({ toolSlug: 'my-tool', pricing })(
+          new Request('https://tool.example/search', { headers: { 'x-api-key': KEY } }),
+          () => new Response('result'),
+        ).then((r) => r.text()),
+    ],
+  ])('%s: the charge is stored, once, by the time the call returns', async (_name, run) => {
+    await setup({ general: 100 })
+    const sent: RequestInit[] = []
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
+      if (url.endsWith('/validate-key')) return validateKey(req)
+      if (!url.endsWith('/meter')) return new Response('{}')
+      const reply = await meter(req)
+      // The charge is stored, but its first reply is lost, so the SDK sends it again.
+      return sent.push(init) === 1 ? new Response('{}', { status: 503 }) : reply
+    })
+
+    expect(await run()).toBe('result')
+    const once = { tool: null, general: 95, developer: 5, revenue: 5, calls: 1 }
+    expect(await money()).toEqual(once)
+
+    const bodies = sent.map((init) => JSON.parse(String(init.body)))
+    expect(bodies).toHaveLength(2)
+    expect(bodies[0].idempotencyKey).toEqual(expect.any(String))
+    expect(bodies[1].idempotencyKey).toBe(bodies[0].idempotencyKey)
+    const reused = await meter(request('/api/sdk/meter', { ...bodies[0], costCents: 6 }))
+    expect(reused.status).toBe(409)
+    expect(await money()).toEqual(once)
   })
 })

@@ -5,7 +5,7 @@
 [![npm version](https://img.shields.io/npm/v/@settlegrid/mcp.svg)](https://www.npmjs.com/package/@settlegrid/mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 
-SettleGrid enables developers to add per-call billing to MCP tools, REST APIs, AI agents, and model endpoints. Real-time Redis metering, automated Stripe payouts, and multi-protocol settlement (MCP, x402, AP2, Visa TAP).
+SettleGrid enables developers to add per-call billing to MCP tools, REST APIs, AI agents, and model endpoints. Per-call metering, automated Stripe payouts, and multi-protocol settlement (MCP, x402, AP2, Visa TAP).
 
 ## Quick Start
 
@@ -44,12 +44,12 @@ Before the first billed call: create an account at [settlegrid.ai](https://settl
 
 ## Features
 
-- **Redis metering** — DECRBY on the hot path, async DB writeback
+- **Per-call metering** — each call is checked against the consumer's credit and charged once, even when the SDK retries the request
 - **Per-method pricing** — different costs for different operations
 - **Budget enforcement** — consumers set spending limits, get HTTP 402 when exceeded
 - **Auto-refill** — automatic Stripe charges when balance drops below threshold
 - **LRU cache** — key validation cached for 5 minutes (configurable)
-- **Fire-and-forget metering** — doesn't block your response
+- **Charged before the reply** — a wrapped call returns after its charge is confirmed, so a serverless host can't drop the charge. If the charge fails, the result is still returned and an error code is logged to stderr
 - **6 pricing models** — per-invocation, per-token, per-byte, per-second, tiered, outcome-based
 
 ## REST API Middleware
@@ -151,7 +151,7 @@ settlegrid.init({
   toolSlug: 'my-tool',      // Required — registered on settlegrid.ai
   pricing: { ... },          // Required — pricing configuration
   apiUrl: 'https://settlegrid.ai', // Optional — API base URL
-  debug: false,              // Optional — sync metering + console logs
+  debug: false,              // Optional — throw when a call can't be charged
   cacheTtlMs: 300000,       // Optional — key validation cache TTL (5 min default)
   timeoutMs: 5000,           // Optional — API request timeout (5s default)
 })

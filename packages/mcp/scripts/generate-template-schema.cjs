@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Post-build hook — reads the built Zod schema, converts it to a
- * JSON Schema draft-07 document via `zod-to-json-schema`, and writes
+ * JSON Schema draft-07 document with `z.toJSONSchema`, and writes
  * the result to `packages/mcp/schemas/template.schema.json`.
  *
  * Invoked by the `postbuild` npm script so a fresh `npm run build`
@@ -54,13 +54,23 @@ if (!templateManifestSchema) {
   process.exit(1)
 }
 
-const { zodToJsonSchema } = require('zod-to-json-schema')
+const { z } = require('zod')
 
-const jsonSchema = zodToJsonSchema(templateManifestSchema, {
-  name: 'TemplateManifest',
-  $refStrategy: 'none',
-  target: 'jsonSchema7',
+// `io: 'input'` describes what a manifest author writes, so fields with a default
+// stay optional.
+const { $schema, ...definition } = z.toJSONSchema(templateManifestSchema, {
+  target: 'draft-7',
+  io: 'input',
+  // Unknown fields are a mistake in a manifest, so keep the published schema closed.
+  override: ({ jsonSchema }) => {
+    if (jsonSchema.properties) jsonSchema.additionalProperties = false
+  },
 })
+const jsonSchema = {
+  $ref: '#/definitions/TemplateManifest',
+  definitions: { TemplateManifest: definition },
+  $schema,
+}
 
 // Output location is also overridable so tests can write to a tmpdir
 // rather than clobbering the real `packages/mcp/schemas/` during a

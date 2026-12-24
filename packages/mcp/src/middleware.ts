@@ -535,7 +535,8 @@ export function createMiddleware(
     // 3. Execute the handler
     const result = await handler()
 
-    // 4. Meter the invocation (fire and forget in non-debug mode)
+    // 4. Charge for the call before returning. A serverless host can stop the
+    // process once the reply is sent, which would drop a charge still in flight.
     const context: InvocationContext = {
       consumerId: validation.consumerId,
       toolId: validation.toolId,
@@ -545,12 +546,17 @@ export function createMiddleware(
       startTime,
     }
 
-    if (config.debug) {
+    try {
       await meter(context, apiKey)
-    } else {
-      // Fire and forget — don't block the response
-      // Errors are silently swallowed; debug mode (above) awaits for diagnostics
-      meter(context, apiKey).catch(() => {})
+    } catch (error) {
+      if (config.debug) throw error
+      // The handler has already run, so the caller still gets its result. Tell
+      // the developer on stderr (stdout carries the protocol in MCP stdio servers).
+      // Only the SDK's own error code is logged: error text can hold server or header content.
+      const code = error instanceof SettleGridError ? error.code : 'UNKNOWN'
+      console.error(
+        `[settlegrid] ${JSON.stringify(config.toolSlug)} ran ${JSON.stringify(method)}, but the charge was not confirmed (${code}).`,
+      )
     }
 
     return result

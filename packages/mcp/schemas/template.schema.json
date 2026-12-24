@@ -6,8 +6,8 @@
       "properties": {
         "$schema": {
           "type": "string",
-          "pattern": "^https?:\\/\\/",
-          "format": "uri"
+          "format": "uri",
+          "pattern": "^https?:\\/\\/"
         },
         "slug": {
           "type": "string",
@@ -43,13 +43,13 @@
           ]
         },
         "tags": {
+          "maxItems": 10,
           "type": "array",
           "items": {
             "type": "string",
             "minLength": 1,
             "maxLength": 30
-          },
-          "maxItems": 10
+          }
         },
         "author": {
           "type": "object",
@@ -59,8 +59,8 @@
             },
             "url": {
               "type": "string",
-              "pattern": "^https?:\\/\\/",
-              "format": "uri"
+              "format": "uri",
+              "pattern": "^https?:\\/\\/"
             },
             "github": {
               "type": "string"
@@ -80,8 +80,8 @@
             },
             "url": {
               "type": "string",
-              "pattern": "^https?:\\/\\/",
-              "format": "uri"
+              "format": "uri",
+              "pattern": "^https?:\\/\\/"
             },
             "directory": {
               "type": "string"
@@ -103,6 +103,7 @@
           ]
         },
         "languages": {
+          "minItems": 1,
           "type": "array",
           "items": {
             "type": "string",
@@ -111,8 +112,7 @@
               "js",
               "py"
             ]
-          },
-          "minItems": 1
+          }
         },
         "entry": {
           "type": "string"
@@ -131,21 +131,26 @@
             },
             "perCallUsdCents": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "maximum": 9007199254740991
             },
             "currency": {
+              "default": "USD",
               "type": "string",
-              "const": "USD",
-              "default": "USD"
+              "const": "USD"
             },
             "methods": {
               "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
               "additionalProperties": {
                 "type": "object",
                 "properties": {
                   "costCents": {
                     "type": "integer",
-                    "minimum": 0
+                    "minimum": 0,
+                    "maximum": 9007199254740991
                   },
                   "displayName": {
                     "type": "string"
@@ -177,7 +182,8 @@
             },
             "lastVerifiedAt": {
               "type": "string",
-              "format": "date-time"
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
             }
           },
           "required": [
@@ -186,21 +192,22 @@
           "additionalProperties": false
         },
         "capabilities": {
+          "maxItems": 30,
           "type": "array",
           "items": {
             "type": "string"
-          },
-          "maxItems": 30
+          }
         },
         "screenshots": {
+          "maxItems": 6,
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
               "url": {
                 "type": "string",
-                "pattern": "^https?:\\/\\/",
-                "format": "uri"
+                "format": "uri",
+                "pattern": "^https?:\\/\\/"
               },
               "alt": {
                 "type": "string"
@@ -211,13 +218,12 @@
               "alt"
             ],
             "additionalProperties": false
-          },
-          "maxItems": 6
+          }
         },
         "loomUrl": {
           "type": "string",
-          "pattern": "^https?:\\/\\/",
-          "format": "uri"
+          "format": "uri",
+          "pattern": "^https?:\\/\\/"
         },
         "deployButton": {
           "type": "object",
@@ -233,8 +239,8 @@
             },
             "url": {
               "type": "string",
-              "pattern": "^https?:\\/\\/",
-              "format": "uri"
+              "format": "uri",
+              "pattern": "^https?:\\/\\/"
             }
           },
           "required": [
@@ -244,12 +250,13 @@
           "additionalProperties": false
         },
         "featured": {
-          "type": "boolean",
-          "default": false
+          "default": false,
+          "type": "boolean"
         },
         "trendingRank": {
           "type": "integer",
-          "exclusiveMinimum": 0
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         }
       },
       "required": [

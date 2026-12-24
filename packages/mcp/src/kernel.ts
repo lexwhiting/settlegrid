@@ -616,8 +616,7 @@ async function handleSgBalance(
   await runHandler(ctx)
 
   // 4. Meter — awaited so the kernel can build SettlementResult from the
-  // meter response (unlike middleware.execute which fire-and-forgets
-  // meter in non-debug mode).
+  // meter response. A failed charge throws here; middleware.execute logs it.
   const meterResponse = await middleware.meter({
     consumerId: validation.consumerId,
     toolId: validation.toolId,
