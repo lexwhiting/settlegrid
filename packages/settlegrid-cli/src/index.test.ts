@@ -122,7 +122,7 @@ describe('settlegrid add — detection + source resolution smoke tests', () => {
     expect(result.stdout).toContain('--force:      yes')
     // P2.3: transform summary + dry-run outro.
     expect(result.stdout).toContain('transform summary')
-    expect(result.stdout).toContain('@settlegrid/mcp@^0.1.1')
+    expect(result.stdout).toContain('@settlegrid/mcp@^0.4.0')
     expect(result.stdout).toContain('SETTLEGRID_API_KEY')
     expect(result.stdout).toContain('dry-run complete')
   })

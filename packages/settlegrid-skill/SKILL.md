@@ -20,7 +20,7 @@ inputs:
 
 ## Goal
 
-Add per-call billing to the user's MCP server using the `@settlegrid/mcp` SDK (v0.1.1). After you finish, every tool invocation will check an API key, validate credits, deduct the configured amount, and return the result — all in one `sg.wrap()` call. The user can view revenue on the SettleGrid dashboard at `https://settlegrid.ai/dashboard`.
+Add per-call billing to the user's MCP server using the `@settlegrid/mcp` SDK (v0.4.0). After you finish, every tool invocation will check an API key, validate credits, deduct the configured amount, and return the result — all in one `sg.wrap()` call. The user can view revenue on the SettleGrid dashboard at `https://settlegrid.ai/dashboard`.
 
 ## Inputs
 

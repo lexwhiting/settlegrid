@@ -179,8 +179,10 @@ describe('getDistinctId', () => {
   })
 
   it('still returns a UUID when the home dir is unwritable', () => {
-    process.env.HOME = '/proc/no-such-path/at/all'
-    process.env.USERPROFILE = '/proc/no-such-path/at/all'
+    // A path below a file can never be created. (Below /proc, Node's recursive
+    // mkdir loops forever on Linux.)
+    process.env.HOME = path.join(process.execPath, 'no-such-home')
+    process.env.USERPROFILE = process.env.HOME
     const id = getDistinctId()
     expect(id).toMatch(/^[0-9a-f]{8}-/)
   })
