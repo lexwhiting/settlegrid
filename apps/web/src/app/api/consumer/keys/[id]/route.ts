@@ -7,7 +7,7 @@ import { successResponse, errorResponse, internalErrorResponse } from '@/lib/api
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
 import { apiKeyRevokedEmail, sendEmail } from '@/lib/email'
-import { logger } from '@/lib/logger'
+import { finishAfterReply } from '@/lib/after-reply'
 
 export const maxDuration = 60
 
@@ -72,21 +72,20 @@ export async function DELETE(
       ipAddress: ip,
     }).catch(() => {})
 
-    // Fire-and-forget API key revocation notification email
-    db.select({ name: tools.name })
-      .from(tools)
-      .where(eq(tools.id, key.toolId))
-      .limit(1)
-      .then(([tool]) => {
-        if (tool) {
-          const toolName = tool.name ?? 'Unknown Tool'
-          const template = apiKeyRevokedEmail(auth.email, key.keyPrefix, toolName)
-          sendEmail({ to: auth.email, subject: template.subject, html: template.html }).catch((err) => {
-            logger.error('keys.revoked_email_failed', { consumerId: auth.id }, err)
-          })
-        }
-      })
-      .catch(() => {})
+    // API key revocation notification email, finished after the reply
+    finishAfterReply(
+      'consumer API key revoked email',
+      db
+        .select({ name: tools.name })
+        .from(tools)
+        .where(eq(tools.id, key.toolId))
+        .limit(1)
+        .then(([tool]) => {
+          if (!tool) return
+          const template = apiKeyRevokedEmail(auth.email, key.keyPrefix, tool.name ?? 'Unknown Tool')
+          return sendEmail({ to: auth.email, subject: template.subject, html: template.html })
+        }),
+    )
 
     return successResponse({ message: 'API key revoked successfully.' })
   } catch (error) {
