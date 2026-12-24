@@ -1382,7 +1382,8 @@ export default function SettingsPage() {
                               variant={
                                 profile?.stripeConnectStatus === 'active'
                                   ? 'success'
-                                  : profile?.stripeConnectStatus === 'needs_reconnect'
+                                  : profile?.stripeConnectStatus === 'needs_reconnect' ||
+                                      profile?.stripeConnectStatus === 'restricted'
                                     ? 'warning'
                                     : profile?.stripeConnectStatus === 'pending'
                                       ? 'warning'
@@ -1393,9 +1394,11 @@ export default function SettingsPage() {
                                 ? 'Connected'
                                 : profile?.stripeConnectStatus === 'needs_reconnect'
                                   ? 'Reconnection required'
-                                  : profile?.stripeConnectStatus === 'pending'
-                                    ? 'Pending'
-                                    : 'Not Connected'}
+                                  : profile?.stripeConnectStatus === 'restricted'
+                                    ? 'Restricted by Stripe'
+                                    : profile?.stripeConnectStatus === 'pending'
+                                      ? 'Pending'
+                                      : 'Not Connected'}
                             </Badge>
                             {profile?.stripeConnectStatus !== 'active' && (
                               // Connect onboarding lives at /onboarding —
@@ -1409,6 +1412,7 @@ export default function SettingsPage() {
                                 className={buttonVariants({ size: 'sm' })}
                               >
                                 {profile?.stripeConnectStatus === 'needs_reconnect' ||
+                                profile?.stripeConnectStatus === 'restricted' ||
                                 profile?.stripeConnectStatus === 'pending'
                                   ? 'Reconnect'
                                   : `Connect ${rail.displayName}`}
@@ -1423,6 +1427,13 @@ export default function SettingsPage() {
                               // Express flow is the recovery path.
                               <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">
                                 Stripe rejected a recent payout because your connected account stopped accepting transfers. Re-onboard to restore payouts.
+                              </p>
+                            )}
+                            {profile?.stripeConnectStatus === 'restricted' && (
+                              // Set by the Connect webhook; cleared there too
+                              // once Stripe turns the account back on.
+                              <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">
+                                Your payouts are paused because Stripe has restricted or disconnected your account. Reconnect to see what Stripe needs. Your balance is not affected.
                               </p>
                             )}
                           </>

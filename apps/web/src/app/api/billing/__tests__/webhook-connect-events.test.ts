@@ -91,6 +91,11 @@ vi.mock('@/lib/logger', () => ({
 }))
 vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
+  // Imported by the account-event handler, which has its own test:
+  // src/app/api/__tests__/stripe-connect-status.integration.test.ts
+  and: vi.fn(),
+  inArray: vi.fn(),
+  sql: vi.fn(),
 }))
 
 import { POST as connectWebhookPOST } from '@/app/api/billing/webhook/connect/route'
@@ -314,7 +319,7 @@ describe('Connect-mode webhook — /api/billing/webhook/connect', () => {
     it('200 + log on unsubscribed event type (forward-compat with adding events later)', async () => {
       mockEvent({
         id: 'evt_unhandled',
-        type: 'account.updated',
+        type: 'account.external_account.updated',
         account: 'acct_x',
         data: { object: { id: 'acct_x' } },
       })

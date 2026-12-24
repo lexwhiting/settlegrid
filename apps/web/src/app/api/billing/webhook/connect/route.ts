@@ -8,6 +8,7 @@ import { logger } from '@/lib/logger'
 import { getStripeConnectWebhookSecret } from '@/lib/env'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { getStripeClient } from '@/lib/rails'
+import { isConnectAccountEvent, syncConnectStatus } from '@/lib/stripe-connect-status'
 
 export const maxDuration = 60
 
@@ -22,6 +23,9 @@ export const maxDuration = 60
  *     rejected the deposit Stripe sent. Flip stripeConnectStatus to
  *     'needs_reconnect' so the cron stops sending transfers and the
  *     dashboard surfaces a reconnect CTA.
+ *   - account.updated, account.application.deauthorized (connected
+ *     account) — Stripe restricted, re-enabled or disconnected the
+ *     account. See syncConnectStatus.
  *
  * Idempotency uses the same processedWebhookEvents table as the platform
  * endpoint — Stripe event IDs are globally unique across endpoints so
@@ -64,6 +68,12 @@ export async function POST(request: NextRequest) {
       const message = err instanceof Error ? err.message : 'Invalid signature'
       logger.error('stripe.connect_webhook.signature_failed', { reason: message })
       return errorResponse('Invalid webhook signature.', 400, 'INVALID_SIGNATURE')
+    }
+
+    // Claims the event itself, in the same transaction as the status change.
+    if (event.account && isConnectAccountEvent(event)) {
+      const outcome = await syncConnectStatus(stripe, event, event.account)
+      return successResponse({ received: true, ...(outcome === 'duplicate' ? { duplicate: true } : {}) })
     }
 
     // Idempotency gate — same pattern + same table as the platform
