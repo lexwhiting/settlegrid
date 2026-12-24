@@ -12,12 +12,6 @@ export function isConnectAccountEvent(event: Stripe.Event): boolean {
   return ACCOUNT_EVENTS.has(event.type)
 }
 
-/** True when the event itself records Stripe turning charges or payouts back on. */
-function wasReenabled(event: Stripe.Event): boolean {
-  const before = event.data.previous_attributes as Partial<Stripe.Account> | undefined
-  return before?.charges_enabled === false || before?.payouts_enabled === false
-}
-
 /**
  * Bring a developer's stored payout status in line with their Stripe account.
  *
@@ -26,10 +20,13 @@ function wasReenabled(event: Stripe.Event): boolean {
  * and changing the status commit together: if either fails, Stripe's retry starts
  * over.
  *
- *  - Can't be paid any more: 'active' becomes 'needs_reconnect', which stops payouts.
- *  - Can be paid: an unfinished onboarding becomes 'active'. 'needs_reconnect' does
- *    so only if this event turned the account back on, because that status can also
- *    mean that the developer's bank refused a payout, which Stripe's flags don't show.
+ *  - Can't be paid any more: 'active' becomes 'restricted', which stops payouts.
+ *  - Can be paid: 'restricted' or an unfinished onboarding becomes 'active'.
+ *
+ * 'needs_reconnect' is never changed here. It means a payout failed, for example
+ * because the developer's bank refused it, and Stripe's flags don't show whether that
+ * is resolved. The update checks the status as it writes, so a payout failure stored
+ * while Stripe is being asked is kept too.
  */
 export async function syncConnectStatus(
   stripe: Pick<Stripe, 'accounts'>,
@@ -57,12 +54,10 @@ export async function syncConnectStatus(
     if (!linked) return { outcome: 'unchanged' as const, developerId: null }
 
     const payable = await canConnectAccountBePaid(stripe, accountId)
-    const from = !payable
-      ? ['active']
-      : ['pending', 'incomplete', ...(wasReenabled(event) ? ['needs_reconnect'] : [])]
+    const from = payable ? ['restricted', 'pending', 'incomplete'] : ['active']
     const changed = await tx
       .update(developers)
-      .set({ stripeConnectStatus: payable ? 'active' : 'needs_reconnect', updatedAt: new Date() })
+      .set({ stripeConnectStatus: payable ? 'active' : 'restricted', updatedAt: new Date() })
       .where(
         and(
           eq(developers.id, linked.id),

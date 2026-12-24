@@ -94,7 +94,8 @@ export async function GET(request: NextRequest) {
         // capabilities). The dev already onboarded once — re-sending
         // onboarding-drip emails is wrong. The Settings page surfaces
         // a reconnect CTA; that's their touchpoint, not these emails.
-        if (dev.stripeConnectStatus === 'needs_reconnect') continue
+        // The same goes for 'restricted' (Stripe turned the account off).
+        if (dev.stripeConnectStatus === 'needs_reconnect' || dev.stripeConnectStatus === 'restricted') continue
 
         const stripeStarted = dev.stripeConnectStatus === 'pending' || dev.stripeConnectStatus === 'incomplete'
 

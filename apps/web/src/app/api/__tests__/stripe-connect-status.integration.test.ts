@@ -5,10 +5,18 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
+import { sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
 
-const H = vi.hoisted(() => ({ db: null as unknown, event: null as unknown, retrieve: vi.fn(), transfer: vi.fn() }))
+const H = vi.hoisted(() => ({
+  db: null as unknown,
+  tx: null as unknown,
+  event: null as unknown,
+  retrieve: vi.fn(),
+  transfer: vi.fn(),
+  tip: vi.fn(async (_email: { developerId: string }) => {}),
+}))
 
 vi.mock('@/lib/db', () => ({
   get db() {
@@ -20,8 +28,24 @@ vi.mock('@/lib/rails', () => ({
 }))
 // The payout processor builds its own Stripe client.
 vi.mock('stripe', () => ({ default: vi.fn(() => ({ transfers: { create: H.transfer } })) }))
-vi.mock('@/lib/email', () => ({ sendEmail: vi.fn(async () => true), payoutNotificationEmail: () => ({ subject: 's', html: 'h' }) }))
+vi.mock('@/lib/email', () => {
+  const template = () => ({ subject: 's', html: 'h' })
+  return {
+    sendEmail: vi.fn(async () => true),
+    payoutNotificationEmail: template,
+    onboardingNudgeToolEmail: template,
+    onboardingNudgePricingEmail: template,
+    onboardingNudgeStripeEmail: template,
+    onboardingStuckEmail: template,
+    onboardingDraftToolEmail: template,
+    onboardingStripeIncompleteEmail: template,
+  }
+})
+vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: H.tip }))
+vi.mock('@/lib/cron-auth', () => ({ verifyCronAuth: () => 'ok' }))
+vi.mock('@/lib/redis', () => ({ getRedis: () => ({ get: async () => null, set: async () => 'OK' }) }))
 vi.mock('@/lib/rate-limit', () => ({
+  apiLimiter: {},
   sdkLimiter: {},
   checkRateLimit: async () => ({ success: true }),
   getClientIp: () => '203.0.113.9',
@@ -35,6 +59,7 @@ vi.mock('@/lib/audit', () => ({ writeAuditLog: vi.fn(async () => {}) }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 
 import { POST as webhook } from '@/app/api/billing/webhook/connect/route'
+import { GET as onboardingDrip } from '@/app/api/cron/onboarding-drip/route'
 import { processPayout } from '@/lib/payouts/process'
 
 const DEV = '00000000-0000-4000-8000-0000000000d1'
@@ -43,7 +68,11 @@ const ACCT = 'acct_dev'
 const pg = new PGlite()
 
 beforeAll(async () => {
-  H.db = drizzle(pg)
+  const db = drizzle(pg)
+  // Keep the open transaction within reach, to change the row in the middle of it.
+  const transaction = db.transaction.bind(db)
+  db.transaction = (work, config) => transaction((tx) => ((H.tx = tx), work(tx)), config)
+  H.db = db
   await pg.exec(`
     CREATE TABLE developers (
       id uuid PRIMARY KEY, email text NOT NULL DEFAULT 'dev@example.com', name text,
@@ -61,6 +90,10 @@ beforeAll(async () => {
       event_id text PRIMARY KEY, source text NOT NULL, event_type text NOT NULL,
       processed_at timestamptz NOT NULL DEFAULT now()
     );
+    CREATE TABLE tools (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), developer_id uuid NOT NULL, name text NOT NULL,
+      status text NOT NULL, pricing_config jsonb, created_at timestamptz NOT NULL
+    );
   `)
 }, 60_000)
 afterAll(() => pg.close())
@@ -68,7 +101,7 @@ afterAll(() => pg.close())
 async function setup(status: string) {
   H.retrieve.mockReset()
   H.transfer.mockReset().mockResolvedValue({ id: 'tr_1' })
-  await pg.exec('TRUNCATE developers, payouts, processed_webhook_events')
+  await pg.exec('TRUNCATE developers, payouts, tools, processed_webhook_events')
   await pg.query(
     `INSERT INTO developers (id, stripe_connect_id, stripe_connect_status, balance_cents)
      VALUES ($1, '${ACCT}', $2, 5000), ('${OTHER}', 'acct_other', 'active', 99)`,
@@ -108,7 +141,7 @@ describe('an account Stripe no longer lets us pay', () => {
   ])('stops payouts and keeps the balance when %s', async (_why, type, stripeSays) => {
     stripeSays()
     expect((await deliver({ type })).status).toBe(200)
-    expect(await status()).toBe('needs_reconnect')
+    expect(await status()).toBe('restricted')
     expect(H.retrieve.mock.calls[0][0]).toBe(ACCT)
 
     const payout = await processPayout({ developerId: DEV, trigger: 'cron' })
@@ -125,12 +158,12 @@ describe('an account Stripe no longer lets us pay', () => {
 
     H.retrieve.mockResolvedValue(NO_PAYOUTS)
     await deliver({ object: ON, before: { payouts_enabled: false } })
-    expect(await status()).toBe('needs_reconnect')
+    expect(await status()).toBe('restricted')
   })
 })
 
 describe('an account Stripe lets us pay', () => {
-  it.each(['pending', 'incomplete'])('finishes an onboarding stored as %s', async (stored) => {
+  it.each(['pending', 'incomplete', 'restricted'])('becomes active when it was stored as %s', async (stored) => {
     await setup(stored)
     H.retrieve.mockResolvedValue(NO_PAYOUTS)
     await deliver()
@@ -139,17 +172,57 @@ describe('an account Stripe lets us pay', () => {
     await deliver()
     expect(await status()).toBe('active')
   })
+})
 
-  it.each([
-    ['turned payouts back on', { payouts_enabled: false }, 'active'],
-    ['turned charges back on', { charges_enabled: false }, 'active'],
-    ['changed something else', { email: 'old@example.com' }, 'needs_reconnect'],
-    ['names no change', undefined, 'needs_reconnect'],
-  ])('after a stop, when the event %s: %j -> %s', async (_what, before, expected) => {
-    await setup('needs_reconnect')
+describe('a pause after a failed payout', () => {
+  const reenabled = { before: { payouts_enabled: false } }
+  const bankRefuses = () => deliver({ type: 'payout.failed', object: { id: 'po_1' } })
+
+  it('is kept when an older re-enable event is first delivered after it', async () => {
+    H.retrieve.mockResolvedValue(NO_PAYOUTS)
+    await deliver()
+    expect(await status()).toBe('restricted')
+    await bankRefuses()
+    expect(await status()).toBe('needs_reconnect')
+
     H.retrieve.mockResolvedValue(ON)
-    await deliver({ before })
-    expect(await status()).toBe(expected)
+    expect((await deliver(reenabled)).status).toBe(200)
+    expect(await status()).toBe('needs_reconnect')
+  })
+
+  it('is kept when it is stored while Stripe is being asked', async () => {
+    await setup('restricted')
+    H.retrieve.mockImplementation(async () => {
+      await (H.tx as ReturnType<typeof drizzle>).execute(
+        sql`UPDATE developers SET stripe_connect_status = 'needs_reconnect' WHERE id = ${DEV}`,
+      )
+      return ON
+    })
+    expect((await deliver(reenabled)).status).toBe(200)
+    expect(await status()).toBe('needs_reconnect')
+  })
+
+  it('is kept when Stripe then restricts the account and turns it back on', async () => {
+    await bankRefuses()
+    for (const now of [NO_PAYOUTS, ON]) {
+      H.retrieve.mockResolvedValue(now)
+      await deliver(reenabled)
+      expect(await status()).toBe('needs_reconnect')
+    }
+  })
+})
+
+describe('onboarding emails', () => {
+  it('are not sent to a developer whose account was restricted', async () => {
+    await setup('restricted')
+    await pg.exec(`
+      UPDATE developers SET stripe_connect_status = 'not_started' WHERE id = '${OTHER}';
+      INSERT INTO tools (developer_id, name, status, pricing_config, created_at)
+        SELECT id, 'A tool', 'active', '{}', now() - interval '2 days' FROM developers;
+    `)
+    H.tip.mockClear()
+    expect((await onboardingDrip(new NextRequest('https://settlegrid.ai/api/cron/onboarding-drip'))).status).toBe(200)
+    expect(H.tip.mock.calls.map(([email]) => email.developerId)).toEqual([OTHER])
   })
 })
 
@@ -167,18 +240,15 @@ describe('delivery', () => {
 
     H.retrieve.mockResolvedValue(NO_PAYOUTS)
     expect((await deliver({ id: 'evt_retry' })).status).toBe(200)
-    expect(await status()).toBe('needs_reconnect')
+    expect(await status()).toBe('restricted')
   })
 
-  it('does not repeat an event over a later bank failure', async () => {
-    await setup('needs_reconnect')
+  it('handles a repeated event once', async () => {
+    H.retrieve.mockResolvedValue(NO_PAYOUTS)
+    await deliver({ id: 'evt_twice' })
+    expect(await status()).toBe('restricted')
     H.retrieve.mockResolvedValue(ON)
-    const reenabled = { id: 'evt_on', before: { payouts_enabled: false } }
-    await deliver(reenabled)
-    expect(await status()).toBe('active')
-    await deliver({ type: 'payout.failed', object: { id: 'po_1' } })
-
-    expect(await (await deliver(reenabled)).json()).toMatchObject({ duplicate: true })
-    expect(await status()).toBe('needs_reconnect')
+    expect(await (await deliver({ id: 'evt_twice' })).json()).toMatchObject({ duplicate: true })
+    expect(await status()).toBe('restricted')
   })
 })
