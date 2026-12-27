@@ -202,6 +202,29 @@ describe.each(SAMPLES)('%s', (template, tool, args) => {
     expect(await money()).toEqual({ ...UNCHANGED, buyer: 0 })
   })
 
+  it('a charge that fails halfway keeps nothing, and its retry charges once', async () => {
+    // The first charge takes the price from the buyer, but then cannot credit the developer.
+    await pg.exec('ALTER TABLE developers ADD CONSTRAINT credit_down CHECK (balance_cents = 0)')
+    const repair = () => pg.exec('ALTER TABLE developers DROP CONSTRAINT IF EXISTS credit_down')
+    let afterFailure: unknown
+    try {
+      serve(async (send, attempt) => {
+        const reply = await send()
+        if (attempt === 1) {
+          afterFailure = await money()
+          await repair()
+        }
+        return reply
+      })
+      await (await load(template, tool))(args, context)
+      await vi.waitFor(() => expect(replies).toEqual([500, 200]))
+    } finally {
+      await repair()
+    }
+    expect(afterFailure).toEqual(UNCHANGED)
+    expect(await money()).toEqual({ buyer: 9, developer: 1, revenue: 1, calls: 1 })
+  })
+
   it('SDK 0.1.1 returns the result, but its charge is refused and nothing is written', async () => {
     serve()
     expect(await (await load(template, tool, '0.1.1'))(args, context)).toBeTruthy()
