@@ -7,6 +7,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import * as mcpServer from '@modelcontextprotocol/sdk/server/index.js'
 import * as mcpTypes from '@modelcontextprotocol/sdk/types.js'
 import { readFileSync } from 'node:fs'
+import { createServer, request as httpRequest, type RequestListener } from 'node:http'
+import { createRequire } from 'node:module'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import * as sdk from '@settlegrid/mcp'
 import ts from 'typescript'
@@ -23,18 +26,19 @@ const prompt: string = new Function(
 const example = (text: string, marker: string) =>
   text.slice(text.indexOf(marker)).match(/```(?:ts|typescript)\n([\s\S]*?)```/)?.[1] ?? ''
 
-type Handler = (req: object, res: object) => Promise<void>
 let charged: number[]
 let balanceCents: number
-let routes: Record<string, Handler>
+let app: RequestListener
 
 const result = async () => 'result'
-const app = { use: () => {}, post: (path: string, handler: Handler) => { routes[path] = handler } }
+/** The Express that the MCP SDK installs. The apps it makes are served by `post`, on a free port. */
+const express = createRequire(createRequire(__filename).resolve('@modelcontextprotocol/sdk/server/index.js'))('express')
+const newApp = () => (app = Object.assign(express(), { listen: () => {} }))
 /** What the examples leave for the reader to write. */
-const READERS_CODE = { app, originalToolHandler: result, myHandler: result, processData: result, analyze: result }
+const READERS_CODE = { originalToolHandler: result, myHandler: result, processData: result, analyze: result }
 const MODULES: Record<string, unknown> = {
   '@settlegrid/mcp': sdk,
-  express: Object.assign(() => app, { json: () => {} }),
+  express: Object.assign(newApp, { json: express.json }),
   '@modelcontextprotocol/sdk/server/index.js': mcpServer,
   '@modelcontextprotocol/sdk/types.js': mcpTypes,
 }
@@ -49,16 +53,34 @@ function load(code: string, names = ''): Record<string, any> {
   })
   // An example may declare a name, such as `app`, that others leave to the reader.
   const exported = {}
-  new Function('exports', 'require', ...Object.keys(READERS_CODE), `{${js}}`)(exported, (id: string) => MODULES[id], ...Object.values(READERS_CODE))
+  new Function('exports', 'require', 'app', ...Object.keys(READERS_CODE), `{${js}}`)(exported, (id: string) => MODULES[id], newApp(), ...Object.values(READERS_CODE))
   return exported
 }
 
 const KEY = 'sg_test_example'
 const headers = { 'x-api-key': KEY }
 
+/** Sends a request to the example's Express app over HTTP, and returns the status and body of the reply. */
+async function post(path: string) {
+  const server = createServer(app)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  try {
+    return await new Promise<{ status?: number; body: unknown }>((resolve, reject) => {
+      const options = { port, path, method: 'POST', agent: false, headers: { ...headers, 'content-type': 'application/json' } }
+      httpRequest({ host: '127.0.0.1', ...options }, async (res) => {
+        let text = ''
+        for await (const chunk of res) text += chunk
+        resolve({ status: res.statusCode, body: JSON.parse(text) })
+      }).on('error', reject).end('{}')
+    })
+  } finally {
+    server.close()
+  }
+}
+
 beforeEach(() => {
   charged = []
-  routes = {}
   balanceCents = 1000
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
@@ -109,17 +131,14 @@ describe('integration examples for AI assistants', () => {
     ['the help chat', example(prompt, 'REST middleware, in Express'), '/api/my-endpoint'],
     ['llms-full.txt', example(llmsFull, '### Monetize an Express API'), '/api/analyze'],
   ])('runs the Express route in %s, and refuses a call without credit', async (_name, code, path) => {
-    const post = async () => {
-      load(code)
-      let sent = {}
-      const res = { status: (status: number) => ({ json: (body: unknown) => { sent = { status, body } } }) }
-      await routes[path]({ url: path, headers, body: {} }, res)
-      return sent
-    }
-    expect(await post()).toEqual({ status: 200, body: 'result' })
+    load(code)
+    expect(await post(path)).toEqual({ status: 200, body: 'result' })
+    // Express also accepts the path in another case, and the price stays the same.
+    expect(await post(path.toUpperCase())).toEqual({ status: 200, body: 'result' })
     balanceCents = 0
-    expect(await post()).toMatchObject({ status: 402, body: { code: 'INSUFFICIENT_CREDITS' } })
-    expect(charged).toEqual([5])
+    load(code)
+    expect(await post(path)).toMatchObject({ status: 402, body: { code: 'INSUFFICIENT_CREDITS' } })
+    expect(charged).toEqual([5, 5])
   })
 
   it.each([
