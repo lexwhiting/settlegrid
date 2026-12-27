@@ -1,11 +1,7 @@
 import Link from "next/link"
 import { TextGenerateEffect } from "@/components/ui/text-generate-effect"
 import { CopyButton } from "@/components/ui/copy-button"
-
-const heroCode = `import { SettleGrid } from '@settlegrid/mcp'
-
-const sg = new SettleGrid({ apiKey: 'sg_...' })
-const tool = sg.wrap(myFunction, { costCents: 5 })`
+import { SDK_EXAMPLE, SdkExample } from "./sdk-example"
 
 export function Hero() {
   return (
@@ -95,7 +91,7 @@ export function Hero() {
                     terminal
                   </span>
                 </div>
-                <CopyButton text={heroCode} />
+                <CopyButton text={SDK_EXAMPLE} />
               </div>
 
               {/* Terminal content */}
@@ -108,47 +104,7 @@ export function Hero() {
                 </div>
 
                 {/* Code block */}
-                <div className="space-y-1">
-                  <div>
-                    <span className="text-[#c678dd]">import</span>
-                    <span className="text-foreground"> {"{"} </span>
-                    <span className="text-[#e5c07b]">SettleGrid</span>
-                    <span className="text-foreground"> {"}"} </span>
-                    <span className="text-[#c678dd]">from</span>
-                    <span className="text-[#98c379]">
-                      {" "}
-                      {`'@settlegrid/mcp'`}
-                    </span>
-                  </div>
-                  <div className="h-3" />
-                  <div>
-                    <span className="text-[#c678dd]">const</span>
-                    <span className="text-[#e06c75]"> sg</span>
-                    <span className="text-foreground"> = </span>
-                    <span className="text-[#c678dd]">new</span>
-                    <span className="text-[#e5c07b]"> SettleGrid</span>
-                    <span className="text-foreground">{"({ "}</span>
-                    <span className="text-[#e06c75]">apiKey</span>
-                    <span className="text-foreground">: </span>
-                    <span className="text-[#98c379]">{`'sg_...'`}</span>
-                    <span className="text-foreground">{" })"}</span>
-                  </div>
-                  <div>
-                    <span className="text-[#c678dd]">const</span>
-                    <span className="text-[#e06c75]"> tool</span>
-                    <span className="text-foreground"> = </span>
-                    <span className="text-[#e06c75]">sg</span>
-                    <span className="text-foreground">.</span>
-                    <span className="text-[#61afef]">wrap</span>
-                    <span className="text-foreground">(</span>
-                    <span className="text-[#e06c75]">myFunction</span>
-                    <span className="text-foreground">, {"{ "}</span>
-                    <span className="text-[#e06c75]">costCents</span>
-                    <span className="text-foreground">: </span>
-                    <span className="text-[#d19a66]">5</span>
-                    <span className="text-foreground">{" })"}</span>
-                  </div>
-                </div>
+                <SdkExample />
               </div>
             </div>
           </div>

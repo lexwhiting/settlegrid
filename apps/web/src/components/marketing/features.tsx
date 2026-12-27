@@ -1,5 +1,6 @@
 import { StaggerContainer } from "@/components/ui/stagger-container"
 import { CopyButton } from "@/components/ui/copy-button"
+import { SDK_EXAMPLE, SdkExample } from "./sdk-example"
 
 export function Features() {
   return (
@@ -24,23 +25,9 @@ export function Features() {
                     </p>
                   </div>
                   <div className="lg:flex-1 lg:max-w-lg relative">
-                    <CopyButton text="const tool = sg.wrap(fn, { costCents: 5 })" className="absolute top-2 right-2" />
+                    <CopyButton text={SDK_EXAMPLE} className="absolute top-2 right-2" />
                     <div className="rounded-md bg-background border border-border p-4 font-mono text-xs leading-relaxed">
-                      <div>
-                        <span className="text-[#c678dd]">const</span>
-                        <span className="text-[#e06c75]"> tool</span>
-                        <span className="text-foreground"> = </span>
-                        <span className="text-[#e06c75]">sg</span>
-                        <span className="text-foreground">.</span>
-                        <span className="text-[#61afef]">wrap</span>
-                        <span className="text-foreground">(</span>
-                        <span className="text-[#e06c75]">fn</span>
-                        <span className="text-foreground">, {"{ "}</span>
-                        <span className="text-[#e06c75]">costCents</span>
-                        <span className="text-foreground">: </span>
-                        <span className="text-[#d19a66]">5</span>
-                        <span className="text-foreground">{" })"}</span>
-                      </div>
+                      <SdkExample />
                     </div>
                   </div>
                 </div>
