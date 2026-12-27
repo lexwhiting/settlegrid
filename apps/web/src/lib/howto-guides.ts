@@ -120,7 +120,7 @@ For production deployments, configure secrets through your hosting provider's da
 
 Regardless of platform, verify that your deployment can reach the SettleGrid API by checking the health endpoint. The templates expose a \`/health\` route that reports SDK version, API connectivity, and billing pipeline status. Hit this endpoint after deployment and confirm all checks pass before proceeding.
 
-For production workloads, configure auto-scaling. The SettleGrid SDK is stateless — it charges each call before it returns and does not require sticky sessions — so horizontal scaling works out of the box. Set minimum instances to 1 (to avoid cold starts), maximum to whatever your budget allows, and let the platform scale based on CPU or request count.`,
+For production workloads, configure auto-scaling. The SettleGrid SDK does not require sticky sessions, so horizontal scaling works out of the box. After your handler runs, the SDK sends the charge and waits for the answer before it returns. A charge can still fail: by default the result is returned and one line is written to stderr, and with debug: true the call throws an error instead. Set minimum instances to 1 (to avoid cold starts), maximum to whatever your budget allows, and let the platform scale based on CPU or request count.`,
       },
       {
         heading: 'Connect Stripe for Payouts',

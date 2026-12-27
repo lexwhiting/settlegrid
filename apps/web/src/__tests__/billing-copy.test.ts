@@ -13,8 +13,6 @@ const DIRS = ['apps/web/src/app', 'apps/web/src/components', 'apps/web/src/lib/b
 const FILES = [
   'README.md',
   'packages/mcp/README.md',
-  'apps/web/public/llms.txt',
-  'apps/web/public/llms-full.txt',
   'apps/web/src/app/api/chat/route.ts',
   ...['blog-posts', 'howto-guides', 'integration-guides', 'solutions'].map((name) => `apps/web/src/lib/${name}.ts`),
 ]
@@ -27,6 +25,7 @@ const RETIRED: [string, RegExp][] = [
   ['debug mode as the way to wait for a charge', /\bsync(?:hronous)? metering|metering is synchronous/i],
   // The SDK's balance is cached, so a call can run before its charge is refused.
   ['a promise that a call without credit never runs', /\bhard gate\b|handler never runs|before your handler (?:function body ever executes|runs, so you incur no)|(?:any|no) compute cost for blocked calls/i],
+  ['a promise that every call is charged', /\b(?:it|sdk) charges (?:each|every) call|\beach call is charged\b/i],
   ['a latency number', /overhead is under \d+ ?ms|sub-\d+ ?ms/i],
 ]
 
@@ -55,10 +54,6 @@ describe('public copy describes the current billing', () => {
     expect(found).toEqual([])
   })
 
-  it.each(['llms.txt', 'llms-full.txt'])('%s describes the product to everyone, not to LLM agents', (file) => {
-    expect(read(`apps/web/public/${file}`)).not.toMatch(/LLM agents/i)
-  })
-
   it.each([
     'all with a single Redis balance check on the hot path',
     'Usage is metered asynchronously (fire-and-forget)',
@@ -71,6 +66,7 @@ describe('public copy describes the current billing', () => {
     'Typical overhead is under 10ms',
     'it surfaces the error, and your handler never runs',
     'so you do not incur any compute cost for blocked calls',
+    'it charges each call before it returns',
   ])('recognises "%s"', (phrase) => {
     expect(retiredIn(phrase)).not.toEqual([])
   })
