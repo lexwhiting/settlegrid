@@ -498,7 +498,7 @@ Note: `runVectorSearch` and `runDeepAnalysis` are placeholders for your real too
 
 ### Preflight credit validation before expensive compute
 
-One case the retry harness above does not cover: `InsufficientCreditsError` that surfaces *after* your tool has already done expensive work. If your `analyze` method runs a 10-second embedding pipeline before `sg.wrap()` meters the call, and the consumer's balance is 8 cents when the method costs 10, the work was wasted.
+One case the retry harness above does not cover: `InsufficientCreditsError` that surfaces *after* your tool has already done expensive work. If you call `sg.meter()` yourself after a 10-second embedding pipeline, and the consumer's balance is 8 cents when the method costs 10, the work was wasted.
 
 `sg.validateKey()` lets you check balance before executing:
 
@@ -568,7 +568,7 @@ export async function handleExpensiveAnalyze(
     }
   }
 
-  // Balance confirmed sufficient — proceed with expensive computation
+  // The last known balance is sufficient — proceed with expensive computation
   const result = await runExpensiveCompute(args.input)
 
   // Meter after successful execution
@@ -581,6 +581,8 @@ export async function handleExpensiveAnalyze(
 ```
 
 The preflight check adds one round-trip to SettleGrid, but that round-trip is covered by the in-memory LRU cache (default TTL: 5 minutes, configurable via `cacheTtlMs`). If the agent called another method on the same key within the last five minutes, `validateKey()` returns the cached result with no network call. The latency cost in practice is close to zero for active consumers.
+
+The cached balance can be out of date, and overlapping calls can pass the check together, so a preflight check prevents most wasted work but not all of it. SettleGrid checks the stored balance when `sg.meter()` charges the call, so the charge can still fail after the compute has run. The check that `sg.wrap()` makes before your handler has the same limit.
 
 ### Testing each error path with your own key
 
@@ -611,7 +613,7 @@ The patterns in this guide reduce those failure modes to manageable ones:
 
 - **Structured error payloads** with machine-readable `code` and `retryable` fields let agents branch on failure type rather than treating all errors identically.
 - **Idempotency wrappers** using client-supplied request IDs and `sg.meter()` prevent duplicate charges from agent retry loops.
-- **Preflight `sg.validateKey()` checks** surface `InsufficientCreditsError` before expensive compute runs, not after.
+- **Preflight `sg.validateKey()` checks** catch most insufficient balances before expensive compute runs. The charge itself can still fail afterwards.
 - **Graceful degradation** on `TimeoutError` and `SettleGridUnavailableError` keeps the tool available during billing infrastructure outages, with explicit logging so degraded invocations are visible.
 - **Exponential backoff** on `NetworkError` and transient errors prevents agent retry storms from amplifying infrastructure issues.
 

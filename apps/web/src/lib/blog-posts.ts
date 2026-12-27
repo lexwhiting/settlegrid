@@ -502,7 +502,7 @@ export const BLOG_POSTS: BlogPost[] = [
       },
       {
         question: 'What happens when a caller exceeds the free tier and tries a paid method?',
-        answer: 'The SDK throws InsufficientCreditsError before your handler runs, so you incur no compute cost for blocked calls. Catch the error in your dispatcher and return a 402 response with an upgrade prompt linking to settlegrid.ai/pricing.',
+        answer: 'If the balance the SDK has for the caller is too low, it throws InsufficientCreditsError and your handler does not run. That balance is cached (5 minutes by default), so if the credit ran out in the meantime, your handler runs and the charge after it fails. Catch the error in your dispatcher and return a 402 response with an upgrade prompt linking to settlegrid.ai/pricing.',
       },
     ],
     relatedSlugs: [

@@ -1,7 +1,8 @@
 /**
  * Public copy must describe billing as it works since SDK 0.4.0: the balance is in PostgreSQL,
  * and the SDK waits for the charge before it returns the result. These phrases described the
- * earlier design (a Redis balance, usage sent after the reply) and must not come back.
+ * earlier design (a Redis balance, usage sent after the reply), or promised more than the
+ * credit check can do, and must not come back.
  */
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -24,6 +25,8 @@ const RETIRED: [string, RegExp][] = [
   ['usage sent after the reply', /\basynchronous(?:ly)?\b[^.;]{0,20}\bmeter|(?:records? usage|database writeback) asynchronously|async database writeback/i],
   ['batched charges', /batch(?:es)? metering/i],
   ['debug mode as the way to wait for a charge', /\bsync(?:hronous)? metering|metering is synchronous/i],
+  // The SDK's balance is cached, so a call can run before its charge is refused.
+  ['a promise that a call without credit never runs', /\bhard gate\b|handler never runs|before your handler (?:function body ever executes|runs, so you incur no)|(?:any|no) compute cost for blocked calls/i],
   ['a latency number', /overhead is under \d+ ?ms|sub-\d+ ?ms/i],
 ]
 
@@ -62,6 +65,8 @@ describe('public copy describes the current billing', () => {
     'the SDK batches metering events',
     'Synchronous metering — easier to test',
     'Typical overhead is under 10ms',
+    'it surfaces the error, and your handler never runs',
+    'so you do not incur any compute cost for blocked calls',
   ])('recognises "%s"', (phrase) => {
     expect(retiredIn(phrase)).not.toEqual([])
   })

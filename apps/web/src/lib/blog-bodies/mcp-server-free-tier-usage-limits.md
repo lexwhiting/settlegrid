@@ -1,4 +1,4 @@
-If you are shipping an MCP tool server and want to let users try it for free before asking them to pay, you need two things: a way to track how many calls an API key has made, and a hard gate that stops free-tier callers when they hit the limit. This tutorial walks through exactly that — configuring **MCP server free tier usage limits** using the `@settlegrid/mcp` SDK, with TypeScript code you can copy directly into a project.
+If you are shipping an MCP tool server and want to let users try it for free before asking them to pay, you need two things: a way to track how many calls an API key has made, and a credit check in front of your paid methods. This tutorial walks through exactly that — configuring **MCP server free tier usage limits** using the `@settlegrid/mcp` SDK, with TypeScript code you can copy directly into a project.
 
 By the end you will have:
 
@@ -16,9 +16,11 @@ SettleGrid does not have a separate "free tier" concept as a first-class configu
 
 **1. Zero-cost methods.** When you set `costCents: 0` for a method (or set `defaultCostCents: 0` for the entire tool), calls to that method are still validated — the API key must be present and valid — but the consumer's credit balance is not decremented. This gives you authenticated, metered, free access.
 
-**2. Credit balance exhaustion.** Paid methods (those with a positive `costCents`) will fail with `InsufficientCreditsError` when the caller's balance can't cover the price. The SDK checks the balance before your handler runs, so you do not need to track balances yourself: it surfaces the error, and your handler never runs. The SDK keeps that balance in its key cache (5 minutes by default), and SettleGrid checks the stored balance again when it charges the call.
+**2. Credit balance exhaustion.** Before a paid method (one with a positive `costCents`) runs, the SDK compares its price with the balance it has for the caller. If that balance is too low, it throws `InsufficientCreditsError` and your handler does not run.
 
-Put together: you can define a set of methods that are always free, and a set of methods that require credits. A caller with zero balance can still use the free methods. The moment they attempt a paid method without credits, the call is blocked and you return a 402 with an upgrade prompt.
+That balance comes from the key check, and the SDK caches it (5 minutes by default), so it can be out of date. SettleGrid checks the stored balance again when it charges the call, after your handler has run. If the caller's credit ran out in between, or overlapping calls used it up, the charge fails and the work is already done. By default the SDK then writes one line to stderr and still returns the result. With `debug: true` the call throws instead, but your handler has run in that case too.
+
+Put together: you can define a set of methods that are always free, and a set of methods that require credits. A caller with zero balance can still use the free methods. When they attempt a paid method and the SDK sees that their balance is too low, it throws before your handler runs, and you return a 402 with an upgrade prompt.
 
 There is also a third mechanism — `sg.validateKey()` — that lets you read a caller's current balance *before* running any handler, without consuming credits. This is useful for routing: you can check whether the caller has credits and serve them a personalized response (for example, a prompt explaining the paid tier) before they hit a 402 wall.
 
@@ -130,7 +132,7 @@ const billedAnalyze = sg.wrap(
 );
 ```
 
-When `billedAnalyze` is called by a consumer with insufficient credits, the SDK throws `InsufficientCreditsError` before your handler function body ever executes. The credit check happens inside `sg.wrap()`'s prologue, against the balance that SettleGrid returned when it validated the key. Your `runDeepAnalysis` function is not called, so you do not incur any compute cost for blocked calls.
+When `billedAnalyze` is called and the balance the SDK has for the consumer is too low, it throws `InsufficientCreditsError`. `runDeepAnalysis` is not called, so that call costs you no compute. The balance can be as old as the key cache allows (`cacheTtlMs`, 5 minutes by default). If the credit ran out in that time, `runDeepAnalysis` does run, and the charge after it fails. For a tool that is expensive to run, a shorter `cacheTtlMs` makes this less likely at the cost of more key checks. It can't rule it out, because overlapping calls can pass the check together.
 
 Both wrapped handlers expect the caller's API key to arrive in the MCP context object under `headers['x-api-key']` or as a Bearer token in `headers['authorization']`. The SDK's `settlegrid.extractApiKey()` helper handles both formats automatically.
 
