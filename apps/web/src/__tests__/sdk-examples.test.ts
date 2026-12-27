@@ -7,6 +7,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import * as mcpServer from '@modelcontextprotocol/sdk/server/index.js'
 import * as mcpTypes from '@modelcontextprotocol/sdk/types.js'
 import { readFileSync } from 'node:fs'
+import { createServer, request as httpRequest, type RequestListener } from 'node:http'
+import { createRequire } from 'node:module'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import * as sdk from '@settlegrid/mcp'
 import * as React from 'react'
@@ -33,27 +36,22 @@ function shown(source: string, marker: string, opening = 'code={`'): string {
 }
 const codeIn = (answer: string) => answer.slice(answer.indexOf('import '), answer.includes('\n\nPlace this') ? answer.indexOf('\n\nPlace this') : undefined)
 
-type Handler = (req: object, res: object) => Promise<void>
 let charged: number[]
 let balanceCents: number
-let routes: Record<string, Handler>
+let app: RequestListener
 let transports: [InMemoryTransport, InMemoryTransport]
 
 const result = async () => 'result'
-const app = {
-  use: () => {},
-  listen: () => {},
-  post: (path: string, handler: Handler) => {
-    routes[path] = handler
-  },
-}
+/** The Express that the MCP SDK installs. The apps it makes are served by `post`, on a free port. */
+const express = createRequire(createRequire(__filename).resolve('@modelcontextprotocol/sdk/server/index.js'))('express')
+const newApp = () => (app = Object.assign(express(), { listen: () => {} }))
 /** What the examples leave for the reader to write. */
-const READERS_CODE = { app, myFunction: result, yourHandler: result, myHandler: result, mySearchHandler: result, myAnalyzeHandler: result, performSearch: result, processRequest: result }
+const READERS_CODE = { myFunction: result, yourHandler: result, myHandler: result, mySearchHandler: result, myAnalyzeHandler: result, performSearch: result, processRequest: result }
 const sdkModule = { ...sdk, __esModule: true }
 const MODULES: Record<string, unknown> = {
   '@settlegrid/mcp': sdkModule,
   '@settlegrid/mcp/rest': sdkModule,
-  express: Object.assign(() => app, { json: () => {} }),
+  express: Object.assign(newApp, { json: express.json }),
   '@modelcontextprotocol/sdk/server/index.js': mcpServer,
   '@modelcontextprotocol/sdk/types.js': mcpTypes,
   // The example talks to a client in this process, and not over stdio.
@@ -70,7 +68,7 @@ async function load(example: string, names = ''): Promise<Record<string, any>> {
   })
   const exported = {}
   const AsyncFunction = (async () => {}).constructor as FunctionConstructor
-  await new AsyncFunction('exports', 'require', ...Object.keys(READERS_CODE), `{${code}}`)(exported, (id: string) => MODULES[id], ...Object.values(READERS_CODE))
+  await new AsyncFunction('exports', 'require', 'app', ...Object.keys(READERS_CODE), `{${code}}`)(exported, (id: string) => MODULES[id], newApp(), ...Object.values(READERS_CODE))
   return exported
 }
 
@@ -83,19 +81,27 @@ async function expectCharge(example: string, name: string, cents: number) {
   charged = []
 }
 
-/** Calls an Express route of the example, and returns the status and body that it sends. */
+/** Sends a request to the example's Express app over HTTP, and returns the status and body of the reply. */
 async function post(path: string) {
-  let sent = {}
-  const res = {
-    status: (status: number) => ({ json: (body: object) => { sent = { status, body } } }),
+  const server = createServer(app)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as AddressInfo
+  try {
+    return await new Promise<{ status?: number; body: object }>((resolve, reject) => {
+      const options = { port, path, method: 'POST', agent: false, headers: { ...headers, 'content-type': 'application/json' } }
+      httpRequest({ host: '127.0.0.1', ...options }, async (res) => {
+        let text = ''
+        for await (const chunk of res) text += chunk
+        resolve({ status: res.statusCode, body: JSON.parse(text) })
+      }).on('error', reject).end(JSON.stringify({ query: 'q', data: 'd' }))
+    })
+  } finally {
+    server.close()
   }
-  await routes[path]({ originalUrl: path, headers, body: { query: 'q', data: 'd' } }, res)
-  return sent
 }
 
 beforeEach(() => {
   charged = []
-  routes = {}
   balanceCents = 1000
   // The components are compiled to `React.createElement` here.
   vi.stubGlobal('React', React)
@@ -195,6 +201,22 @@ describe('SDK examples on the public pages', () => {
     await load(example)
     expect(await post('/api/search')).toMatchObject({ status: 402, body: { code: 'INSUFFICIENT_CREDITS' } })
     expect(charged).toEqual([])
+  })
+
+  // Express matches a path in any case, and with a slash at the end.
+  it.each([
+    ['/api/analyze', 25],
+    ['/api/ANALYZE', 25],
+    ['/API/Analyze/', 25],
+    ['/api/analyze?from=/api/search', 25],
+    ['/api/search', 5],
+    ['/api/SEARCH/', 5],
+  ])('charges the price of the route that answers: %s', async (path, cents) => {
+    await load(codeIn(shown(docs, 'How do I use SettleGrid with Express.js?', "a: '")))
+    const { status, body } = await post(path)
+    expect(status).toBe(200)
+    expect(body).toMatchObject(cents === 25 ? { analysis: 'Complete', data: 'd' } : { query: 'q' })
+    expect(charged).toEqual([cents])
   })
 
   it.each([
