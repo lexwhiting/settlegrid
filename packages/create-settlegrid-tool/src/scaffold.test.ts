@@ -207,7 +207,26 @@ describe('scaffold', () => {
     expect(pkg.scripts.build).toBe('tsc')
     expect(pkg.scripts.start).toBe('node dist/server.js')
     expect(pkg.type).toBe('module')
-    expect(pkg.dependencies['@settlegrid/mcp']).toBe('^0.1.1')
+    expect(pkg.dependencies['@settlegrid/mcp']).toBe('^0.4.0')
+  })
+
+  it.each(['blank', 'mcp-server', 'openapi', 'rest-api'] as const)(
+    'the %s template installs an SDK whose charges the server accepts',
+    async (template) => {
+      const config = makeConfig({ template })
+      cleanupDirs.push(config.targetDir)
+      await scaffold(config)
+      const pkg = await fs.readJson(path.join(config.targetDir, 'package.json'))
+      expect(pkg.dependencies['@settlegrid/mcp']).toBe('^0.4.0')
+    },
+  )
+
+  it('the mcp-server template has the Node types its source needs to build', async () => {
+    const config = makeConfig({ template: 'mcp-server' })
+    cleanupDirs.push(config.targetDir)
+    await scaffold(config)
+    const pkg = await fs.readJson(path.join(config.targetDir, 'package.json'))
+    expect(pkg.devDependencies['@types/node']).toBeDefined()
   })
 
   it('generates README with tool name and pricing', async () => {

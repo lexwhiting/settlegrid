@@ -1,4 +1,4 @@
-# @settlegrid/cli
+# settlegrid
 
 **Monetize any MCP server, LangChain tool, or REST API with one command.**
 
@@ -17,7 +17,7 @@ GitHub token is available.
 npx settlegrid add <source>
 
 # Or install globally
-npm install -g @settlegrid/cli
+npm install -g settlegrid
 settlegrid add <source>
 ```
 
@@ -97,7 +97,7 @@ $ settlegrid add --path ./fixtures/mcp-sample --dry-run
 │  changed files:
 │                   - src/index.ts
 │  skipped files:  (none)
-│  deps to add:   @settlegrid/mcp@^0.1.1
+│  deps to add:   @settlegrid/mcp@^0.4.0
 │  env required:  SETTLEGRID_API_KEY
 │
 ◇  preview: src/index.ts
@@ -121,7 +121,7 @@ With `--json`, the same run emits a single line to stdout for scripting:
 
 ```
 $ settlegrid add --path ./fixtures/mcp-sample --dry-run --json
-{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.1.1"},"envVarsRequired":["SETTLEGRID_API_KEY"]},"pr":null,"patchFile":null,"error":null}
+{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.4.0"},"envVarsRequired":["SETTLEGRID_API_KEY"]},"pr":null,"patchFile":null,"error":null}
 ```
 
 `detect` and `transform` match the shapes returned by `detectRepoType()`
@@ -210,9 +210,9 @@ so the suite is reproducible even as upstream evolves.
 ```bash
 # From repo root (npm workspaces)
 npm install
-npm --workspace @settlegrid/cli run build
-npm --workspace @settlegrid/cli test
-npm --workspace @settlegrid/cli run typecheck
+npm --workspace settlegrid run build
+npm --workspace settlegrid test
+npm --workspace settlegrid run typecheck
 ```
 
 ## License

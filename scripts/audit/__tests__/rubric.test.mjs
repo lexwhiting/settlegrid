@@ -88,7 +88,7 @@ const GOOD_PKG = {
   name: 'settlegrid-500px',
   description: 'MCP server for 500px photo exploration with SettleGrid billing.',
   type: 'module',
-  dependencies: { '@settlegrid/mcp': '^0.1.1' },
+  dependencies: { '@settlegrid/mcp': '^0.4.0' },
   devDependencies: { tsx: '^4.0.0', typescript: '^5.0.0' },
   keywords: ['settlegrid', 'mcp', 'ai', '500px', 'photos', 'photography', 'images'],
 };
@@ -359,7 +359,7 @@ describe('scoreDependencyFreshness', () => {
   });
 
   test('unpinned "*" dependency loses 4 points', () => {
-    const pkg = { ...GOOD_PKG, dependencies: { '@settlegrid/mcp': '^0.1.1', lodash: '*' } };
+    const pkg = { ...GOOD_PKG, dependencies: { '@settlegrid/mcp': '^0.4.0', lodash: '*' } };
     const { score, reasons } = scoreDependencyFreshness(pkg);
     assert.equal(score, 6);
     assert.ok(reasons.some((r) => r.includes('unpinned')));
@@ -368,7 +368,7 @@ describe('scoreDependencyFreshness', () => {
   test('unpinned "latest" loses 4 points', () => {
     const pkg = {
       ...GOOD_PKG,
-      dependencies: { '@settlegrid/mcp': '^0.1.1' },
+      dependencies: { '@settlegrid/mcp': '^0.4.0' },
       devDependencies: { tsx: 'latest' },
     };
     const { score } = scoreDependencyFreshness(pkg);
@@ -395,7 +395,7 @@ describe('scoreDependencyFreshness', () => {
   test('deprecated package loses 3 points', () => {
     const pkg = {
       ...GOOD_PKG,
-      dependencies: { '@settlegrid/mcp': '^0.1.1', request: '^2.88.0' },
+      dependencies: { '@settlegrid/mcp': '^0.4.0', request: '^2.88.0' },
     };
     const { score, reasons } = scoreDependencyFreshness(pkg);
     assert.equal(score, 7);

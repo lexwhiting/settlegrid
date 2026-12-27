@@ -242,8 +242,8 @@ export function scoreQualityGates(gateResult) {
 // Versions of @settlegrid/mcp considered current. The template is fine if it
 // pins to any of these major/minor ranges.
 const CURRENT_SDK_RANGES = [
-  /^\^0\.1\./, // ^0.1.x
-  /^~0\.1\./, // ~0.1.x
+  /^\^0\.4\./, // ^0.4.x
+  /^~0\.4\./, // ~0.4.x
 ];
 
 // Packages we know to be deprecated or unwanted in templates.
