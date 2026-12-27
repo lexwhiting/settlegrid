@@ -93,11 +93,7 @@ Here is a free-tier handler — `search` costs zero cents, so it runs for any va
 ```typescript
 import { InvalidKeyError, InsufficientCreditsError } from '@settlegrid/mcp';
 
-// Free handler: costCentsOverride: 0 makes this explicit,
-// overriding whatever the pricing map says for the 'search' method.
-// Using costCentsOverride here is redundant given our pricing config,
-// but it documents intent clearly and protects against accidental
-// future pricing map changes.
+// Free handler: the pricing map sets the price of 'search' to 0 cents.
 const billedSearch = sg.wrap(
   async (args: { query: string; limit?: number }) => {
     const results = await runVectorSearch(args.query, args.limit ?? 10);
@@ -107,10 +103,7 @@ const billedSearch = sg.wrap(
       note: 'Upgrade to access deep analysis on these results.',
     };
   },
-  {
-    method: 'search',
-    costCentsOverride: 0,
-  }
+  { method: 'search' }
 );
 ```
 
@@ -127,7 +120,7 @@ const billedAnalyze = sg.wrap(
   },
   {
     method: 'analyze',
-    // No costCentsOverride here — the pricing map's costCents: 10 applies
+    // The pricing map's costCents: 10 applies
   }
 );
 ```
@@ -247,7 +240,7 @@ async function handleSearchTool(
     };
   }
 
-  // Route based on balance: both paths use billedSearch (costCentsOverride: 0),
+  // Route based on balance: both paths use billedSearch, which costs 0 cents,
   // so no credits are consumed regardless of which branch runs.
   // The balance check here is purely for personalizing the response.
   if (keyInfo.balanceCents > 0) {
@@ -435,7 +428,7 @@ const billedSearch = sg.wrap(
   async (args: { query: string }) => {
     return { results: await runVectorSearch(args.query) };
   },
-  { method: 'search', costCentsOverride: 0 }
+  { method: 'search' }
 );
 
 // Paid handler

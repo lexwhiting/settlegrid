@@ -55,6 +55,10 @@ describe('public copy describes the current billing', () => {
     expect(found).toEqual([])
   })
 
+  it.each(['llms.txt', 'llms-full.txt'])('%s describes the product to everyone, not to LLM agents', (file) => {
+    expect(read(`apps/web/public/${file}`)).not.toMatch(/LLM agents/i)
+  })
+
   it.each([
     'all with a single Redis balance check on the hot path',
     'Usage is metered asynchronously (fire-and-forget)',
