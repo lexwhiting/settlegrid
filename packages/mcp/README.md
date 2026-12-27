@@ -44,7 +44,7 @@ Before the first billed call: create an account at [settlegrid.ai](https://settl
 
 ## Features
 
-- **Per-call metering** — each call is checked against the consumer's credit and charged once, even when the SDK retries the request
+- **Per-call metering** — each call is checked against the consumer's credit, and a request that the SDK retries is not charged twice
 - **Per-method pricing** — different costs for different operations
 - **Budget enforcement** — consumers set spending limits, get HTTP 402 when exceeded
 - **Auto-refill** — automatic Stripe charges when balance drops below threshold

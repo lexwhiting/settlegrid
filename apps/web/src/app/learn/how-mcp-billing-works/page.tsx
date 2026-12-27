@@ -173,7 +173,7 @@ const SECTIONS = [
     heading: 'How Do Settlement and Payouts Work?',
     paragraphs: [
       'Settlement is the process of transferring money from the consumer (the AI agent operator who pays for tool calls) to the developer (the person who built and hosts the tool). SettleGrid handles settlement automatically through Stripe Connect, the same infrastructure used by Shopify, Lyft, and other marketplaces.',
-      'Consumers prepay credits into their SettleGrid balance. Each successful tool call deducts credits from the consumer\'s balance in real time. Developer earnings accumulate in their SettleGrid account and transfer to their Stripe balance on a rolling 7-day schedule. The free tier includes a 0% take rate on the first $1,000 per month of revenue.',
+      'Consumers prepay credits into their SettleGrid balance. The price of a successful tool call is deducted from the consumer\'s balance when its charge is recorded. Developer earnings accumulate in their SettleGrid account and transfer to their Stripe balance on a rolling 7-day schedule. The free tier includes a 0% take rate on the first $1,000 per month of revenue.',
       'SettleGrid supports multiple consumer-side payment protocols: MCP (native SDK billing), x402 (Coinbase / Linux Foundation crypto), Stripe MPP (Stripe fiat, pending GA), Visa TAP (card networks), plus AP2, ACP, UCP, Mastercard Verifiable Intent, and Circle Nanopayments — a total of 9 brokered by the Smart Proxy. Detection adapters are in place for L402 and KYAPay; emerging rails (ACTP, EMVCo agent payments, DRAIN) are tracked as upstream specs mature. Regardless of which protocol the consumer uses to pay, the developer always receives payouts through Stripe Connect in their local currency.',
     ],
   },
@@ -182,7 +182,7 @@ const SECTIONS = [
     heading: 'How Do I Add Billing to My MCP Tool?',
     paragraphs: [
       'Adding SettleGrid billing to an existing MCP tool requires two lines of code. First, install the SDK: npm install @settlegrid/mcp. Then wrap your handler with the billing layer. The SDK exports a settlegrid.init() function that creates a billing context, and a sg.wrap() function that wraps your handler with metering and payment settlement.',
-      'The wrap function is transparent: it passes the same input to your handler and returns the same output to the caller. Your tool code does not change at all. The only difference is that each successful call is now metered and billed. Rate-limited calls return structured error responses that agents can interpret and retry.',
+      'The wrap function is transparent: it passes the same input to your handler and returns the same output to the caller. Your tool code does not change at all. The only difference is that calls now go through billing. Rate-limited calls return structured error responses that agents can interpret and retry.',
       'After wrapping your handler, deploy your MCP server to any hosting provider (Vercel, Railway, Fly.io, or your own infrastructure) and publish to the SettleGrid marketplace from your dashboard (Dashboard → Tools → New Tool — or programmatically via PUT /api/tools/publish with your API key). Your tool listing goes live within minutes and becomes discoverable by AI agents through the Discovery API, the MCP Discovery Server, and the explore marketplace.',
     ],
   },

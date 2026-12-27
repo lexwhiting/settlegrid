@@ -365,7 +365,7 @@ const search = sg.wrap(async (query: string) => {
   return results
 })
 
-// That's it. Every call is metered and billed.`}
+// That's it. Calls to search() now go through billing.`}
           />
 
           <p className="text-gray-300 leading-relaxed mt-6 mb-4">
@@ -622,13 +622,13 @@ export async function POST(request: Request) {
             <div>
               <h3 className="text-xl font-bold text-gray-100 mb-3">Budget Enforcement &amp; Consumer Controls</h3>
               <p className="text-gray-300 leading-relaxed mb-3">
-                Consumers can set hard budget limits on API keys. When the budget is exhausted,
-                calls return a 402 error — no surprise bills.
+                Consumers can set a daily, weekly, or monthly spending limit for each tool they
+                hold credits for. A charge that would pass the limit is refused with a 402 error.
               </p>
               <CopyableCodeBlock
                 title="Budget enforcement"
-                code={`// Consumer creates a key with a $50 budget
-// After $50 in usage, calls return 402`}
+                code={`// Consumer sets a $50 monthly limit for a tool
+// A charge that would pass $50 in that period is refused (402)`}
               />
             </div>
 

@@ -64,7 +64,7 @@ npx create-settlegrid-tool
 |  | SettleGrid | Stripe Billing | Nevermined | Paid.ai |
 |---|:---:|:---:|:---:|:---:|
 | **Protocol support** | 14 tracked (9 brokered + 2 detection + 3 emerging) | REST only | x402 / DeFi | MCP only |
-| **Real-time metering** | Every call | Batch only | On-chain | Per-call |
+| **Real-time metering** | Per call | Batch only | On-chain | Per-call |
 | **Built-in discovery** | 8+ registries | None | None | None |
 | **Multi-hop settlement** | Yes | No | Yes | No |
 | **Agent identity (KYA)** | Yes | No | No | No |

@@ -25,7 +25,9 @@ const RETIRED: [string, RegExp][] = [
   ['debug mode as the way to wait for a charge', /\bsync(?:hronous)? metering|metering is synchronous/i],
   // The SDK's balance is cached, so a call can run before its charge is refused.
   ['a promise that a call without credit never runs', /\bhard gate\b|handler never runs|before your handler (?:function body ever executes|runs, so you incur no)|(?:any|no) compute cost for blocked calls/i],
-  ['a promise that every call is charged', /\b(?:it|sdk) charges (?:each|every) call|\beach call is charged\b/i],
+  ['a promise that every call is charged', /\b(?:it|sdk) charges (?:each|every) call|\b(?:every|each|all)\b[^.;:]{0,20}\b(?:calls?|invocations?|requests?)\b[^.;:]{0,50}\b(?:is|are)\b[^.;:]{0,40}\b(?:billed|charged)\b/i],
+  ['a promise that every call is charged', /\bmeters every (?:call|invocation)|\beach successful (?:tool )?call deducts/i],
+  ['a promise about unpaid work or budgets', /budget-enforced|(?:cannot|can\\?'t|never) overspend|never eat costs|budget limits on api keys/i],
   ['a latency number', /overhead is under \d+ ?ms|sub-\d+ ?ms/i],
 ]
 
@@ -67,6 +69,16 @@ describe('public copy describes the current billing', () => {
     'it surfaces the error, and your handler never runs',
     'so you do not incur any compute cost for blocked calls',
     'it charges each call before it returns',
+    'Every call is metered, billed, and budget-enforced against the buyer&apos;s credit balance.',
+    'Every call is metered and billed.',
+    'each successful call is now metered and billed',
+    'every tool call is validated, charged, and recorded',
+    'All tool invocations through the SettleGrid proxy are metered and billed automatically',
+    'SettleGrid meters every invocation as it completes',
+    "Each successful tool call deducts credits from the consumer's balance",
+    'ensuring agents cannot overspend even under concurrent request load',
+    'so you never eat costs from runaway prompts',
+    'Consumers can set hard budget limits on API keys',
   ])('recognises "%s"', (phrase) => {
     expect(retiredIn(phrase)).not.toEqual([])
   })
