@@ -1,0 +1,68 @@
+/**
+ * Public copy must describe billing as it works since SDK 0.4.0: the balance is in PostgreSQL,
+ * and the SDK waits for the charge before it returns the result. These phrases described the
+ * earlier design (a Redis balance, usage sent after the reply) and must not come back.
+ */
+import { readdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
+import { describe, it, expect } from 'vitest'
+
+const ROOT = path.resolve(process.cwd(), '../..')
+const DIRS = ['apps/web/src/app', 'apps/web/src/components', 'apps/web/src/lib/blog-bodies', 'apps/web/src/lib/academy-bodies']
+const FILES = [
+  'README.md',
+  'packages/mcp/README.md',
+  'apps/web/public/llms.txt',
+  'apps/web/public/llms-full.txt',
+  'apps/web/src/app/api/chat/route.ts',
+  ...['blog-posts', 'howto-guides', 'integration-guides', 'solutions'].map((name) => `apps/web/src/lib/${name}.ts`),
+]
+
+const RETIRED: [string, RegExp][] = [
+  ['a Redis balance', /redis (?:balance|lookup|metering|hot path|operations)|\bdecrby\b|metering \(redis/i],
+  ['usage sent after the reply', /meter(?:s|ed|ing)?\b[^.;]{0,40}\b(?:asynchronous|fire-and-forget|non-blocking)/i],
+  ['usage sent after the reply', /\basynchronous(?:ly)?\b[^.;]{0,20}\bmeter|(?:records? usage|database writeback) asynchronously|async database writeback/i],
+  ['batched charges', /batch(?:es)? metering/i],
+  ['debug mode as the way to wait for a charge', /\bsync(?:hronous)? metering|metering is synchronous/i],
+  ['a latency number', /overhead is under \d+ ?ms|sub-\d+ ?ms/i],
+]
+
+const read = (file: string) => readFileSync(path.join(ROOT, file), 'utf8').replace(/\s+/g, ' ')
+const retiredIn = (text: string) => RETIRED.filter(([, phrase]) => phrase.test(text)).map(([name]) => name)
+
+const surfaces = [
+  ...FILES,
+  ...DIRS.flatMap((dir) =>
+    readdirSync(path.join(ROOT, dir), { recursive: true, encoding: 'utf8' })
+      .filter((name) => /\.(tsx|md)$/.test(name) && !/\.test\.tsx$/.test(name))
+      .map((name) => `${dir}/${name}`),
+  ),
+]
+
+describe('public copy describes the current billing', () => {
+  it('reads the pages, components, guides and posts', () => {
+    expect(surfaces.length).toBeGreaterThan(150)
+    for (const file of ['docs/page.tsx', 'faq/page.tsx', 'learn/protocols/[slug]/page.tsx']) {
+      expect(surfaces).toContain(`apps/web/src/app/${file}`)
+    }
+  })
+
+  it('does not use the wording of the earlier design', () => {
+    const found = surfaces.flatMap((file) => retiredIn(read(file)).map((name) => `${file}: ${name}`))
+    expect(found).toEqual([])
+  })
+
+  it.each([
+    'all with a single Redis balance check on the hot path',
+    'Usage is metered asynchronously (fire-and-forget)',
+    'fires metering requests asynchronously',
+    'the middleware fires an asynchronous metering event',
+    'The metering is non-blocking',
+    'Records usage asynchronously',
+    'the SDK batches metering events',
+    'Synchronous metering — easier to test',
+    'Typical overhead is under 10ms',
+  ])('recognises "%s"', (phrase) => {
+    expect(retiredIn(phrase)).not.toEqual([])
+  })
+})

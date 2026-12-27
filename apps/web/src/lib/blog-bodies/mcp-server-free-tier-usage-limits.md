@@ -16,7 +16,7 @@ SettleGrid does not have a separate "free tier" concept as a first-class configu
 
 **1. Zero-cost methods.** When you set `costCents: 0` for a method (or set `defaultCostCents: 0` for the entire tool), calls to that method are still validated — the API key must be present and valid — but the consumer's credit balance is not decremented. This gives you authenticated, metered, free access.
 
-**2. Credit balance exhaustion.** Paid methods (those with a positive `costCents`) will fail with `InsufficientCreditsError` when the caller's balance hits zero. Since SettleGrid enforces this at the metering layer using a real-time Redis `DECRBY` on the hot path, you do not need to track balances yourself. The SDK surfaces the error, and your handler never runs.
+**2. Credit balance exhaustion.** Paid methods (those with a positive `costCents`) will fail with `InsufficientCreditsError` when the caller's balance can't cover the price. The SDK checks the balance before your handler runs, so you do not need to track balances yourself: it surfaces the error, and your handler never runs. The SDK keeps that balance in its key cache (5 minutes by default), and SettleGrid checks the stored balance again when it charges the call.
 
 Put together: you can define a set of methods that are always free, and a set of methods that require credits. A caller with zero balance can still use the free methods. The moment they attempt a paid method without credits, the call is blocked and you return a 402 with an upgrade prompt.
 
@@ -130,7 +130,7 @@ const billedAnalyze = sg.wrap(
 );
 ```
 
-When `billedAnalyze` is called by a consumer with insufficient credits, the SDK throws `InsufficientCreditsError` before your handler function body ever executes. The credit check happens inside `sg.wrap()`'s prologue, backed by the same Redis balance check that powers the metering layer. Your `runDeepAnalysis` function is not called, so you do not incur any compute cost for blocked calls.
+When `billedAnalyze` is called by a consumer with insufficient credits, the SDK throws `InsufficientCreditsError` before your handler function body ever executes. The credit check happens inside `sg.wrap()`'s prologue, against the balance that SettleGrid returned when it validated the key. Your `runDeepAnalysis` function is not called, so you do not incur any compute cost for blocked calls.
 
 Both wrapped handlers expect the caller's API key to arrive in the MCP context object under `headers['x-api-key']` or as a Bearer token in `headers['authorization']`. The SDK's `settlegrid.extractApiKey()` helper handles both formats automatically.
 
@@ -287,7 +287,7 @@ The default cache TTL of 5 minutes makes local testing awkward: if you call `sg.
 
 Two configuration options fix this:
 
-- `debug: true` switches metering from fire-and-forget to synchronous. By default, the SDK meters asynchronously — it does not wait for the metering call to complete before returning. In debug mode, it waits. This means your test can assert that a call was metered (and that the balance was decremented) before inspecting state.
+- `debug: true` makes a failed charge throw. The SDK always waits for the charge before it returns. By default, a charge that fails is reported as one line on stderr and your handler's result is still returned. In debug mode the call throws the error instead, so a test fails when a call isn't charged.
 - `cacheTtlMs: 0` disables the in-memory LRU cache entirely. Every `validateKey()` or `wrap()` call goes to the network. This is slower, but it means each test run sees the true current state of the key.
 
 Initialize a separate test instance:
@@ -390,7 +390,7 @@ A few additional testing practices worth noting:
 - SettleGrid does not issue separate test keys: every consumer key uses the `sg_live_*` format. During local development, use your own consumer key with a small credit balance.
 - The `cacheTtlMs: 0` setting is only appropriate in test environments. In production, the default 5-minute TTL prevents a key validation round-trip on every single call, which keeps the SDK's per-call latency overhead minimal.
 - If you use a test runner like Vitest or Jest, call `sgTest.clearCache()` in `beforeEach` rather than manually between tests. This ensures each test starts with a clean cache regardless of test ordering.
-- `debug: true` also emits verbose logs to `console.debug`. In a test environment this is useful; suppress it in production by omitting the flag or setting it explicitly to `false`.
+- Leave `debug` off in production. With `debug: true`, a failed charge throws an error after your handler has already run, so the caller does not get the result.
 
 ## Putting It All Together
 

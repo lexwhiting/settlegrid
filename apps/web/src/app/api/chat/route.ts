@@ -64,7 +64,7 @@ npm install @settlegrid/mcp
 - SDK integration: \`@settlegrid/mcp\` package, \`settlegrid.init()\` + \`settlegrid.wrap()\`
 - REST middleware: \`settlegridMiddleware()\` for Express/Next.js routes
 - Pricing: per-invocation, per-token, per-byte, per-second, tiered, outcome-based
-- Credit system: consumers pre-purchase credits, real-time Redis metering
+- Credit system: consumers pre-purchase credits; calls are checked against the balance and charged as they complete
 - Budget enforcement: spending limits, budget exceeded (402)
 - API keys: consumer keys use the sg_live_ prefix (there are no separate test keys)
 - Stripe Connect: developer payout onboarding, progressive take rate (0% on first $1K/mo, 2% on $1K-$10K, 2.5% on $10K-$50K, 5% above $50K)
@@ -94,7 +94,7 @@ npm install @settlegrid/mcp
 - Dashboard analytics may take a few seconds to update
 
 "How do I test locally?":
-- Initialize the SDK with debug: true for debug logging and synchronous metering
+- Initialize the SDK with debug: true so that a call that can't be charged throws an error
 - Call your tool with your own sg_live_ consumer key and a small credit balance; invocations appear in the dashboard
 - There is no separate sandbox or test-key mode
 

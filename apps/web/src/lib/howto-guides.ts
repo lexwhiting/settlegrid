@@ -64,7 +64,7 @@ Test edge cases: what happens when your tool receives invalid input, when your u
       },
       {
         heading: 'Deploy and Publish',
-        content: `Deploy your MCP server to any hosting provider — Vercel, Railway, Fly.io, AWS Lambda, or your own infrastructure. The SettleGrid SDK is runtime-agnostic: it works in Node.js, Deno, and Bun. For serverless deployments, the SDK batches metering events and flushes them asynchronously to avoid adding latency to your responses.
+        content: `Deploy your MCP server to any hosting provider — Vercel, Railway, Fly.io, AWS Lambda, or your own infrastructure. The SettleGrid SDK is runtime-agnostic: it works in Node.js, Deno, and Bun. The SDK waits for each charge before it returns the result, so a serverless host that stops the process after the reply cannot interrupt it.
 
 Once deployed, publish your tool from your SettleGrid dashboard (Dashboard → Tools → New Tool), or programmatically with \`PUT /api/tools/publish\` using your API key. Publishing validates your configuration, runs the listing quality checks, and creates your tool listing. Listings go live within minutes and appear in the explore page, category pages, and the Discovery API that AI agents use to find tools.
 
@@ -120,7 +120,7 @@ For production deployments, configure secrets through your hosting provider's da
 
 Regardless of platform, verify that your deployment can reach the SettleGrid API by checking the health endpoint. The templates expose a \`/health\` route that reports SDK version, API connectivity, and billing pipeline status. Hit this endpoint after deployment and confirm all checks pass before proceeding.
 
-For production workloads, configure auto-scaling. The SettleGrid SDK is stateless — it sends metering events asynchronously and does not require sticky sessions — so horizontal scaling works out of the box. Set minimum instances to 1 (to avoid cold starts), maximum to whatever your budget allows, and let the platform scale based on CPU or request count.`,
+For production workloads, configure auto-scaling. The SettleGrid SDK is stateless — it charges each call before it returns and does not require sticky sessions — so horizontal scaling works out of the box. Set minimum instances to 1 (to avoid cold starts), maximum to whatever your budget allows, and let the platform scale based on CPU or request count.`,
       },
       {
         heading: 'Connect Stripe for Payouts',

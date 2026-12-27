@@ -26,8 +26,7 @@ export function SmartProxy() {
             <p className="text-base text-muted-foreground leading-relaxed max-w-lg">
               Point any AI agent at your proxy endpoint. SettleGrid handles
               authentication, metering, rate limiting, budget enforcement, and
-              fraud detection — transparently, with a single Redis balance
-              check on the hot path.
+              fraud detection — transparently, with no SDK to install.
             </p>
             <ul className="flex flex-col gap-2 mt-2">
               {features.map((feature) => (

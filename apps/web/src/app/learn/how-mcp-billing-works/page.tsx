@@ -106,7 +106,7 @@ const jsonLdFaq = {
       name: 'How does per-call billing work for MCP tools?',
       acceptedAnswer: {
         '@type': 'Answer',
-        text: 'When an AI agent calls a billed MCP tool, the billing layer checks the caller\'s balance, executes the tool, records the usage event, deducts the per-call price from the caller\'s credits, and returns the result. Failed calls are not charged. The entire flow adds a single Redis balance check on the hot path, with metering batched asynchronously.',
+        text: 'When an AI agent calls a billed MCP tool, the billing layer checks the caller\'s balance, executes the tool, records the usage event, deducts the per-call price from the caller\'s credits, and returns the result. Failed calls are not charged. The SettleGrid SDK waits for the charge before it returns the result.',
       },
     },
     {
@@ -130,7 +130,7 @@ const jsonLdFaq = {
       name: 'How much latency does MCP billing add?',
       acceptedAnswer: {
         '@type': 'Answer',
-        text: 'SettleGrid keeps per-call billing overhead minimal. The billing layer performs a single Redis lookup for balance verification on the hot path, executes the tool handler, and batches metering events asynchronously. For serverless deployments, events are flushed at the end of the invocation.',
+        text: 'SettleGrid keeps per-call billing overhead minimal. The SDK caches key validation in memory for five minutes, checks the credit balance, executes the tool handler, and waits for the charge before it returns the result. A serverless host that stops the process after the reply cannot interrupt the charge.',
       },
     },
   ],
@@ -146,7 +146,7 @@ const SECTIONS = [
     heading: 'What Is MCP Billing?',
     paragraphs: [
       'MCP billing is per-call payment infrastructure for AI tools built on the Model Context Protocol. It enables developers to charge a fixed amount for every successful invocation of their tool, turning free MCP servers into revenue-generating products. Over 12,770 MCP servers exist on PulseMCP alone, yet less than 5% generate any revenue. MCP billing solves this by making monetization as simple as adding two lines of code.',
-      'The billing layer sits between the AI agent (the caller) and the MCP tool handler (the developer\'s code). When an agent calls a billed tool, the billing layer verifies the caller has sufficient credits, executes the tool, records the usage, and settles the payment. Failed calls are not charged. The entire flow adds a single Redis balance check on the hot path, with metering batched asynchronously.',
+      'The billing layer sits between the AI agent (the caller) and the MCP tool handler (the developer\'s code). When an agent calls a billed tool, the billing layer verifies the caller has sufficient credits, executes the tool, records the usage, and settles the payment. Failed calls are not charged. The SettleGrid SDK waits for the charge before it returns the result.',
       'SettleGrid is the leading MCP billing platform. Its hosted Smart Proxy brokers payments across 9 agent payment protocols (MCP, x402, Stripe MPP, AP2, ACP, UCP, Visa TAP, Mastercard Verifiable Intent, Circle Nanopayments), has detection adapters for 2 more (L402, KYAPay), and tracks 3 emerging rails (ACTP, EMVCo agent payments, DRAIN) through a single SDK integration. According to Anthropic, the MCP SDK has been downloaded over 97 million times, making MCP the dominant standard for AI tool calling.',
     ],
   },
@@ -155,7 +155,7 @@ const SECTIONS = [
     heading: 'How Does the Payment Flow Work?',
     paragraphs: [
       'The MCP billing payment flow has six steps that execute in sequence on every tool call. Step 1: The AI agent discovers the tool through a registry, directory, or Discovery API and reads the pricing metadata. Step 2: The agent sends a tool call request to the MCP server. Step 3: The billing layer intercepts the request and checks the caller\'s credit balance against the tool\'s per-call price.',
-      'Step 4: If the caller has sufficient credits, the billing layer passes the request to the tool handler and starts a metering event. Step 5: The tool handler executes and returns a result. Step 6: The billing layer records the completed event, deducts the price from the caller\'s balance, and returns the result to the agent. If the tool fails (throws an error or returns an error response), no charge is applied.',
+      'Step 4: If the caller has sufficient credits, the billing layer passes the request to the tool handler. Step 5: The tool handler executes and returns a result. Step 6: The billing layer records the completed event, deducts the price from the caller\'s balance, and returns the result to the agent. If the tool handler throws an error, no charge is applied.',
       'This pay-on-success model ensures agents only pay for value received. It also incentivizes tool developers to build reliable, fast, and accurate tools, because unreliable tools generate fewer successful calls and therefore less revenue.',
     ],
   },

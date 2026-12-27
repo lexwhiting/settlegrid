@@ -362,7 +362,7 @@ export async function handleStatusTool(
 }
 ```
 
-Setting `debug: true` in non-production environments forces synchronous metering, which means the meter call completes before the response returns. This makes it easier to verify metering behavior in integration tests because you can assert on the meter result in the same tick. In production, metering is fire-and-forget and does not add to response latency.
+The SDK waits for the charge before the response returns, so billing time is part of your tool's response time. Setting `debug: true` in non-production environments makes a failed charge throw, so an integration test fails when a call isn't charged. Without it, a failed charge is reported as one line on stderr and the response is still returned.
 
 The `timeoutMs: 3000` setting is deliberately shorter than the SDK default of 5000ms. For a status-checking tool where the underlying call is fast, a 5-second billing timeout is longer than the tool response the agent expects. Tune this value to the p99 of your own tool's execution time.
 
@@ -395,7 +395,7 @@ async function runDeepAnalysis(data: unknown): Promise<{ summary: string }> {
 // Local dev config
 const sg = settlegrid.init({
   toolSlug: 'research-tool',
-  debug: true,       // Synchronous metering — easier to test
+  debug: true,       // Throw when a call can't be charged
   timeoutMs: 3000,   // Fail fast in tests
   pricing: {
     defaultCostCents: 2,
@@ -586,7 +586,7 @@ The preflight check adds one round-trip to SettleGrid, but that round-trip is co
 
 Use your own consumer key to exercise every branch of your error handler before going live. Use a key with no remaining credit balance to trigger `InsufficientCreditsError`, use malformed strings to trigger `InvalidKeyError`, and use the SettleGrid dashboard to temporarily rate-limit a key to exercise `RateLimitedError`.
 
-With `debug: true`, metering is synchronous — you can write assertions immediately after the handler returns:
+The SDK waits for the charge before it returns, so you can write assertions immediately after the handler returns:
 
 ```typescript
 // Example test sketch (using any test framework)
