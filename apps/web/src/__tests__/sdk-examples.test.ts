@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import * as sdk from '@settlegrid/mcp'
 import * as React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import ts from 'typescript'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Features } from '@/components/marketing/features'
 import { Hero } from '@/components/marketing/hero'
@@ -16,34 +17,92 @@ import { SDK_EXAMPLE } from '@/components/marketing/sdk-example'
 const read = (path: string) => readFileSync(join(__dirname, '../..', path), 'utf8')
 const blog = read('src/lib/blog-posts.ts')
 const llmsFull = read('public/llms-full.txt')
+const docs = read('src/app/docs/page.tsx')
+const handbook = read('src/app/learn/handbook/page.tsx')
+const protocols = read('src/app/learn/protocols/[slug]/page.tsx')
 
-/** Runs an example as a reader would, calls the function it creates, and returns the prices it charged. */
-async function pricesCharged(example: string, billed: string): Promise<number[]> {
-  const charged: number[] = []
+/** The first string literal after `marker` in a page's source, as the page shows it. */
+function shown(source: string, marker: string, opening = 'code={`'): string {
+  const start = source.indexOf(opening, source.indexOf(marker)) + opening.length - 1
+  const literal = source.slice(start).match(/^(['`])(?:\\[\s\S]|(?!\1)[^\\])*\1/)
+  return new Function(`return ${literal?.[0]}`)()
+}
+const codeIn = (answer: string) => answer.slice(answer.indexOf('import '), answer.includes('\n\nPlace this') ? answer.indexOf('\n\nPlace this') : undefined)
+
+type Handler = (req: object, res: object) => Promise<void>
+let charged: number[]
+let balanceCents: number
+let routes: Record<string, Handler>
+
+const result = async () => 'result'
+const app = {
+  use: () => {},
+  listen: () => {},
+  post: (path: string, handler: Handler) => {
+    routes[path] = handler
+  },
+}
+/** What the examples leave for the reader to write. */
+const READERS_CODE = { app, myFunction: result, yourHandler: result, myHandler: result, mySearchHandler: result, myAnalyzeHandler: result, performSearch: result, processRequest: result }
+const sdkModule = { ...sdk, __esModule: true }
+const MODULES: Record<string, unknown> = {
+  '@settlegrid/mcp': sdkModule,
+  '@settlegrid/mcp/rest': sdkModule,
+  express: Object.assign(() => app, { json: () => {} }),
+}
+
+/** Runs an example as a module and returns what it exports, and the names asked for. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function load(example: string, names = ''): Record<string, any> {
+  const code = ts.transpile(`${example}\nexport { ${names} }`, {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+    esModuleInterop: true,
+  })
+  const exported = {}
+  new Function('exports', 'require', ...Object.keys(READERS_CODE), `{${code}}`)(exported, (id: string) => MODULES[id], ...Object.values(READERS_CODE))
+  return exported
+}
+
+const headers = { 'x-api-key': 'sg_test_example' }
+
+async function expectCharge(example: string, name: string, cents: number) {
+  const tool = load(example, name)[name]
+  expect(await tool({}, { headers })).toBe('result')
+  expect(charged).toEqual([cents])
+  charged = []
+}
+
+/** Calls an Express route of the example, and returns the status and body that it sends. */
+async function post(path: string) {
+  let sent = {}
+  const res = {
+    status: (status: number) => ({ json: (body: object) => { sent = { status, body } } }),
+  }
+  await routes[path]({ originalUrl: path, headers, body: { query: 'q', data: 'd' } }, res)
+  return sent
+}
+
+beforeEach(() => {
+  charged = []
+  routes = {}
+  balanceCents = 1000
+  // The components are compiled to `React.createElement` here.
+  vi.stubGlobal('React', React)
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
     if (url.endsWith('/validate-key')) {
-      return Response.json({ valid: true, consumerId: 'c', toolId: 't', keyId: 'k', balanceCents: 1000 })
+      return Response.json({ valid: true, consumerId: 'c', toolId: 't', keyId: 'k', balanceCents })
     }
     if (url.endsWith('/sdk/meter')) charged.push(body.costCents)
     return Response.json({ success: true, remainingBalanceCents: 0, costCents: body.costCents })
   })
-  const code = example.replace(/import (\{[^}]*\}) from '@settlegrid\/mcp'/g, 'const $1 = sdk')
-  const handler = async () => 'result'
-  const names = ['myFunction', 'yourHandler', 'myHandler', 'mySearchHandler', 'myAnalyzeHandler']
-  const setup = example.includes('import {') ? '' : 'const { settlegrid } = sdk\n'
-  const tool = new Function('sdk', ...names, `${setup}${code}\nreturn ${billed}`)(sdk, ...names.map(() => handler))
-  expect(await tool({}, { headers: { 'x-api-key': 'sg_test_example' } })).toBe('result')
-  return charged
-}
-
-// The components are compiled to `React.createElement` here.
-beforeEach(() => vi.stubGlobal('React', React))
+})
 afterEach(() => vi.unstubAllGlobals())
 
 describe('SDK examples on the public pages', () => {
   it('runs the marketing example, which charges the price it sets', async () => {
-    expect(await pricesCharged(SDK_EXAMPLE, 'tool')).toEqual([5])
+    await expectCharge(SDK_EXAMPLE, 'tool', 5)
   })
 
   it.each([
@@ -58,7 +117,9 @@ describe('SDK examples on the public pages', () => {
   it('runs the examples in the blog posts', async () => {
     const examples = [...blog.matchAll(/`(const sg = [^`]*)`\\n`(const billed = [^`]*)`/g)]
     expect(examples).toHaveLength(3)
-    for (const [, init, wrap] of examples) expect(await pricesCharged(`${init}\n${wrap}`, 'billed')).toEqual([5])
+    for (const [, init, wrap] of examples) {
+      await expectCharge(`import { settlegrid } from '@settlegrid/mcp'\n${init}\n${wrap}`, 'billed', 5)
+    }
   })
 
   it.each([
@@ -68,7 +129,45 @@ describe('SDK examples on the public pages', () => {
   ])('runs the llms-full.txt reference: %s', async (billed, cents) => {
     const blocks = [...llmsFull.matchAll(/```typescript\n([\s\S]*?)```/g)].map(([, code]) => code)
     const example = [blocks.find((b) => b.includes('settlegrid.init(')), blocks.find((b) => b.includes(' = sg.wrap(myHandler)'))]
-    expect(await pricesCharged(example.join('\n'), billed)).toEqual([cents])
+    await expectCharge(example.join('\n'), billed, cents)
+  })
+
+  it('runs the handbook example for an MCP tool, with both of its prices', async () => {
+    const example = shown(handbook, 'title="server.ts — MCP Tool"')
+    await expectCharge(example, 'search', 5)
+    await expectCharge(`${example}\nconst deep = sg.wrap(performSearch, { method: 'deepSearch' })`, 'deep', 15)
+  })
+
+  it.each([
+    ['the /docs answer on Next.js', codeIn(shown(docs, "a: 'Use settlegridMiddleware() in a route.ts", "a: '")), 10],
+    ['the handbook', shown(handbook, 'title="route.ts — Next.js API Route"'), 5],
+    ['the REST protocol page', shown(protocols, "slug: 'rest'", 'codeExample: `'), 10],
+  ])('runs the route in %s, and refuses a call without credit', async (_name, example, cents) => {
+    const { POST } = load(example)
+    const request = () => new Request('https://example.com/api/tool', { method: 'POST', headers, body: '{}' })
+    expect((await POST(request())).status).toBe(200)
+    expect(charged).toEqual([cents])
+
+    balanceCents = 0
+    expect((await load(example).POST(request())).status).toBe(402)
+    expect(charged).toEqual([cents])
+  })
+
+  it.each([
+    ['the /docs quick start', shown(docs, 'title="app.ts"'), { '/api/search': 5 }],
+    ['the /docs answer on Express', codeIn(shown(docs, 'How do I use SettleGrid with Express.js?', "a: '")), { '/api/search': 5, '/api/analyze': 25 }],
+  ])('runs the Express routes in %s, and refuses a call without credit', async (_name, example, prices) => {
+    load(example)
+    for (const [path, cents] of Object.entries(prices)) {
+      charged = []
+      expect(await post(path)).toMatchObject({ status: 200 })
+      expect(charged).toEqual([cents])
+    }
+    balanceCents = 0
+    charged = []
+    load(example)
+    expect(await post('/api/search')).toMatchObject({ status: 402, body: { code: 'INSUFFICIENT_CREDITS' } })
+    expect(charged).toEqual([])
   })
 
   it.each([

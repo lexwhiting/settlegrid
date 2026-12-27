@@ -368,21 +368,19 @@ const embed = sg.wrap(async (args: { text: string }) => {
     identityType: 'api-key',
     paymentType: 'credit-balance',
     color: 'text-gray-400',
-    codeExample: `import { NextRequest, NextResponse } from 'next/server'
-import { settlegridMiddleware } from '@settlegrid/mcp/rest'
+    codeExample: `import { settlegridMiddleware } from '@settlegrid/mcp/rest'
 
-const billing = settlegridMiddleware({
+const withBilling = settlegridMiddleware({
   toolSlug: 'my-rest-api',
   pricing: { defaultCostCents: 10 },
 })
 
-export async function POST(request: NextRequest) {
-  // Billing middleware — validates key + deducts credits
-  await billing(request)
-
-  const body = await request.json()
-  const result = await processRequest(body)
-  return NextResponse.json({ result, metered: true })
+export async function POST(request: Request) {
+  // Checks the key and credits, runs your function, then sends the charge
+  return withBilling(request, async () => {
+    const body = await request.json()
+    return Response.json({ result: await processRequest(body) })
+  })
 }`,
   },
   {
