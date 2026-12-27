@@ -124,19 +124,13 @@ export const POST = withCors(async function POST(request: NextRequest) {
       return errorResponse('Tool not found.', 404, 'NOT_FOUND')
     }
 
-    // Progressive take rate — developer receives full costCents at invocation time.
-    // Platform take is calculated on calendar-month earnings and deducted at payout
-    // time (lib/payouts/process.ts). See lib/pricing.ts
-    const developerShareCents = body.costCents
-
-    // 1. Deduct from the consumer's credit for this tool, within their spending limit.
-    // The row stays locked until the deduction is stored, as in /sdk/meter, so
-    // overlapping calls are checked one after another.
-    const heldForTool = and(
-      eq(consumerToolBalances.consumerId, body.consumerId),
-      eq(consumerToolBalances.toolId, body.toolId),
-    )
+    // The consumer's deduction, within their spending limit, the call record, the tool's
+    // totals and the developer's credit are settled in one transaction, or not at all, in
+    // the same order as /sdk/meter.
+    const { consumerId, toolId, costCents } = body
+    const heldForTool = and(eq(consumerToolBalances.consumerId, consumerId), eq(consumerToolBalances.toolId, toolId))
     const charge = await db.transaction(async (tx) => {
+      // Locked until commit, so overlapping calls are checked one after another.
       const [held] = await tx
         .select({
           balanceCents: consumerToolBalances.balanceCents,
@@ -148,59 +142,60 @@ export const POST = withCors(async function POST(request: NextRequest) {
         .from(consumerToolBalances)
         .where(heldForTool)
         .for('update')
-      if (body.costCents > leftInPeriodCents(held)) return 'BUDGET_EXCEEDED' as const
-      if (!held || held.balanceCents < body.costCents) return 'INSUFFICIENT_CREDITS' as const
+      if (costCents > leftInPeriodCents(held)) return 'BUDGET_EXCEEDED' as const
+      if (!held || held.balanceCents < costCents) return 'INSUFFICIENT_CREDITS' as const
 
-      const remainingBalanceCents = held.balanceCents - body.costCents
+      const [invocation] = await tx
+        .insert(invocations)
+        .values({
+          toolId,
+          consumerId,
+          apiKeyId: body.keyId,
+          method: body.method,
+          costCents,
+          latencyMs: body.latencyMs ?? null,
+          status: 'success',
+          isTest: false,
+          metadata: body.metadata ?? null,
+        })
+        .returning({ id: invocations.id })
+
+      const remainingBalanceCents = held.balanceCents - costCents
       await tx
         .update(consumerToolBalances)
-        .set({ balanceCents: remainingBalanceCents, ...countInPeriod(held, body.costCents) })
+        .set({ balanceCents: remainingBalanceCents, ...countInPeriod(held, costCents) })
         .where(heldForTool)
-      return { remainingBalanceCents }
+
+      await tx
+        .update(tools)
+        .set({
+          totalInvocations: sql`${tools.totalInvocations} + 1`,
+          totalRevenueCents: sql`${tools.totalRevenueCents} + ${costCents}`,
+          updatedAt: new Date(),
+        })
+        .where(eq(tools.id, toolId))
+
+      // The developer receives the full cost at invocation time. The progressive take is
+      // calculated on calendar-month earnings and deducted at payout time
+      // (lib/payouts/process.ts). See lib/pricing.ts
+      await tx
+        .update(developers)
+        .set({
+          balanceCents: sql`${developers.balanceCents} + ${costCents}`,
+          updatedAt: new Date(),
+        })
+        .where(eq(developers.id, toolDev.developerId))
+
+      return { invocationId: invocation.id, remainingBalanceCents }
     })
     if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
     if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
 
-    // 2. Increment tool totalInvocations and totalRevenueCents
-    await db
-      .update(tools)
-      .set({
-        totalInvocations: sql`${tools.totalInvocations} + 1`,
-        totalRevenueCents: sql`${tools.totalRevenueCents} + ${body.costCents}`,
-        updatedAt: new Date(),
-      })
-      .where(eq(tools.id, body.toolId))
-
-    // 3. Add developer share to developer balance
-    await db
-      .update(developers)
-      .set({
-        balanceCents: sql`${developers.balanceCents} + ${developerShareCents}`,
-        updatedAt: new Date(),
-      })
-      .where(eq(developers.id, toolDev.developerId))
-
-    // 4. Insert invocation record with metadata
-    const [invocation] = await db
-      .insert(invocations)
-      .values({
-        toolId: body.toolId,
-        consumerId: body.consumerId,
-        apiKeyId: body.keyId,
-        method: body.method,
-        costCents: body.costCents,
-        latencyMs: body.latencyMs ?? null,
-        status: 'success',
-        isTest: false,
-        metadata: body.metadata ?? null,
-      })
-      .returning({ id: invocations.id })
-
     return successResponse({
       success: true,
       remainingBalanceCents: charge.remainingBalanceCents,
-      costCents: body.costCents,
-      invocationId: invocation.id,
+      costCents,
+      invocationId: charge.invocationId,
     })
   } catch (error) {
     return internalErrorResponse(error)

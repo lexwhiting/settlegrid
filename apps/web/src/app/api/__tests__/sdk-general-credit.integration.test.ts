@@ -393,6 +393,31 @@ describe('POST /api/sdk/meter-with-metadata spending limit', () => {
     expect(await period()).toMatchObject({ spent: 10 })
   })
 
+  it.each([
+    ['the call record', 'invocations', 'cost_cents = 0'],
+    ["the tool's totals", 'tools', 'total_revenue_cents = 0'],
+    ["the developer's credit", 'developers', 'balance_cents = 0'],
+  ])('keeps nothing when %s cannot be stored, and a retry charges once', async (_name, table, onlyIf) => {
+    await setup({ tool: 100, limit: 50 })
+    const before = await money()
+    await pg.exec(`ALTER TABLE ${table} ADD CONSTRAINT write_down CHECK (${onlyIf}) NOT VALID`)
+    try {
+      expect((await charge(5, {}, meterWithMetadata)).status).toBe(500)
+    } finally {
+      await pg.exec(`ALTER TABLE ${table} DROP CONSTRAINT write_down`)
+    }
+    expect([await money(), await period()]).toEqual([before, { spent: 0, hours: null }])
+
+    const retry = await charge(5, { metadata: { model: 'm' } }, meterWithMetadata)
+    expect(retry.status).toBe(200)
+    expect([await money(), await period()]).toEqual([
+      { tool: 95, general: 0, developer: 5, revenue: 5, calls: 1 },
+      { spent: 5, hours: null },
+    ])
+    const { rows } = await pg.query('SELECT id, cost_cents, status, metadata FROM invocations')
+    expect(rows).toEqual([{ id: (await retry.json()).invocationId, cost_cents: 5, status: 'success', metadata: { model: 'm' } }])
+  })
+
   it.each<[string, number, Limit]>([
     ['no limit', 100, { spent: 7 }],
     ['no limit, period ended', 100, { spent: 7, endsInHours: -1 }],
