@@ -43,9 +43,12 @@ const TEMPLATES = `${ROOT}/open-source-servers`
 const CURRENT = '0.4.0'
 const PUBLISHED: Record<string, string> = { '0.1.1': 'settlegrid-mcp-0-1-1', [CURRENT]: 'settlegrid-mcp-0-4-0' }
 /** The templates move to SDK 0.4.0 in three parts, by name. This is the last one moved so far. */
-const MOVED_THROUGH = 'settlegrid-fifa'
+const MOVED_THROUGH = 'settlegrid-perplexity'
 /** One template per part that needs no network: its exported tool, and arguments for it. */
-const SAMPLES = [['settlegrid-ascii-art', 'textToArt', { text: 'HI' }]] as const
+const SAMPLES = [
+  ['settlegrid-ascii-art', 'textToArt', { text: 'HI' }],
+  ['settlegrid-geohash-tools', 'encode', { lat: 48.85, lon: 2.35 }],
+] as const
 
 const DEV = '10000000-0000-4000-8000-000000000001'
 const TOOL = '20000000-0000-4000-8000-000000000001'
@@ -220,7 +223,7 @@ describe('the moved templates', () => {
     .sort()
 
   it('all install an SDK whose charges the server accepts', () => {
-    expect(moved.length).toBeGreaterThan(300)
+    expect(moved.length).toBeGreaterThan(600)
     expect(moved.filter((name) => pinOf(name) !== `^${CURRENT}`)).toEqual([])
   })
 
