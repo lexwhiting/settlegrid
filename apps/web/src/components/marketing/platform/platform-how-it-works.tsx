@@ -2,11 +2,7 @@
 
 import { StaggerContainer } from '@/components/ui/stagger-container'
 import { CopyButton } from '@/components/ui/copy-button'
-
-const wrapCode = `import { SettleGrid } from '@settlegrid/mcp'
-
-const sg = new SettleGrid({ apiKey: 'sg_...' })
-const tool = sg.wrap(myFunction, { costCents: 5 })`
+import { SDK_EXAMPLE, SdkExample } from '../sdk-example'
 
 export function PlatformHowItWorks() {
   return (
@@ -31,8 +27,8 @@ export function PlatformHowItWorks() {
                   <div className="flex flex-col gap-3 lg:max-w-md">
                     <h3 className="text-xl font-medium text-foreground">Wrap</h3>
                     <p className="text-sm text-muted-foreground leading-relaxed">
-                      2 lines of code. Import the SDK, wrap your function with a
-                      price. That&apos;s the entire integration.
+                      2 lines of code. Import the SDK, set a price and wrap your
+                      function. That&apos;s the entire integration.
                     </p>
                   </div>
                   <div className="lg:flex-1 lg:max-w-lg">
@@ -48,47 +44,10 @@ export function PlatformHowItWorks() {
                             index.ts
                           </span>
                         </div>
-                        <CopyButton text={wrapCode} />
+                        <CopyButton text={SDK_EXAMPLE} />
                       </div>
                       <div className="p-5 font-mono text-xs leading-relaxed">
-                        <div className="space-y-1">
-                          <div>
-                            <span className="text-[#c678dd]">import</span>
-                            <span className="text-foreground">{' { '}</span>
-                            <span className="text-[#e5c07b]">SettleGrid</span>
-                            <span className="text-foreground">{' } '}</span>
-                            <span className="text-[#c678dd]">from</span>
-                            <span className="text-[#98c379]">{" '@settlegrid/mcp'"}</span>
-                          </div>
-                          <div className="h-3" />
-                          <div>
-                            <span className="text-[#c678dd]">const</span>
-                            <span className="text-[#e06c75]"> sg</span>
-                            <span className="text-foreground"> = </span>
-                            <span className="text-[#c678dd]">new</span>
-                            <span className="text-[#e5c07b]"> SettleGrid</span>
-                            <span className="text-foreground">{'({ '}</span>
-                            <span className="text-[#e06c75]">apiKey</span>
-                            <span className="text-foreground">: </span>
-                            <span className="text-[#98c379]">{"'sg_...'"}</span>
-                            <span className="text-foreground">{' })'}</span>
-                          </div>
-                          <div>
-                            <span className="text-[#c678dd]">const</span>
-                            <span className="text-[#e06c75]"> tool</span>
-                            <span className="text-foreground"> = </span>
-                            <span className="text-[#e06c75]">sg</span>
-                            <span className="text-foreground">.</span>
-                            <span className="text-[#61afef]">wrap</span>
-                            <span className="text-foreground">(</span>
-                            <span className="text-[#e06c75]">myFunction</span>
-                            <span className="text-foreground">{', { '}</span>
-                            <span className="text-[#e06c75]">costCents</span>
-                            <span className="text-foreground">: </span>
-                            <span className="text-[#d19a66]">5</span>
-                            <span className="text-foreground">{' })'}</span>
-                          </div>
-                        </div>
+                        <SdkExample />
                       </div>
                     </div>
                   </div>
