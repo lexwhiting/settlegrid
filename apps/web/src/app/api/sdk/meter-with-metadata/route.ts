@@ -7,6 +7,7 @@ import { successResponse, errorResponse, internalErrorResponse, parseBody } from
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
+import { countInPeriod, leftInPeriodCents } from '../spending-limit'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -110,29 +111,6 @@ export const POST = withCors(async function POST(request: NextRequest) {
       })
     }
 
-    // Check consumer balance for this tool
-    const [balance] = await db
-      .select({
-        id: consumerToolBalances.id,
-        balanceCents: consumerToolBalances.balanceCents,
-      })
-      .from(consumerToolBalances)
-      .where(
-        and(
-          eq(consumerToolBalances.consumerId, body.consumerId),
-          eq(consumerToolBalances.toolId, body.toolId)
-        )
-      )
-      .limit(1)
-
-    if (!balance || balance.balanceCents < body.costCents) {
-      return errorResponse(
-        'Insufficient credits.',
-        402,
-        'INSUFFICIENT_CREDITS'
-      )
-    }
-
     // Get the tool's developerId for crediting
     const [toolDev] = await db
       .select({
@@ -151,27 +129,37 @@ export const POST = withCors(async function POST(request: NextRequest) {
     // time (lib/payouts/process.ts). See lib/pricing.ts
     const developerShareCents = body.costCents
 
-    // 1. Deduct from consumer balance (atomic)
-    const [updatedBalance] = await db
-      .update(consumerToolBalances)
-      .set({
-        balanceCents: sql`${consumerToolBalances.balanceCents} - ${body.costCents}`,
-      })
-      .where(
-        and(
-          eq(consumerToolBalances.id, balance.id),
-          sql`${consumerToolBalances.balanceCents} >= ${body.costCents}`
-        )
-      )
-      .returning({ balanceCents: consumerToolBalances.balanceCents })
+    // 1. Deduct from the consumer's credit for this tool, within their spending limit.
+    // The row stays locked until the deduction is stored, as in /sdk/meter, so
+    // overlapping calls are checked one after another.
+    const heldForTool = and(
+      eq(consumerToolBalances.consumerId, body.consumerId),
+      eq(consumerToolBalances.toolId, body.toolId),
+    )
+    const charge = await db.transaction(async (tx) => {
+      const [held] = await tx
+        .select({
+          balanceCents: consumerToolBalances.balanceCents,
+          limitCents: consumerToolBalances.spendingLimitCents,
+          period: consumerToolBalances.spendingLimitPeriod,
+          spentCents: consumerToolBalances.currentPeriodSpendCents,
+          resetAt: consumerToolBalances.periodResetAt,
+        })
+        .from(consumerToolBalances)
+        .where(heldForTool)
+        .for('update')
+      if (body.costCents > leftInPeriodCents(held)) return 'BUDGET_EXCEEDED' as const
+      if (!held || held.balanceCents < body.costCents) return 'INSUFFICIENT_CREDITS' as const
 
-    if (!updatedBalance) {
-      return errorResponse(
-        'Insufficient credits (race condition).',
-        402,
-        'INSUFFICIENT_CREDITS'
-      )
-    }
+      const remainingBalanceCents = held.balanceCents - body.costCents
+      await tx
+        .update(consumerToolBalances)
+        .set({ balanceCents: remainingBalanceCents, ...countInPeriod(held, body.costCents) })
+        .where(heldForTool)
+      return { remainingBalanceCents }
+    })
+    if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
+    if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
 
     // 2. Increment tool totalInvocations and totalRevenueCents
     await db
@@ -210,7 +198,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     return successResponse({
       success: true,
-      remainingBalanceCents: updatedBalance.balanceCents,
+      remainingBalanceCents: charge.remainingBalanceCents,
       costCents: body.costCents,
       invocationId: invocation.id,
     })
