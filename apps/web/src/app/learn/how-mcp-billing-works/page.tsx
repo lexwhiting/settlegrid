@@ -122,7 +122,7 @@ const jsonLdFaq = {
       name: 'How do MCP tool developers get paid?',
       acceptedAnswer: {
         '@type': 'Answer',
-        text: 'SettleGrid pays tool developers through Stripe Connect. Earnings transfer to the developer\'s Stripe balance on a rolling 7-day schedule. The free tier offers 0% take rate on the first $1K/mo of revenue, meaning developers keep 100% of their earnings up to that threshold.',
+        text: 'SettleGrid pays tool developers through Stripe Connect. Earnings transfer to the developer\'s Stripe balance on a daily payout run, and Stripe deposits to the bank on its standard schedule. The free tier offers 0% take rate on the first $1K/mo of revenue, meaning developers keep 100% of their earnings up to that threshold.',
       },
     },
     {
@@ -173,7 +173,7 @@ const SECTIONS = [
     heading: 'How Do Settlement and Payouts Work?',
     paragraphs: [
       'Settlement is the process of transferring money from the consumer (the AI agent operator who pays for tool calls) to the developer (the person who built and hosts the tool). SettleGrid handles settlement automatically through Stripe Connect, the same infrastructure used by Shopify, Lyft, and other marketplaces.',
-      'Consumers prepay credits into their SettleGrid balance. The price of a successful tool call is deducted from the consumer\'s balance when its charge is recorded. Developer earnings accumulate in their SettleGrid account and transfer to their Stripe balance on a rolling 7-day schedule. The free tier includes a 0% take rate on the first $1,000 per month of revenue.',
+      'Consumers prepay credits into their SettleGrid balance. The price of a successful tool call is deducted from the consumer\'s balance when its charge is recorded. Developer earnings accumulate in their SettleGrid account and transfer to their Stripe balance on a daily payout run. The free tier includes a 0% take rate on the first $1,000 per month of revenue.',
       'SettleGrid supports multiple consumer-side payment protocols: MCP (native SDK billing), x402 (Coinbase / Linux Foundation crypto), Stripe MPP (Stripe fiat, pending GA), Visa TAP (card networks), plus AP2, ACP, UCP, Mastercard Verifiable Intent, and Circle Nanopayments — a total of 9 brokered by the Smart Proxy. Detection adapters are in place for L402 and KYAPay; emerging rails (ACTP, EMVCo agent payments, DRAIN) are tracked as upstream specs mature. Regardless of which protocol the consumer uses to pay, the developer always receives payouts through Stripe Connect in their local currency.',
     ],
   },
