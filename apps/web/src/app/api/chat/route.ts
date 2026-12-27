@@ -118,7 +118,7 @@ npm install @settlegrid/mcp
 - Dashboard analytics may take a few seconds to update
 
 "How do I test locally?":
-- Initialize the SDK with debug: true, so that a call that can't be charged throws an error
+- Initialize the SDK with debug: true so that a call that can't be charged throws an error
 - Call your tool with your own sg_live_ consumer key and a small credit balance; invocations appear in the dashboard
 - There is no separate sandbox or test-key mode
 
