@@ -7,6 +7,7 @@ import { successResponse, errorResponse, internalErrorResponse, parseBody } from
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
+import { countInPeriod, leftInPeriodCents } from '../spending-limit'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -110,29 +111,6 @@ export const POST = withCors(async function POST(request: NextRequest) {
       })
     }
 
-    // Check consumer balance for this tool
-    const [balance] = await db
-      .select({
-        id: consumerToolBalances.id,
-        balanceCents: consumerToolBalances.balanceCents,
-      })
-      .from(consumerToolBalances)
-      .where(
-        and(
-          eq(consumerToolBalances.consumerId, body.consumerId),
-          eq(consumerToolBalances.toolId, body.toolId)
-        )
-      )
-      .limit(1)
-
-    if (!balance || balance.balanceCents < body.costCents) {
-      return errorResponse(
-        'Insufficient credits.',
-        402,
-        'INSUFFICIENT_CREDITS'
-      )
-    }
-
     // Get the tool's developerId for crediting
     const [toolDev] = await db
       .select({
@@ -146,73 +124,78 @@ export const POST = withCors(async function POST(request: NextRequest) {
       return errorResponse('Tool not found.', 404, 'NOT_FOUND')
     }
 
-    // Progressive take rate — developer receives full costCents at invocation time.
-    // Platform take is calculated on calendar-month earnings and deducted at payout
-    // time (lib/payouts/process.ts). See lib/pricing.ts
-    const developerShareCents = body.costCents
+    // The consumer's deduction, within their spending limit, the call record, the tool's
+    // totals and the developer's credit are settled in one transaction, or not at all, in
+    // the same order as /sdk/meter.
+    const { consumerId, toolId, costCents } = body
+    const heldForTool = and(eq(consumerToolBalances.consumerId, consumerId), eq(consumerToolBalances.toolId, toolId))
+    const charge = await db.transaction(async (tx) => {
+      // Locked until commit, so overlapping calls are checked one after another.
+      const [held] = await tx
+        .select({
+          balanceCents: consumerToolBalances.balanceCents,
+          limitCents: consumerToolBalances.spendingLimitCents,
+          period: consumerToolBalances.spendingLimitPeriod,
+          spentCents: consumerToolBalances.currentPeriodSpendCents,
+          resetAt: consumerToolBalances.periodResetAt,
+        })
+        .from(consumerToolBalances)
+        .where(heldForTool)
+        .for('update')
+      if (costCents > leftInPeriodCents(held)) return 'BUDGET_EXCEEDED' as const
+      if (!held || held.balanceCents < costCents) return 'INSUFFICIENT_CREDITS' as const
 
-    // 1. Deduct from consumer balance (atomic)
-    const [updatedBalance] = await db
-      .update(consumerToolBalances)
-      .set({
-        balanceCents: sql`${consumerToolBalances.balanceCents} - ${body.costCents}`,
-      })
-      .where(
-        and(
-          eq(consumerToolBalances.id, balance.id),
-          sql`${consumerToolBalances.balanceCents} >= ${body.costCents}`
-        )
-      )
-      .returning({ balanceCents: consumerToolBalances.balanceCents })
+      const [invocation] = await tx
+        .insert(invocations)
+        .values({
+          toolId,
+          consumerId,
+          apiKeyId: body.keyId,
+          method: body.method,
+          costCents,
+          latencyMs: body.latencyMs ?? null,
+          status: 'success',
+          isTest: false,
+          metadata: body.metadata ?? null,
+        })
+        .returning({ id: invocations.id })
 
-    if (!updatedBalance) {
-      return errorResponse(
-        'Insufficient credits (race condition).',
-        402,
-        'INSUFFICIENT_CREDITS'
-      )
-    }
+      const remainingBalanceCents = held.balanceCents - costCents
+      await tx
+        .update(consumerToolBalances)
+        .set({ balanceCents: remainingBalanceCents, ...countInPeriod(held, costCents) })
+        .where(heldForTool)
 
-    // 2. Increment tool totalInvocations and totalRevenueCents
-    await db
-      .update(tools)
-      .set({
-        totalInvocations: sql`${tools.totalInvocations} + 1`,
-        totalRevenueCents: sql`${tools.totalRevenueCents} + ${body.costCents}`,
-        updatedAt: new Date(),
-      })
-      .where(eq(tools.id, body.toolId))
+      await tx
+        .update(tools)
+        .set({
+          totalInvocations: sql`${tools.totalInvocations} + 1`,
+          totalRevenueCents: sql`${tools.totalRevenueCents} + ${costCents}`,
+          updatedAt: new Date(),
+        })
+        .where(eq(tools.id, toolId))
 
-    // 3. Add developer share to developer balance
-    await db
-      .update(developers)
-      .set({
-        balanceCents: sql`${developers.balanceCents} + ${developerShareCents}`,
-        updatedAt: new Date(),
-      })
-      .where(eq(developers.id, toolDev.developerId))
+      // The developer receives the full cost at invocation time. The progressive take is
+      // calculated on calendar-month earnings and deducted at payout time
+      // (lib/payouts/process.ts). See lib/pricing.ts
+      await tx
+        .update(developers)
+        .set({
+          balanceCents: sql`${developers.balanceCents} + ${costCents}`,
+          updatedAt: new Date(),
+        })
+        .where(eq(developers.id, toolDev.developerId))
 
-    // 4. Insert invocation record with metadata
-    const [invocation] = await db
-      .insert(invocations)
-      .values({
-        toolId: body.toolId,
-        consumerId: body.consumerId,
-        apiKeyId: body.keyId,
-        method: body.method,
-        costCents: body.costCents,
-        latencyMs: body.latencyMs ?? null,
-        status: 'success',
-        isTest: false,
-        metadata: body.metadata ?? null,
-      })
-      .returning({ id: invocations.id })
+      return { invocationId: invocation.id, remainingBalanceCents }
+    })
+    if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
+    if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
 
     return successResponse({
       success: true,
-      remainingBalanceCents: updatedBalance.balanceCents,
-      costCents: body.costCents,
-      invocationId: invocation.id,
+      remainingBalanceCents: charge.remainingBalanceCents,
+      costCents,
+      invocationId: charge.invocationId,
     })
   } catch (error) {
     return internalErrorResponse(error)

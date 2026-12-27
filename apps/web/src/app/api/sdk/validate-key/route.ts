@@ -10,6 +10,7 @@ import { isIpInAllowlist } from '@/lib/ip-validation'
 import { isIpBlocked, trackFailedAuth } from '@/lib/fraud'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { spendablePerCallCents } from '../general-credit'
+import { leftInPeriodCents } from '../spending-limit'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -128,7 +129,13 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     // Get consumer balance for this tool
     const [balance] = await db
-      .select({ balanceCents: consumerToolBalances.balanceCents })
+      .select({
+        balanceCents: consumerToolBalances.balanceCents,
+        limitCents: consumerToolBalances.spendingLimitCents,
+        period: consumerToolBalances.spendingLimitPeriod,
+        spentCents: consumerToolBalances.currentPeriodSpendCents,
+        resetAt: consumerToolBalances.periodResetAt,
+      })
       .from(consumerToolBalances)
       .where(
         and(
@@ -139,12 +146,17 @@ export const POST = withCors(async function POST(request: NextRequest) {
       .limit(1)
 
     // What one call may cost: credit held for this tool, or general credit up
-    // to the tool's published price (the same two sources /sdk/meter charges).
-    const balanceCents = spendablePerCallCents({
-      toolBalanceCents: balance?.balanceCents ?? 0,
-      generalBalanceCents: row.generalBalanceCents,
-      pricingConfig: row.pricingConfig,
-    })
+    // to the tool's published price (the same two sources /sdk/meter charges), and
+    // never more than the buyer's spending limit leaves. The SDK compares this with
+    // the price, so a call that /sdk/meter would refuse is refused before the tool runs.
+    const balanceCents = Math.min(
+      spendablePerCallCents({
+        toolBalanceCents: balance?.balanceCents ?? 0,
+        generalBalanceCents: row.generalBalanceCents,
+        pricingConfig: row.pricingConfig,
+      }),
+      leftInPeriodCents(balance),
+    )
 
     // Update lastUsedAt in the background (non-blocking)
     db.update(apiKeys)
