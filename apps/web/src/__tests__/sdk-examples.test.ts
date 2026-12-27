@@ -2,6 +2,10 @@
  * Runs the SDK examples that the public pages show against the real SDK, with its API calls
  * answered here, and checks the price each one charges.
  */
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import * as mcpServer from '@modelcontextprotocol/sdk/server/index.js'
+import * as mcpTypes from '@modelcontextprotocol/sdk/types.js'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import * as sdk from '@settlegrid/mcp'
@@ -33,6 +37,7 @@ type Handler = (req: object, res: object) => Promise<void>
 let charged: number[]
 let balanceCents: number
 let routes: Record<string, Handler>
+let transports: [InMemoryTransport, InMemoryTransport]
 
 const result = async () => 'result'
 const app = {
@@ -49,25 +54,30 @@ const MODULES: Record<string, unknown> = {
   '@settlegrid/mcp': sdkModule,
   '@settlegrid/mcp/rest': sdkModule,
   express: Object.assign(() => app, { json: () => {} }),
+  '@modelcontextprotocol/sdk/server/index.js': mcpServer,
+  '@modelcontextprotocol/sdk/types.js': mcpTypes,
+  // The example talks to a client in this process, and not over stdio.
+  '@modelcontextprotocol/sdk/server/stdio.js': { StdioServerTransport: function () { return transports[1] } },
 }
 
 /** Runs an example as a module and returns what it exports, and the names asked for. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function load(example: string, names = ''): Record<string, any> {
+async function load(example: string, names = ''): Promise<Record<string, any>> {
   const code = ts.transpile(`${example}\nexport { ${names} }`, {
     module: ts.ModuleKind.CommonJS,
     target: ts.ScriptTarget.ES2022,
     esModuleInterop: true,
   })
   const exported = {}
-  new Function('exports', 'require', ...Object.keys(READERS_CODE), `{${code}}`)(exported, (id: string) => MODULES[id], ...Object.values(READERS_CODE))
+  const AsyncFunction = (async () => {}).constructor as FunctionConstructor
+  await new AsyncFunction('exports', 'require', ...Object.keys(READERS_CODE), `{${code}}`)(exported, (id: string) => MODULES[id], ...Object.values(READERS_CODE))
   return exported
 }
 
 const headers = { 'x-api-key': 'sg_test_example' }
 
 async function expectCharge(example: string, name: string, cents: number) {
-  const tool = load(example, name)[name]
+  const tool = (await load(example, name))[name]
   expect(await tool({}, { headers })).toBe('result')
   expect(charged).toEqual([cents])
   charged = []
@@ -138,18 +148,35 @@ describe('SDK examples on the public pages', () => {
     await expectCharge(`${example}\nconst deep = sg.wrap(performSearch, { method: 'deepSearch' })`, 'deep', 15)
   })
 
+  it('runs the /docs answer on the MCP SDK, over an MCP connection', async () => {
+    transports = InMemoryTransport.createLinkedPair()
+    await load(codeIn(shown(docs, "a: 'Use the @modelcontextprotocol/sdk", "a: '")))
+    const client = new Client({ name: 'test', version: '1.0.0' })
+    await client.connect(transports[0])
+
+    const call = { name: 'search', arguments: { query: 'cats' } }
+    expect(await client.callTool({ ...call, _meta: { 'settlegrid-api-key': 'sg_test_example' } })).toEqual({
+      content: [{ type: 'text', text: 'Result for: cats' }],
+    })
+    expect(charged).toEqual([5])
+
+    await expect(client.callTool(call)).rejects.toThrow('No API key provided')
+    expect(charged).toEqual([5])
+    await client.close()
+  })
+
   it.each([
     ['the /docs answer on Next.js', codeIn(shown(docs, "a: 'Use settlegridMiddleware() in a route.ts", "a: '")), 10],
     ['the handbook', shown(handbook, 'title="route.ts — Next.js API Route"'), 5],
     ['the REST protocol page', shown(protocols, "slug: 'rest'", 'codeExample: `'), 10],
   ])('runs the route in %s, and refuses a call without credit', async (_name, example, cents) => {
-    const { POST } = load(example)
+    const { POST } = await load(example)
     const request = () => new Request('https://example.com/api/tool', { method: 'POST', headers, body: '{}' })
     expect((await POST(request())).status).toBe(200)
     expect(charged).toEqual([cents])
 
     balanceCents = 0
-    expect((await load(example).POST(request())).status).toBe(402)
+    expect((await (await load(example)).POST(request())).status).toBe(402)
     expect(charged).toEqual([cents])
   })
 
@@ -157,7 +184,7 @@ describe('SDK examples on the public pages', () => {
     ['the /docs quick start', shown(docs, 'title="app.ts"'), { '/api/search': 5 }],
     ['the /docs answer on Express', codeIn(shown(docs, 'How do I use SettleGrid with Express.js?', "a: '")), { '/api/search': 5, '/api/analyze': 25 }],
   ])('runs the Express routes in %s, and refuses a call without credit', async (_name, example, prices) => {
-    load(example)
+    await load(example)
     for (const [path, cents] of Object.entries(prices)) {
       charged = []
       expect(await post(path)).toMatchObject({ status: 200 })
@@ -165,7 +192,7 @@ describe('SDK examples on the public pages', () => {
     }
     balanceCents = 0
     charged = []
-    load(example)
+    await load(example)
     expect(await post('/api/search')).toMatchObject({ status: 402, body: { code: 'INSUFFICIENT_CREDITS' } })
     expect(charged).toEqual([])
   })
