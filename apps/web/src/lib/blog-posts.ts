@@ -121,7 +121,7 @@ export const BLOG_POSTS: BlogPost[] = [
     faqs: [
       {
         question: 'How do I monetize an MCP server?',
-        answer: 'Install the SettleGrid SDK with npm install @settlegrid/mcp, wrap your handler with sg.wrap(yourHandler, { costCents: 5 }), deploy, and publish from your SettleGrid dashboard (Dashboard → Tools → New Tool). The entire process takes under 5 minutes.',
+        answer: 'Install the SettleGrid SDK with npm install @settlegrid/mcp, set your price with settlegrid.init({ toolSlug: "my-tool", pricing: { defaultCostCents: 5 } }), wrap your handler with sg.wrap(yourHandler), deploy, and publish from your SettleGrid dashboard (Dashboard → Tools → New Tool). The entire process takes under 5 minutes.',
       },
       {
         question: 'How much does it cost to add billing to an MCP server?',
@@ -160,7 +160,7 @@ export const BLOG_POSTS: BlogPost[] = [
         id: 'step-3-wrap',
         heading: 'Step 3: Wrap Your Handler',
         content:
-          'The core integration is two lines of code. Import `settlegrid` from `@settlegrid/mcp`, initialize it with your tool slug, and wrap your existing handler:\n\n`const sg = settlegrid.init({ toolSlug: "my-tool" })`\n`const billed = sg.wrap(yourHandler, { costCents: 5 })`\n\nThat is it. The `wrap` function intercepts every tool call, verifies the caller has sufficient credits, meters the usage, and settles the payment after your handler returns a successful response. Failed calls are not charged. Rate-limited calls return structured errors that agents can retry.\n\nYour handler code does not change at all. The `wrap` function is transparent: it passes the same input to your handler and returns the same output to the caller. The only difference is that each call is now metered and billed.',
+          'The core integration is two lines of code. Import `settlegrid` from `@settlegrid/mcp`, initialize it with your tool slug and price, and wrap your existing handler:\n\n`const sg = settlegrid.init({ toolSlug: "my-tool", pricing: { defaultCostCents: 5 } })`\n`const billed = sg.wrap(yourHandler)`\n\nThat is it. The `wrap` function intercepts every tool call, verifies the caller has sufficient credits, meters the usage, and settles the payment after your handler returns a successful response. Failed calls are not charged. Rate-limited calls return structured errors that agents can retry.\n\nYour handler code does not change at all. The `wrap` function is transparent: it passes the same input to your handler and returns the same output to the caller. The only difference is that each call is now metered and billed.',
       },
       {
         id: 'step-4-deploy',
@@ -289,7 +289,7 @@ export const BLOG_POSTS: BlogPost[] = [
         id: 'implementation',
         heading: 'Implementing Per-Call Billing',
         content:
-          'With SettleGrid, implementing per-call billing takes two lines of code:\n\n`const sg = settlegrid.init({ toolSlug: "my-tool" })`\n`const billed = sg.wrap(yourHandler, { costCents: 5 })`\n\nThe `wrap` function handles the entire billing flow: verify the caller has credits, meter the call, execute your handler, settle the payment on success, and refund on failure. Your handler code does not change at all.\n\nWithout SettleGrid, implementing per-call billing requires: (1) an authentication layer to identify callers, (2) a credit/balance system to track prepaid funds, (3) a metering pipeline to record each call, (4) a settlement engine to deduct credits and create charges, (5) a Stripe integration for payment processing, (6) a webhook handler for payment events, and (7) a dashboard for reporting. This is typically 500 to 2,000 lines of code and 2 to 4 weeks of development.\n\nThe choice depends on your priorities. If billing is a core part of your business and you need maximum control, build it yourself. If you want to start earning revenue this week, use SettleGrid.',
+          'With SettleGrid, implementing per-call billing takes two lines of code:\n\n`const sg = settlegrid.init({ toolSlug: "my-tool", pricing: { defaultCostCents: 5 } })`\n`const billed = sg.wrap(yourHandler)`\n\nThe `wrap` function handles the entire billing flow: verify the caller has credits, meter the call, execute your handler, settle the payment on success, and refund on failure. Your handler code does not change at all.\n\nWithout SettleGrid, implementing per-call billing requires: (1) an authentication layer to identify callers, (2) a credit/balance system to track prepaid funds, (3) a metering pipeline to record each call, (4) a settlement engine to deduct credits and create charges, (5) a Stripe integration for payment processing, (6) a webhook handler for payment events, and (7) a dashboard for reporting. This is typically 500 to 2,000 lines of code and 2 to 4 weeks of development.\n\nThe choice depends on your priorities. If billing is a core part of your business and you need maximum control, build it yourself. If you want to start earning revenue this week, use SettleGrid.',
       },
       {
         id: 'pricing-benchmarks',
@@ -425,7 +425,7 @@ export const BLOG_POSTS: BlogPost[] = [
         id: 'quickstart',
         heading: 'Quickstart: Zero to Revenue in 5 Minutes',
         content:
-          'Here is the complete quickstart for monetizing your MCP tool with SettleGrid for free.\n\nStep 1: Sign up at settlegrid.ai/register. No credit card required. You get an API key immediately.\n\nStep 2: Install the SDK in your MCP server project: `npm install @settlegrid/mcp`\n\nStep 3: Add two lines of code to your handler:\n`const sg = settlegrid.init({ toolSlug: "your-tool" })`\n`const billed = sg.wrap(yourHandler, { costCents: 5 })`\n\nStep 4: Deploy your server to any hosting provider (Vercel, Railway, Fly.io, or your own infrastructure).\n\nStep 5: Publish to the marketplace from your dashboard (Dashboard → Tools → New Tool).\n\nStep 6: Connect Stripe for payouts in the SettleGrid dashboard.\n\nThat is it. Your tool is now live, discoverable, and earning revenue on every call. Total time: under 5 minutes. Total cost: $0.',
+          'Here is the complete quickstart for monetizing your MCP tool with SettleGrid for free.\n\nStep 1: Sign up at settlegrid.ai/register. No credit card required. You get an API key immediately.\n\nStep 2: Install the SDK in your MCP server project: `npm install @settlegrid/mcp`\n\nStep 3: Add two lines of code to your handler:\n`const sg = settlegrid.init({ toolSlug: "your-tool", pricing: { defaultCostCents: 5 } })`\n`const billed = sg.wrap(yourHandler)`\n\nStep 4: Deploy your server to any hosting provider (Vercel, Railway, Fly.io, or your own infrastructure).\n\nStep 5: Publish to the marketplace from your dashboard (Dashboard → Tools → New Tool).\n\nStep 6: Connect Stripe for payouts in the SettleGrid dashboard.\n\nThat is it. Your tool is now live, discoverable, and earning revenue on every call. Total time: under 5 minutes. Total cost: $0.',
       },
       {
         id: 'free-vs-paid',

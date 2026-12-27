@@ -93,8 +93,8 @@ const billedHandler = sg.wrap(myHandler)
 // With method-specific pricing
 const billedSearch = sg.wrap(mySearchHandler, { method: 'search' })
 
-// With custom cost override
-const billedExpensive = sg.wrap(myHandler, { costCents: 50 })
+// Another method, at its own price from pricing.methods
+const billedAnalyze = sg.wrap(myAnalyzeHandler, { method: 'analyze' })
 ```
 
 The wrapped handler:
