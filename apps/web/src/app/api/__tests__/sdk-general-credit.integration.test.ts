@@ -51,7 +51,7 @@ vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: vi.fn() }))
 vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn() }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 
-import { settlegrid, settlegridMiddleware } from '@settlegrid/mcp'
+import { settlegrid, settlegridMiddleware, InsufficientCreditsError } from '@settlegrid/mcp'
 import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
 import { POST as meter } from '@/app/api/sdk/meter/route'
 import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/route'
@@ -352,6 +352,99 @@ describe('POST /api/sdk/meter spending limit', () => {
   })
 })
 
+/** The largest PostgreSQL integer. */
+const MAX_CENTS = 2_147_483_647
+
+/** The buyer's limit for the tool. `endsInHours` is when the period ends, if it has one. */
+interface Limit { limit?: number; spent: number; period?: string; endsInHours?: number }
+const setLimit = ({ limit, spent, period, endsInHours }: Limit) =>
+  pg.query(
+    `UPDATE consumer_tool_balances SET spending_limit_cents = $1, current_period_spend_cents = $2,
+     spending_limit_period = $3, period_reset_at = now() + $4::float * interval '1 hour'`,
+    [limit ?? null, spent, period ?? null, endsInHours ?? null],
+  )
+const period = async () =>
+  (await pg.query(`SELECT current_period_spend_cents spent, round(extract(epoch FROM period_reset_at - now()) / 3600)::int hours
+    FROM consumer_tool_balances`)).rows[0]
+
+describe('POST /api/sdk/validate-key with a spending limit', () => {
+  it.each<[string, { tool: number; general?: number }, Limit, number]>([
+    ['what the limit leaves, when that is less than the credit', { tool: 100 }, { limit: 50, spent: 47 }, 3],
+    ['the credit, when that is less than the limit leaves', { tool: 2 }, { limit: 50, spent: 47 }, 2],
+    ['the same with general credit', { tool: 0, general: 100 }, { limit: 50, spent: 47 }, 3],
+    ['nothing at the limit', { tool: 100, general: 100 }, { limit: 50, spent: 50, period: 'daily', endsInHours: 5 }, 0],
+    ['nothing, never less, when the limit was lowered below what is spent', { tool: 100 }, { limit: 50, spent: 80 }, 0],
+    ['the whole limit once the period has ended', { tool: 100 }, { limit: 50, spent: 50, period: 'daily', endsInHours: -1 }, 50],
+    ['the credit without a limit', { tool: 100 }, { spent: 900 }, 100],
+  ])('reports %s', async (_name, credit, limit, expected) => {
+    await setup(credit)
+    await setLimit(limit)
+    const res = await validateKey(request('/api/sdk/validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
+    expect(await res.json()).toMatchObject({ valid: true, balanceCents: expected })
+  })
+})
+
+describe('POST /api/sdk/meter-with-metadata spending limit', () => {
+  it('two routes, one limit: overlapping calls cannot pass it together', async () => {
+    await setup({ tool: 1000, limit: 10 })
+    const calls = [meterWithMetadata, meter, meterWithMetadata, meterWithMetadata].map((route) => charge(5, {}, route))
+    expect((await Promise.all(calls)).map((r) => r.status).sort()).toEqual([200, 200, 402, 402])
+    expect(await money()).toEqual({ tool: 990, general: 0, developer: 10, revenue: 10, calls: 2 })
+    expect(await period()).toMatchObject({ spent: 10 })
+  })
+
+  it.each([
+    ['the call record', 'invocations', 'cost_cents = 0'],
+    ["the tool's totals", 'tools', 'total_revenue_cents = 0'],
+    ["the developer's credit", 'developers', 'balance_cents = 0'],
+  ])('keeps nothing when %s cannot be stored, and a retry charges once', async (_name, table, onlyIf) => {
+    await setup({ tool: 100, limit: 50 })
+    const before = await money()
+    await pg.exec(`ALTER TABLE ${table} ADD CONSTRAINT write_down CHECK (${onlyIf}) NOT VALID`)
+    try {
+      expect((await charge(5, {}, meterWithMetadata)).status).toBe(500)
+    } finally {
+      await pg.exec(`ALTER TABLE ${table} DROP CONSTRAINT write_down`)
+    }
+    expect([await money(), await period()]).toEqual([before, { spent: 0, hours: null }])
+
+    const retry = await charge(5, { metadata: { model: 'm' } }, meterWithMetadata)
+    expect(retry.status).toBe(200)
+    expect([await money(), await period()]).toEqual([
+      { tool: 95, general: 0, developer: 5, revenue: 5, calls: 1 },
+      { spent: 5, hours: null },
+    ])
+    const { rows } = await pg.query('SELECT id, cost_cents, status, metadata FROM invocations')
+    expect(rows).toEqual([{ id: (await retry.json()).invocationId, cost_cents: 5, status: 'success', metadata: { model: 'm' } }])
+  })
+
+  it.each<[string, number, Limit]>([
+    ['no limit', 100, { spent: 7 }],
+    ['no limit, period ended', 100, { spent: 7, endsInHours: -1 }],
+    ['no limit, and the largest total', 100, { spent: MAX_CENTS - 1 }],
+    ['under the limit', 100, { limit: 100, spent: 20, period: 'daily', endsInHours: 5 }],
+    ['reaches the limit', 100, { limit: 100, spent: 95 }],
+    ['over the limit', 100, { limit: 100, spent: 96, period: 'weekly', endsInHours: 5 }],
+    ['over the largest limit', 100, { limit: MAX_CENTS, spent: MAX_CENTS - 1 }],
+    ['over the limit and out of credit', 0, { limit: 100, spent: 96 }],
+    ['out of credit, under the limit', 4, { limit: 100, spent: 20 }],
+    ['a daily period has ended', 100, { limit: 100, spent: 100, period: 'daily', endsInHours: -1 }],
+    ['a weekly period has ended', 100, { limit: 100, spent: 100, period: 'weekly', endsInHours: -1 }],
+    ['a monthly period has ended', 100, { limit: 100, spent: 100, period: 'monthly', endsInHours: -1 }],
+  ])('charges as /sdk/meter does: %s', async (_name, tool, limit) => {
+    const outcome = async (route: typeof meter) => {
+      await setup({ tool })
+      await setLimit(limit)
+      const res = await charge(5, {}, route)
+      const { code, remainingBalanceCents } = await res.json()
+      return { status: res.status, code, remainingBalanceCents, money: await money(), period: await period() }
+    }
+    const result = await outcome(meterWithMetadata)
+    expect(result.status).toBeLessThan(500)
+    expect(result).toEqual(await outcome(meter))
+  })
+})
+
 describe('POST /api/sdk/meter with an idempotency key', () => {
   const KEYED = { idempotencyKey: 'call-0001' }
 
@@ -457,5 +550,57 @@ describe('the SDK, for a buyer with only general credit', () => {
     const reused = await meter(request('/api/sdk/meter', { ...bodies[0], costCents: 6 }))
     expect(reused.status).toBe(409)
     expect(await money()).toEqual(once)
+  })
+})
+
+describe('the SDK, for a buyer at their spending limit', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const pricing = { defaultCostCents: 5 }
+  const limitsReached: [string, { tool: number; general?: number }][] = [
+    ['tool credit', { tool: 100 }],
+    ['general credit', { tool: 0, general: 100 }],
+  ]
+  /** Sends the SDK's requests to the real routes, for a buyer with 4 cents left of a limit. */
+  async function start(credit: { tool: number; general?: number }) {
+    await setup(credit)
+    await setLimit({ limit: 100, spent: 96 })
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
+      if (url.endsWith('/validate-key')) return validateKey(req)
+      return url.endsWith('/meter') ? meter(req) : new Response('{}')
+    })
+  }
+
+  it.each(limitsReached)('sg.wrap() refuses the call before the tool runs (%s)', async (_name, credit) => {
+    await start(credit)
+    const before = await money()
+    const tool = vi.fn(async () => 'result')
+    const call = settlegrid.init({ toolSlug: 'my-tool', pricing }).wrap(tool)
+    await expect(call({}, { headers: { 'x-api-key': KEY } })).rejects.toBeInstanceOf(InsufficientCreditsError)
+    expect(tool).not.toHaveBeenCalled()
+    expect(await money()).toEqual(before)
+  })
+
+  it.each(limitsReached)('settlegridMiddleware() refuses the call before the tool runs (%s)', async (_name, credit) => {
+    await start(credit)
+    const before = await money()
+    const tool = vi.fn(() => new Response('result'))
+    const run = settlegridMiddleware({ toolSlug: 'my-tool', pricing })
+    const reply = await run(new Request('https://tool.example/search', { headers: { 'x-api-key': KEY } }), tool)
+    expect(reply.status).toBe(402)
+    expect(tool).not.toHaveBeenCalled()
+    expect(await money()).toEqual(before)
+  })
+
+  it('runs and charges the call after the limit is raised', async () => {
+    await start({ tool: 100 })
+    await pg.exec('UPDATE consumer_tool_balances SET spending_limit_cents = 101')
+    const call = settlegrid.init({ toolSlug: 'my-tool', pricing }).wrap(async () => 'result')
+    expect(await call({}, { headers: { 'x-api-key': KEY } })).toBe('result')
+    expect(await money()).toMatchObject({ tool: 95, developer: 5, calls: 1 })
+    expect(await period()).toMatchObject({ spent: 101 })
   })
 })

@@ -15,6 +15,7 @@ import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { suspiciousActivityEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
 import { publishedCallPriceCents } from '../general-credit'
+import { countInPeriod, leftInPeriodCents } from '../spending-limit'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -49,8 +50,6 @@ function invocationIdFor(keyId: string, idempotencyKey: string): string {
   const hex = createHash('sha256').update(`${keyId}:${idempotencyKey}`).digest('hex')
   return hex.slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')
 }
-
-const PERIOD_DAYS: Record<string, number> = { daily: 1, weekly: 7, monthly: 30 }
 
 export const POST = withCors(async function POST(request: NextRequest) {
   try {
@@ -328,17 +327,12 @@ export const POST = withCors(async function POST(request: NextRequest) {
       }
 
       if (held) {
-        const elapsed = held.resetAt !== null && held.resetAt <= new Date()
-        const spentCents = (elapsed ? 0 : held.spentCents) + costCents
-        if (held.limitCents !== null && spentCents > held.limitCents) throw new ChargeRefused('BUDGET_EXCEEDED')
+        if (costCents > leftInPeriodCents(held)) throw new ChargeRefused('BUDGET_EXCEEDED')
         await tx
           .update(consumerToolBalances)
           .set({
             ...(fromTool ? { balanceCents: remainingBalanceCents } : {}),
-            currentPeriodSpendCents: spentCents,
-            ...(elapsed
-              ? { periodResetAt: new Date(Date.now() + (PERIOD_DAYS[held.period ?? ''] ?? 30) * 86_400_000) }
-              : {}),
+            ...countInPeriod(held, costCents),
           })
           .where(heldForTool)
       }
