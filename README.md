@@ -132,7 +132,7 @@ ACTP (Alipay's Agentic Commerce Trust Protocol) &middot; EMVCo agent payments &m
 ## Features
 
 **Billing & Metering**
-- Credit balance checked before each call, usage charged as it completes
+- Credit balance checked before each call, and the charge sent as the call completes
 - Budget enforcement — HTTP 402 when exceeded
 - Multi-hop settlement across agent chains — each hop settled as it completes
 

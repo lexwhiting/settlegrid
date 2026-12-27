@@ -26,7 +26,7 @@ const RETIRED: [string, RegExp][] = [
   // The SDK's balance is cached, so a call can run before its charge is refused.
   ['a promise that a call without credit never runs', /\bhard gate\b|handler never runs|before your handler (?:function body ever executes|runs, so you incur no)|(?:any|no) compute cost for blocked calls/i],
   ['a promise that every call is charged', /\b(?:it|sdk) charges (?:each|every) call|\b(?:every|each|all)\b[^.;:]{0,20}\b(?:calls?|invocations?|requests?)\b[^.;:]{0,50}\b(?:is|are)\b[^.;:]{0,40}\b(?:billed|charged)\b/i],
-  ['a promise that every call is charged', /\bmeters every (?:call|invocation)|\beach successful (?:tool )?call deducts/i],
+  ['a promise that every call is charged', /\bmeters every (?:call|invocation)|\bcharged as (?:they|it) completes?\b|\beach successful (?:tool )?call deducts/i],
   ['a promise about unpaid work or budgets', /budget-enforced|(?:cannot|can\\?'t|never) overspend|never eat costs|budget limits on api keys/i],
   ['a latency number', /overhead is under \d+ ?ms|sub-\d+ ?ms/i],
 ]
@@ -73,6 +73,7 @@ describe('public copy describes the current billing', () => {
     'Every call is metered and billed.',
     'each successful call is now metered and billed',
     'every tool call is validated, charged, and recorded',
+    'calls are checked against the balance and charged as they complete',
     'All tool invocations through the SettleGrid proxy are metered and billed automatically',
     'SettleGrid meters every invocation as it completes',
     "Each successful tool call deducts credits from the consumer's balance",

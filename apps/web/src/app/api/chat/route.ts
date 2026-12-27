@@ -64,7 +64,7 @@ npm install @settlegrid/mcp
 - SDK integration: \`@settlegrid/mcp\` package, \`settlegrid.init()\` + \`settlegrid.wrap()\`
 - REST middleware: \`settlegridMiddleware()\` for Express/Next.js routes
 - Pricing: per-invocation, per-token, per-byte, per-second, tiered, outcome-based
-- Credit system: consumers pre-purchase credits; calls are checked against the balance and charged as they complete
+- Credit system: consumers pre-purchase credits; each call is checked against the balance, and the charge is sent as it completes
 - Budget enforcement: spending limits, budget exceeded (402)
 - API keys: consumer keys use the sg_live_ prefix (there are no separate test keys)
 - Stripe Connect: developer payout onboarding, progressive take rate (0% on first $1K/mo, 2% on $1K-$10K, 2.5% on $10K-$50K, 5% above $50K)
