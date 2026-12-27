@@ -327,17 +327,26 @@ const heldForTool = (consumerId: string, toolId: string) =>
 /** Null, and so not true, when no period is set. */
 const periodEnded = sql`${consumerToolBalances.periodResetAt} <= now()`
 
-/** What the buyer will have spent on the tool in the current period after this call. */
+/** The largest number a balance, limit or period total can hold (PostgreSQL integer). */
+const MAX_CENTS = 2_147_483_647
+
+/**
+ * What the buyer will have spent on the tool in the current period after this call.
+ * A bigint, because the sum can be larger than MAX_CENTS.
+ */
 const spentAfter = (costCents: number) =>
-  sql<number>`CASE WHEN ${periodEnded} THEN 0 ELSE ${consumerToolBalances.currentPeriodSpendCents} END + ${costCents}::int`
+  sql`(CASE WHEN ${periodEnded} THEN 0 ELSE ${consumerToolBalances.currentPeriodSpendCents} END + ${costCents}::bigint)`
 
 /** Whether this call would pass the buyer's limit. Same rule as the SDK's meter route. */
 const passesLimit = (costCents: number) =>
   sql<boolean>`COALESCE(${spentAfter(costCents)} > ${consumerToolBalances.spendingLimitCents}, false)`
 
-/** Counts the call in the current period, or starts the next one. */
+/**
+ * Counts the call in the current period, or starts the next one. Without a limit the
+ * total can reach MAX_CENTS, and it stays there.
+ */
 const countInPeriod = (costCents: number) => ({
-  currentPeriodSpendCents: spentAfter(costCents),
+  currentPeriodSpendCents: sql`LEAST(${spentAfter(costCents)}, ${MAX_CENTS}::bigint)`,
   periodResetAt: sql`CASE WHEN ${periodEnded}
     THEN now() + CASE ${consumerToolBalances.spendingLimitPeriod} WHEN 'daily' THEN 1 WHEN 'weekly' THEN 7 ELSE 30 END * interval '24 hours'
     ELSE ${consumerToolBalances.periodResetAt} END`,
@@ -759,6 +768,12 @@ async function handleProxy(
 
     // For test keys, skip balance checks but still proxy
     if (!auth.isTestKey && costCents > 0) {
+      // No balance can hold this much, so no buyer can pay it. Refused before the price
+      // is used in a query, where it would be out of range.
+      if (costCents > MAX_CENTS) {
+        return errorResponse(`Insufficient balance. Required: ${costCents} cents.`, 402, 'INSUFFICIENT_BALANCE', requestId, { requiredCents: costCents })
+      }
+
       // Check consumer balance
       const [balance] = await db
         .select({

@@ -64,6 +64,8 @@ const KEY_ID = '40000000-0000-4000-8000-000000000001'
 const BACKUP_DEV = '10000000-0000-4000-8000-000000000002'
 const BACKUP_TOOL = '20000000-0000-4000-8000-000000000002'
 const KEY = 'sg_live_proxy_debit_test_key'
+/** The largest PostgreSQL integer. */
+const MAX_CENTS = 2_147_483_647
 const pg = new PGlite()
 
 beforeAll(async () => {
@@ -304,6 +306,45 @@ describe.each([
     expect(await period()).toEqual({ spent: 5, hours })
   })
 
+  // The sum of the total and the price does not fit the column that holds the total.
+  it('refuses a call that would pass the largest limit', async () => {
+    await setup({ [kind]: 100 })
+    await setLimit({ limit: MAX_CENTS, spent: MAX_CENTS - 1 })
+    const reply = await call('over-the-largest')
+    expect(reply.status).toBe(402)
+    expect(await reply.json()).toMatchObject({ code: 'BUDGET_EXCEEDED' })
+    expect(H.toolRuns).toBe(0)
+    expect(await money()).toEqual({ ...left(100), developers: 0, revenue: 0, recorded: 0 })
+    expect((await period()).spent).toBe(MAX_CENTS - 1)
+  })
+
+  it('charges a buyer without a limit whose total is at the largest number', async () => {
+    await setup({ [kind]: 100 })
+    await setLimit({ spent: MAX_CENTS - 1 })
+    expect((await call('largest-total')).status).toBe(200)
+    expect(await money()).toEqual({ ...left(95), developers: 5, revenue: 5, recorded: 5 })
+    expect((await period()).spent).toBe(MAX_CENTS)
+  })
+
+  it.each([MAX_CENTS + 1, 1e21, Number.MAX_VALUE])('refuses a price of %d cents, which no balance can pay', async (price) => {
+    await setup({ [kind]: MAX_CENTS }, { price })
+    await setLimit({ limit: MAX_CENTS })
+    const reply = await call('oversized')
+    expect(reply.status).toBe(402)
+    expect(await reply.json()).toMatchObject({ code: 'INSUFFICIENT_BALANCE' })
+    expect(H.toolRuns).toBe(0)
+    expect(await money()).toEqual({ ...left(MAX_CENTS), developers: 0, revenue: 0, recorded: 0 })
+    expect((await period()).spent).toBe(0)
+  })
+
+  it('charges the largest price that a balance can pay', async () => {
+    await setup({ [kind]: MAX_CENTS }, { price: MAX_CENTS })
+    await setLimit({ limit: MAX_CENTS })
+    expect((await call('largest-price')).status).toBe(200)
+    expect(await money()).toEqual({ ...left(0), developers: MAX_CENTS, revenue: MAX_CENTS, recorded: MAX_CENTS })
+    expect((await period()).spent).toBe(MAX_CENTS)
+  })
+
   it('charges one of four overlapping calls when the limit is enough for one', async () => {
     await setup({ [kind]: 100 })
     await setLimit({ limit: 100, spent: 95 })
@@ -363,6 +404,7 @@ it.each<[string, { tool?: number; general?: number }, Limit]>([
   ['at the limit', { tool: 10 }, { limit: 100, spent: 95 }],
   ['over the limit', { tool: 10 }, { limit: 100, spent: 96 }],
   ['over the limit, general credit', { general: 10 }, { limit: 100, spent: 96, period: 'weekly', resetInHours: 5 }],
+  ['over the largest limit', { tool: 10 }, { limit: MAX_CENTS, spent: MAX_CENTS - 1 }],
   ['over the limit and out of credit', {}, { limit: 100, spent: 96 }],
   ['a price above the limit in a new period', { tool: 10 }, { limit: 4, spent: 4, period: 'daily', resetInHours: -1 }],
   ['credit split over both balances', { tool: 4, general: 10 }, { limit: 100, spent: 20 }],
