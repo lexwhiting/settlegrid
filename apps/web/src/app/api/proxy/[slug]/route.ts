@@ -320,43 +320,76 @@ function getCostCents(pricingConfig: unknown): number {
   return 0
 }
 
+/** The buyer's stored row for one tool: its credit and its spending limit. */
+const heldForTool = (consumerId: string, toolId: string) =>
+  and(eq(consumerToolBalances.consumerId, consumerId), eq(consumerToolBalances.toolId, toolId))
+
+/** Null, and so not true, when no period is set. */
+const periodEnded = sql`${consumerToolBalances.periodResetAt} <= now()`
+
+/** What the buyer will have spent on the tool in the current period after this call. */
+const spentAfter = (costCents: number) =>
+  sql<number>`CASE WHEN ${periodEnded} THEN 0 ELSE ${consumerToolBalances.currentPeriodSpendCents} END + ${costCents}::int`
+
+/** Whether this call would pass the buyer's limit. Same rule as the SDK's meter route. */
+const passesLimit = (costCents: number) =>
+  sql<boolean>`COALESCE(${spentAfter(costCents)} > ${consumerToolBalances.spendingLimitCents}, false)`
+
+/** Counts the call in the current period, or starts the next one. */
+const countInPeriod = (costCents: number) => ({
+  currentPeriodSpendCents: spentAfter(costCents),
+  periodResetAt: sql`CASE WHEN ${periodEnded}
+    THEN now() + CASE ${consumerToolBalances.spendingLimitPeriod} WHEN 'daily' THEN 1 WHEN 'weekly' THEN 7 ELSE 30 END * interval '24 hours'
+    ELSE ${consumerToolBalances.periodResetAt} END`,
+})
+
+const LIMIT_REACHED = 'Spending budget exceeded for this billing period.'
+
 /**
  * Takes the cost of one call from the buyer: whole from the credit held for the
- * tool, or else whole from general credit. Each UPDATE applies only if the balance
- * covers the cost, so overlapping calls can leave nothing to take. `cents` is what
- * was really taken; callers credit the developer with that, never with the price.
+ * tool, or else whole from general credit, and never past the buyer's limit for the
+ * tool. Both are checked as the money moves, so overlapping calls can leave nothing
+ * to take. `cents` is what was really taken; callers credit the developer with that,
+ * never with the price.
  */
 async function collectFromBuyer(params: {
   consumerId: string
   toolId: string
   costCents: number
-}): Promise<{ cents: number; from: 'per_tool' | 'global' | 'none' }> {
+}): Promise<{ cents: number; from: 'per_tool' | 'global' | 'none'; limitReached?: boolean }> {
   const { consumerId, toolId, costCents } = params
+  const held = heldForTool(consumerId, toolId)
 
   const [toolDebit] = await db
     .update(consumerToolBalances)
     .set({
       balanceCents: sql`${consumerToolBalances.balanceCents} - ${costCents}`,
-      currentPeriodSpendCents: sql`${consumerToolBalances.currentPeriodSpendCents} + ${costCents}`,
+      ...countInPeriod(costCents),
     })
-    .where(
-      and(
-        eq(consumerToolBalances.consumerId, consumerId),
-        eq(consumerToolBalances.toolId, toolId),
-        sql`${consumerToolBalances.balanceCents} >= ${costCents}`
-      )
-    )
+    .where(and(held, sql`${consumerToolBalances.balanceCents} >= ${costCents}`, sql`NOT ${passesLimit(costCents)}`))
     .returning({ balanceCents: consumerToolBalances.balanceCents })
   if (toolDebit) return { cents: costCents, from: 'per_tool' }
 
-  const [globalDebit] = await db
-    .update(consumers)
-    .set({ globalBalanceCents: sql`${consumers.globalBalanceCents} - ${costCents}` })
-    .where(and(eq(consumers.id, consumerId), sql`${consumers.globalBalanceCents} >= ${costCents}`))
-    .returning({ globalBalanceCents: consumers.globalBalanceCents })
-  if (globalDebit) return { cents: costCents, from: 'global' }
+  // The tool's row is locked first, as in the SDK's meter route, so that overlapping
+  // calls are counted against the limit one after another.
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select({ limitReached: passesLimit(costCents) })
+      .from(consumerToolBalances)
+      .where(held)
+      .for('update')
+    if (row?.limitReached) return { cents: 0, from: 'none', limitReached: true }
 
-  return { cents: 0, from: 'none' }
+    const [globalDebit] = await tx
+      .update(consumers)
+      .set({ globalBalanceCents: sql`${consumers.globalBalanceCents} - ${costCents}` })
+      .where(and(eq(consumers.id, consumerId), sql`${consumers.globalBalanceCents} >= ${costCents}`))
+      .returning({ globalBalanceCents: consumers.globalBalanceCents })
+    if (!globalDebit) return { cents: 0, from: 'none' }
+
+    if (row) await tx.update(consumerToolBalances).set(countInPeriod(costCents)).where(held)
+    return { cents: costCents, from: 'global' }
+  })
 }
 
 /**
@@ -731,15 +764,15 @@ async function handleProxy(
         .select({
           id: consumerToolBalances.id,
           balanceCents: consumerToolBalances.balanceCents,
+          limitReached: passesLimit(costCents),
         })
         .from(consumerToolBalances)
-        .where(
-          and(
-            eq(consumerToolBalances.consumerId, auth.consumerId),
-            eq(consumerToolBalances.toolId, auth.toolId)
-          )
-        )
+        .where(heldForTool(auth.consumerId, auth.toolId))
         .limit(1)
+
+      if (balance?.limitReached) {
+        return errorResponse(LIMIT_REACHED, 402, 'BUDGET_EXCEEDED', requestId, { requiredCents: costCents })
+      }
 
       if (!balance || balance.balanceCents < costCents) {
         // Fallback: check global balance (from credit packs)
@@ -850,14 +883,14 @@ async function handleProxy(
         if (!auth.isTestKey && costCents > 0) {
           const collected = await collectFromBuyer({ consumerId: auth.consumerId, toolId: auth.toolId, costCents })
           if (collected.cents === 0) {
-            // Overlapping calls spent the credit after the check above. No tool has
-            // run for this call, so refuse it, and release the claim: a retry must be
-            // charged, not answered as a duplicate.
+            // Overlapping calls used the credit or the limit after the check above. No
+            // tool has run for this call, so refuse it, and release the claim: a retry
+            // must be charged, not answered as a duplicate.
             if (idemKey && claimOwned) await releaseCharge(idemKey)
             return errorResponse(
-              `Insufficient balance. Required: ${costCents} cents.`,
+              collected.limitReached ? LIMIT_REACHED : `Insufficient balance. Required: ${costCents} cents.`,
               402,
-              'INSUFFICIENT_BALANCE',
+              collected.limitReached ? 'BUDGET_EXCEEDED' : 'INSUFFICIENT_BALANCE',
               requestId,
               { requiredCents: costCents }
             )
@@ -1090,18 +1123,19 @@ async function handleProxy(
       collectedFrom = collected.from
 
       if (collectedCents === 0) {
-        // Both conditional UPDATEs failed — the consumer's balance was
-        // drained by a concurrent invocation between our pre-check and
-        // this deduct. The upstream already ran. Log at ERROR level (not
-        // warn) so ops can reconcile, and return the response to the
-        // consumer without crediting the developer.
+        // Nothing was taken — a concurrent invocation used the consumer's
+        // balance or spending limit between our pre-check and this deduct. The
+        // upstream already ran. Log at ERROR level (not warn) so ops can
+        // reconcile, and return the response to the consumer without crediting
+        // the developer.
         logger.error('proxy.balance_race_unpaid_invocation', {
           slug,
           consumerId: auth.consumerId,
           toolId: auth.toolId,
           costCents: actualCost,
           requestId,
-          message: 'Concurrent invocation drained balance between pre-check and deduct. Upstream shipped; no charge collected; developer not credited.',
+          reason: collected.limitReached ? 'spending_limit' : 'balance',
+          message: 'Concurrent invocation used the balance or spending limit between pre-check and deduct. Upstream shipped; no charge collected; developer not credited.',
         })
       }
       // Only credit tool revenue + developer balance if we actually collected.
@@ -2876,9 +2910,9 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
     const actualCost = !isTestKey ? costCents : 0
 
     // Bill at original tool's rate, and credit only what was collected.
-    const { cents: collectedCents, from: collectedFrom } = actualCost > 0
+    const { cents: collectedCents, from: collectedFrom, limitReached } = actualCost > 0
       ? await collectFromBuyer({ consumerId, toolId, costCents: actualCost })
-      : { cents: 0, from: 'none' as const }
+      : { cents: 0, from: 'none' as const, limitReached: false }
 
     if (collectedCents > 0) {
       // Credit the original developer
@@ -2908,7 +2942,8 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
         costCents: actualCost,
         requestId,
         failover: true,
-        message: 'Concurrent invocation drained balance before the failover debit. Response shipped; no charge collected; developer not credited.',
+        reason: limitReached ? 'spending_limit' : 'balance',
+        message: 'Concurrent invocation used the balance or spending limit before the failover debit. Response shipped; no charge collected; developer not credited.',
       })
       await storeBeforeReply(
         db

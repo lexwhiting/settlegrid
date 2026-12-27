@@ -1,15 +1,16 @@
 /**
  * The API-key proxy checks the buyer's balance early and takes the money later.
  * These tests spend the credit in between, with overlapping calls, and check that
- * every path credits the developer only with what the buyer paid. Real route and
- * Drizzle queries on pglite, with a test-only SQL fixture.
+ * every path credits the developer only with what the buyer paid, and that the
+ * buyer's spending limit holds. Real route and Drizzle queries on pglite, with a
+ * test-only SQL fixture.
  */
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
 
-const H = vi.hoisted(() => ({ db: null as unknown, store: new Map<string, string>(), mainFails: false as boolean | 'unreachable' }))
+const H = vi.hoisted(() => ({ db: null as unknown, store: new Map<string, string>(), mainFails: false as boolean | 'unreachable', toolRuns: 0 }))
 
 vi.mock('@/lib/db', () => ({
   get db() {
@@ -38,11 +39,15 @@ vi.mock('@/lib/rate-limit', () => ({
   getClientIp: () => '192.0.2.1',
   sdkLimiter: {},
   checkRateLimit: async () => ({ success: true }),
+  checkTieredRateLimit: async () => ({ success: true }),
 }))
+vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: () => ({}) }))
+vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: async () => {} }))
 vi.mock('@/lib/safe-egress', () => ({
   SsrfBlockedError: class SsrfBlockedError extends Error {},
   assertSafeUrlSync: () => {},
   safeFetch: async (url: string) => {
+    H.toolRuns++
     await new Promise((r) => setTimeout(r, 20))
     if (H.mainFails === 'unreachable') throw new Error('unreachable')
     return H.mainFails && url.includes('main') ? new Response('down', { status: 503 }) : Response.json({ ok: true })
@@ -50,6 +55,7 @@ vi.mock('@/lib/safe-egress', () => ({
 }))
 
 import { POST } from '@/app/api/proxy/[slug]/route'
+import { POST as meter } from '@/app/api/sdk/meter/route'
 
 const DEV = '10000000-0000-4000-8000-000000000001'
 const TOOL = '20000000-0000-4000-8000-000000000001'
@@ -64,7 +70,8 @@ beforeAll(async () => {
   H.db = drizzle(pg)
   await pg.exec(`
     CREATE TABLE developers (
-      id uuid PRIMARY KEY, slug text, balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz
+      id uuid PRIMARY KEY, slug text, balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz,
+      tier text NOT NULL DEFAULT 'free', is_founding_member boolean NOT NULL DEFAULT false
     );
     CREATE TABLE tools (
       id uuid PRIMARY KEY, developer_id uuid NOT NULL, slug text NOT NULL, name text NOT NULL,
@@ -75,7 +82,8 @@ beforeAll(async () => {
     CREATE TABLE consumers (id uuid PRIMARY KEY, global_balance_cents integer NOT NULL DEFAULT 0);
     CREATE TABLE consumer_tool_balances (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid NOT NULL, tool_id uuid NOT NULL,
-      balance_cents integer NOT NULL DEFAULT 0, current_period_spend_cents integer NOT NULL DEFAULT 0
+      balance_cents integer NOT NULL DEFAULT 0, current_period_spend_cents integer NOT NULL DEFAULT 0,
+      spending_limit_cents integer, spending_limit_period text, period_reset_at timestamptz
     );
     CREATE TABLE api_keys (
       id uuid PRIMARY KEY, consumer_id uuid NOT NULL, tool_id uuid NOT NULL, key_hash text NOT NULL,
@@ -246,4 +254,125 @@ it('a call record that cannot be stored does not cost the buyer the reply', asyn
   spy.mockRestore()
   expect(reply.status).toBe(200)
   expect(await money()).toEqual({ tool: 0, general: 0, developers: 5, revenue: 5, recorded: 0 })
+})
+
+/** The buyer's limit for the tool. `resetInHours` is when the period ends, if it has one. */
+interface Limit { limit?: number; spent?: number; period?: string; resetInHours?: number }
+async function setLimit({ limit, spent = 0, period, resetInHours }: Limit) {
+  await pg.query(
+    `UPDATE consumer_tool_balances SET spending_limit_cents = $1, current_period_spend_cents = $2,
+      spending_limit_period = $3, period_reset_at = now() + $4::float * interval '1 hour'`,
+    [limit ?? null, spent, period ?? null, resetInHours ?? null],
+  )
+  H.toolRuns = 0
+}
+async function period() {
+  const { rows } = await pg.query<{ spent: number; hours: number | null }>(`SELECT current_period_spend_cents AS spent,
+    round(extract(epoch FROM period_reset_at - now()) / 3600)::int AS hours FROM consumer_tool_balances`)
+  return rows[0]
+}
+
+describe.each([
+  ['tool credit', 'tool'],
+  ['general credit', 'general'],
+] as const)("the buyer's spending limit, paying with %s", (_name, kind) => {
+  const left = (cents: number) => ({ tool: 0, general: 0, [kind]: cents })
+
+  it('refuses a call that would pass it, before the tool runs', async () => {
+    await setup({ [kind]: 100 })
+    await setLimit({ limit: 100, spent: 96, period: 'monthly', resetInHours: 48 })
+    const reply = await call('over')
+    expect(reply.status).toBe(402)
+    expect(await reply.json()).toMatchObject({ code: 'BUDGET_EXCEEDED' })
+    expect(H.toolRuns).toBe(0)
+    expect(await money()).toEqual({ ...left(100), developers: 0, revenue: 0, recorded: 0 })
+    expect(await period()).toEqual({ spent: 96, hours: 48 })
+  })
+
+  it('allows a call that reaches it exactly, and counts it', async () => {
+    await setup({ [kind]: 100 })
+    await setLimit({ limit: 100, spent: 95, period: 'monthly', resetInHours: 48 })
+    expect((await call('exact')).status).toBe(200)
+    expect(await money()).toEqual({ ...left(95), developers: 5, revenue: 5, recorded: 5 })
+    expect(await period()).toEqual({ spent: 100, hours: 48 })
+  })
+
+  it.each([['daily', 24], ['weekly', 168], ['monthly', 720]])('starts again when a %s period has ended', async (name, hours) => {
+    await setup({ [kind]: 100 })
+    await setLimit({ limit: 100, spent: 100, period: name, resetInHours: -1 })
+    expect((await call('next-period')).status).toBe(200)
+    expect(await period()).toEqual({ spent: 5, hours })
+  })
+
+  it('charges one of four overlapping calls when the limit is enough for one', async () => {
+    await setup({ [kind]: 100 })
+    await setLimit({ limit: 100, spent: 95 })
+    expect(statuses(await overlapping(4))).toEqual([200, 200, 200, 200])
+    expect(await money()).toEqual({ ...left(95), developers: 5, revenue: 5, recorded: 5 })
+    expect((await period()).spent).toBe(100)
+  })
+
+  it('charges one of four overlapping failovers when the limit is enough for one', async () => {
+    await setup({ [kind]: 100 }, { mainFails: true })
+    await setLimit({ limit: 100, spent: 95 })
+    const replies = await overlapping(4)
+    expect(statuses(replies)).toEqual([200, 200, 200, 200])
+    expect(charged(replies)).toBe(5)
+    expect(await money()).toEqual({ ...left(95), developers: 5, revenue: 5, recorded: 5 })
+  })
+
+  it('serves one of four overlapping cached calls, and charges a refused one after the limit is raised', async () => {
+    await setup({ [kind]: 100 }, { cache: true })
+    await call('fills-the-cache').then(settle)
+    await setLimit({ limit: 100, spent: 95 })
+    const replies = await overlapping(4)
+    expect(statuses(replies)).toEqual([200, 402, 402, 402])
+    const refused = replies.findIndex((r) => r.status === 402)
+    expect(await replies[refused].json()).toMatchObject({ code: 'BUDGET_EXCEEDED' })
+    expect(await money()).toEqual({ ...left(90), developers: 10, revenue: 10, recorded: 10 })
+
+    await pg.exec('UPDATE consumer_tool_balances SET spending_limit_cents = 200')
+    const retry = await call(`call-${refused}`)
+    expect([retry.status, retry.headers.get('X-SettleGrid-Duplicate')]).toEqual([200, null])
+    expect((await period()).spent).toBe(105)
+  })
+})
+
+it('a buyer with general credit and no stored row for the tool has no limit', async () => {
+  await setup({ general: 10 })
+  await pg.exec('DELETE FROM consumer_tool_balances')
+  expect((await call('no-row')).status).toBe(200)
+  expect(await money()).toMatchObject({ general: 5, developers: 5 })
+})
+
+/** The same charge through the SDK's meter route. */
+const meterCall = () =>
+  meter(
+    new NextRequest('https://settlegrid.ai/api/sdk/meter', {
+      method: 'POST',
+      headers: { 'x-api-key': KEY },
+      body: JSON.stringify({ toolSlug: 'demo', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents: 5 }),
+    }),
+  )
+
+it.each<[string, { tool?: number; general?: number }, Limit]>([
+  ['no limit', { tool: 10 }, { spent: 7 }],
+  ['no limit, general credit', { general: 10 }, { spent: 7 }],
+  ['no limit, period ended', { tool: 10 }, { spent: 7, resetInHours: -1 }],
+  ['under the limit', { tool: 10 }, { limit: 100, spent: 20, period: 'daily', resetInHours: 5 }],
+  ['at the limit', { tool: 10 }, { limit: 100, spent: 95 }],
+  ['over the limit', { tool: 10 }, { limit: 100, spent: 96 }],
+  ['over the limit, general credit', { general: 10 }, { limit: 100, spent: 96, period: 'weekly', resetInHours: 5 }],
+  ['over the limit and out of credit', {}, { limit: 100, spent: 96 }],
+  ['a price above the limit in a new period', { tool: 10 }, { limit: 4, spent: 4, period: 'daily', resetInHours: -1 }],
+  ['credit split over both balances', { tool: 4, general: 10 }, { limit: 100, spent: 20 }],
+])('charges as the SDK route does: %s', async (_name, credit, limit) => {
+  const outcome = async (send: () => Promise<Response>) => {
+    await setup(credit)
+    await setLimit(limit)
+    const reply = await send()
+    const { code } = reply.ok ? { code: null } : await reply.json()
+    return { status: reply.status, overLimit: code === 'BUDGET_EXCEEDED', money: await money(), period: await period() }
+  }
+  expect(await outcome(() => call('same'))).toEqual(await outcome(meterCall))
 })
