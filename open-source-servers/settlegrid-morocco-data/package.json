@@ -4,7 +4,7 @@
   "description": "Morocco HCP Statistical data MCP Server with SettleGrid billing",
   "type": "module",
   "scripts": { "dev": "tsx src/server.ts", "build": "tsc", "start": "node dist/server.js" },
-  "dependencies": { "@settlegrid/mcp": "^0.1.1" },
+  "dependencies": { "@settlegrid/mcp": "^0.4.0" },
   "devDependencies": { "tsx": "^4.0.0", "typescript": "^5.0.0" },
   "keywords": ["settlegrid","mcp","morocco","africa","government","statistics"],
   "license": "MIT",
