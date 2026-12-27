@@ -42,12 +42,11 @@ const TEMPLATES = `${ROOT}/open-source-servers`
 /** The SDK version the templates install, and the npm packages that the calls run on. */
 const CURRENT = '0.4.0'
 const PUBLISHED: Record<string, string> = { '0.1.1': 'settlegrid-mcp-0-1-1', [CURRENT]: 'settlegrid-mcp-0-4-0' }
-/** The templates move to SDK 0.4.0 in three parts, by name. This is the last one moved so far. */
-const MOVED_THROUGH = 'settlegrid-perplexity'
-/** One template per part that needs no network: its exported tool, and arguments for it. */
+/** Templates that need no network: the exported tool, and arguments for it. */
 const SAMPLES = [
   ['settlegrid-ascii-art', 'textToArt', { text: 'HI' }],
   ['settlegrid-geohash-tools', 'encode', { lat: 48.85, lon: 2.35 }],
+  ['settlegrid-roman-numerals', 'toRoman', { number: 2026 }],
 ] as const
 
 const DEV = '10000000-0000-4000-8000-000000000001'
@@ -240,18 +239,16 @@ describe.each(SAMPLES)('%s', (template, tool, args) => {
   })
 })
 
-describe('the moved templates', () => {
-  const moved = readdirSync(TEMPLATES)
-    .filter((name) => existsSync(`${TEMPLATES}/${name}/package.json`) && name <= MOVED_THROUGH)
-    .sort()
+describe('the templates', () => {
+  const templates = readdirSync(TEMPLATES).filter((name) => existsSync(`${TEMPLATES}/${name}/package.json`))
 
   it('all install an SDK whose charges the server accepts', () => {
-    expect(moved.length).toBeGreaterThan(600)
-    expect(moved.filter((name) => pinOf(name) !== `^${CURRENT}`)).toEqual([])
+    expect(templates.length).toBeGreaterThan(900)
+    expect(templates.filter((name) => pinOf(name) !== `^${CURRENT}`)).toEqual([])
   })
 
   it('have lockfiles that install the same SDK as their package.json', () => {
-    const locked = moved.filter((name) => existsSync(`${TEMPLATES}/${name}/package-lock.json`))
+    const locked = templates.filter((name) => existsSync(`${TEMPLATES}/${name}/package-lock.json`))
     expect(locked.length).toBeGreaterThan(0)
     const tested = lockOf(ROOT)[`node_modules/${PUBLISHED[CURRENT]}`].integrity
     const stale = locked.filter((name) => {
