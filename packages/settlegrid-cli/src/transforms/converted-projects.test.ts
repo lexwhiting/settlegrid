@@ -98,14 +98,15 @@ app.get('/falls-through', (req, res, next) => { next() })
 app.get('/not-found', (req, res) => { res.status(404).end() })
 app.get('/no-file', (req, res) => { res.sendFile('/no/such/file') })
 app.all('/then-next', (req, res) => {})
-app.use('/flushed', (req, res, next) => { res.flushHeaders(); next() })
+app.use(['/flushed', '/cut-off'], (req, res, next) => { res.flushHeaders(); next() })
+app.get('/cut-off', (req, res) => { res.write('paid'); setTimeout(() => res.destroy(), 5) })
 app.get('/flushed', (req, res, next) => { next() })
 app.get('/flushed', (req, res) => { res.end('paid') })
 app.use(['/falls-through', '/later-on'], (req, res) => { res.send('fell through') })
 app.use('/then-next', () => {})
 app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(500).end() })
 `
-const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/flushed': 'paid' }
+const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
 const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/not-found': '404', '/no-file': '500' }
 
