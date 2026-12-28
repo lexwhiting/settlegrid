@@ -36,7 +36,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) await fsp.rm(dir, { recursive: true, force: true })
 })
 
-type Project = { file: string; source: string; dependencies?: Record<string, string> }
+type Project = { file: string; source: string }
 
 /** Convert `source`, run `calls` against it and return what was printed, line by line. */
 async function convertAndRun(project: Project, calls: string): Promise<string[]> {
@@ -46,7 +46,6 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
   const manifest = {
     name: 'sample',
     type: project.file.endsWith('.ts') ? 'module' : 'commonjs',
-    dependencies: project.dependencies ?? {},
   }
   await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify(manifest))
   await fsp.writeFile(path.join(dir, project.file), project.source)
@@ -167,8 +166,9 @@ export const request = (path, init) => app.request(path, init)
 
   // Koa is not installed in this repo: this calls the handler the way @koa/router does.
   it('koa: charges an answered call, refuses one without a valid key', async () => {
-    const source = `const routes = {}
-const register = (router) => {
+    const source = `import type Router from '@koa/router'
+const routes = {}
+const register = (router: Router) => {
   router.get('/items/:id', async (ctx) => { ctx.body = { id: ctx.params.id } })
   router.get('/throws', async () => { throw new Error('broken') })
   router.get('/passed-on', (ctx, next) => next())
@@ -180,7 +180,7 @@ export const request = async (path, { headers }) => {
   return new Response(JSON.stringify(ctx.body), { status: ctx.status })
 }
 `
-    await check({ file: 'app.ts', source, dependencies: { '@koa/router': '^14.0.0' } }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/passed-on': '"passed on"' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/passed-on': '"passed on"' })
   }, 30_000)
 
   it('two frameworks in one file: each route gets the code for its own framework', async () => {

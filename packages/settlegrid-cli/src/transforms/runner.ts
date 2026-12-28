@@ -4,7 +4,7 @@ import fg from 'fast-glob'
 import type { DetectResult, RepoType } from '../detect/index.js'
 import { addMcpTransform } from './add-mcp.js'
 import { addLangchainTransform } from './add-langchain.js'
-import { addRestTransform, restFrameworksOf, type RestFramework } from './add-rest.js'
+import { addRestTransform } from './add-rest.js'
 
 /**
  * Caret range matching the currently-published @settlegrid/mcp. P2.3
@@ -44,8 +44,8 @@ export interface TransformOutput {
 export interface CodemodContext {
   filename: string
   toolSlug: string
-  /** The REST frameworks in package.json, for files that don't import one. */
-  frameworks?: RestFramework[]
+  /** Called with what the codemod left alone in this file, and why. */
+  onSkip?: (reason: string) => void
 }
 
 export type Codemod = (source: string, ctx: CodemodContext) => string
@@ -76,17 +76,6 @@ function selectCodemod(type: RepoType): Codemod | null {
       return addRestTransform
     default:
       return null
-  }
-}
-
-/** The REST frameworks that the repo's package.json depends on. */
-async function deriveFrameworks(rootDir: string): Promise<RestFramework[]> {
-  try {
-    const pkg = JSON.parse(await fsp.readFile(path.join(rootDir, 'package.json'), 'utf-8'))
-    const used = restFrameworksOf(Object.keys({ ...pkg?.dependencies }))
-    return used.length > 0 ? used : restFrameworksOf(Object.keys({ ...pkg?.devDependencies }))
-  } catch {
-    return []
   }
 }
 
@@ -207,7 +196,6 @@ export async function runTransform(
   }
 
   const toolSlug = await deriveToolSlug(absRoot)
-  const frameworks = await deriveFrameworks(absRoot)
 
   // Enumerate + cap source files. Entry points from detect are implicitly
   // included because the glob covers all JS/TS family files.
@@ -242,7 +230,7 @@ export async function runTransform(
     }
 
     try {
-      const after = codemod(before, { filename: rel, toolSlug, frameworks })
+      const after = codemod(before, { filename: rel, toolSlug, onSkip: (reason) => skipped.push({ path: rel, reason }) })
       if (after === before) continue
       changedFiles.push({ path: rel, before, after })
     } catch (err) {
