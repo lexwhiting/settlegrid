@@ -8,7 +8,7 @@ import {
   isAlreadySgWrap,
   looksLikeFunction,
 } from './shared.js'
-import { findRouters } from './routers.js'
+import { findMethodCalls } from './routers.js'
 import type { Codemod } from './runner.js'
 
 // Method names on express / hono / koa / fastify app instances that
@@ -51,11 +51,12 @@ function extractLiteralPath(arg: any): string | null {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function findRouteCallInChain(calleeObject: any): any {
   let node = calleeObject
-  while (node && node.type === 'CallExpression') {
+  const isMember = (callee: { type: string }) => /^(Optional)?MemberExpression$/.test(callee.type)
+  while (node && /^(Optional)?CallExpression$/.test(node.type)) {
     const cal = node.callee
     if (
       cal &&
-      cal.type === 'MemberExpression' &&
+      isMember(cal) &&
       cal.property &&
       cal.property.type === 'Identifier' &&
       cal.property.name === 'route'
@@ -63,7 +64,7 @@ function findRouteCallInChain(calleeObject: any): any {
       return node
     }
     // Keep walking up the chain.
-    if (cal && cal.type === 'MemberExpression') {
+    if (cal && isMember(cal)) {
       node = cal.object
     } else {
       break
@@ -84,11 +85,11 @@ function withoutCast(node: any): any {
  *
  * Supports both route-registration forms:
  *   - Direct: `app.get('/x', handler)` (two+ args, path first)
- *   - Chain:  `app.route('/x').get(handler)` (one arg, path walked
- *             up from the enclosing `.route()` call)
+ *   - Chain:  `app.route('/x').get(handler)` (Express: path walked up
+ *             from the enclosing `.route()` call)
  *
  * Only wraps when the file shows that the call is made on a web router (see
- * `findRouters`) and the handler position holds something that plausibly
+ * `findMethodCalls`) and the handler position holds something that plausibly
  * evaluates to a function, so `cache.get(key, fallback)` / `list.get(idx)` /
  * `app.get('/health')` (no handler) are NOT misidentified as routes. A call that
  * looks like a route on something the file doesn't show is reported, not wrapped,
@@ -117,8 +118,8 @@ export const addRestTransform: Codemod = (source, ctx) => {
   const routeCalls = root.find(j.CallExpression).filter((p) => {
     const callee = p.node.callee
     if (!/^(Optional)?MemberExpression$/.test(callee?.type)) return false
-    const { property } = callee as MemberExpression
-    if (!property || property.type !== 'Identifier') return false
+    const { property, computed } = callee as MemberExpression
+    if (!property || property.type !== 'Identifier' || computed) return false
     if (!REST_METHODS.has(property.name)) return false
     const args = p.node.arguments
     return Array.isArray(args) && args.length >= 1
@@ -126,7 +127,7 @@ export const addRestTransform: Codemod = (source, ctx) => {
 
   if (routeCalls.length === 0) return source
 
-  const { routers, notFunctions } = findRouters(root.get().node)
+  const calls = findMethodCalls(root.get().node)
   const notConverted: string[] = []
 
   let modified = false
@@ -139,37 +140,42 @@ export const addRestTransform: Codemod = (source, ctx) => {
     const args = p.node.arguments
     const callee = p.node.callee as MemberExpression
     const verb = (callee.property as { name: string }).name
-    const router = routers.get(p.node)
+    const { router, handler: isFunction } = calls.get(p.node) ?? {}
+    const handler = args[args.length - 1]
+    if (isAlreadySgWrap(withoutCast(handler))) return
 
-    // Chain form: `app.route('/x').get(..., handler)`, Express only. Path is in
-    // the `.route(…)` call. Direct form: `app.<verb>('/x', ..., handler)`. Path
-    // is arg[0]. In both, the handler is the last arg (anything before it is
-    // middleware).
-    const routeCall = !router || router === 'express' ? findRouteCallInChain(callee.object) : null
-    const literalPath = extractLiteralPath(routeCall ? routeCall.arguments?.[0] : args[0])
-    const handlerIndex = args.length - 1
+    // Chain form: `app.route('/x').get(..., handler)`, as in Express. Direct
+    // form: `app.<verb>('/x', ..., handler)`. In both, the handler is the last
+    // arg, and anything between it and the path is middleware or options.
+    const inChain = !router || router === 'express' ? findRouteCallInChain(callee.object) : null
+    // Hono's `app.route('/x', other)` and Fastify's `app.route({ … })` return the app.
+    const isChain = inChain?.arguments.length === 1 && inChain.arguments[0].type !== 'ObjectExpression'
+    const literalPath = isChain
+      ? extractLiteralPath(inChain.arguments[0])
+      : // Koa: `router.get('name', '/x', handler)`
+        ([args[1], args[0]].slice(args.length > 2 ? 0 : 1).map(extractLiteralPath).find((path) => path?.startsWith('/')) ??
+        extractLiteralPath(args[0]))
 
-    const handler = args[handlerIndex]
-    if (isAlreadySgWrap(handler)) return
-    // Don't wrap literal / object / primitive args that happen to land
-    // in the handler slot (defensive against the method-name collisions
-    // noted above).
-    const isFunction = looksLikeFunction(withoutCast(handler)) && !notFunctions.has(handler)
+    // An object or a string in the handler's place is not a handler. Fastify's
+    // `app.get('/x', options)` has the handler inside `options`, so there a
+    // second arg from elsewhere, which can be either, is not enough.
+    const canBeOptions = router === 'fastify' && args.length === 2
+    const isHandler = isFunction ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
 
-    if (!router || !isFunction || (args.length === 1 && !routeCall)) {
-      // On a router, every call with more than a setting's name is a route. On
-      // something the file doesn't show, only what looks like one is reported:
-      // `list.get(index)` and `cache.get(KEY, load)` are everywhere.
+    if (!router || !isHandler || (args.length === 1 && !isChain)) {
+      // On a router, `app.get('setting')` is no route, any other call can be one.
+      // On something the file doesn't show, only a path with a function is
+      // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
       const looksLikeRoute = router
-        ? args.length > 1 || routeCall || isFunction
-        : router === undefined && isFunction && literalPath?.startsWith('/') && (args.length > 1 || routeCall)
+        ? args.length > 1 || isChain || isHandler
+        : router === undefined && isHandler && literalPath?.startsWith('/') && (args.length > 1 || isChain)
       if (looksLikeRoute) notConverted.push(`${verb} ${literalPath ?? '(path not found)'} (line ${p.node.loc?.start.line})`)
       return
     }
 
     const methodKey = `${verb}:${literalPath ?? '/'}`
 
-    args[handlerIndex] = buildSgWrapCall(j, handler, methodKey)
+    args[args.length - 1] = buildSgWrapCall(j, handler, methodKey)
     wrapped.push(p)
     modified = true
   })

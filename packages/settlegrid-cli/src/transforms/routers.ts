@@ -47,6 +47,9 @@ const RETURNS_ROUTER = new Set([
 /** These do too, except with one argument: `app.get('setting')` returns the setting. */
 const ROUTE_OR_SETTING = new Set(['all', 'delete', 'get', 'head', 'patch', 'post', 'put', 'set'])
 
+/** `a.name` or `a?.name`. */
+const isMember = (node: { type: string }) => /^(Optional)?MemberExpression$/.test(node.type)
+
 /** The one status that all of `statuses` agree on. */
 function agreed(statuses: RouterStatus[]): RouterStatus {
   return statuses.every((status) => status === statuses[0]) ? statuses[0] : undefined
@@ -176,7 +179,10 @@ function fieldStatus(path: Path): RouterStatus {
   const name = keyName(path.node)
   const method = path.findParent((p) => (p.isFunction() && !p.isArrowFunctionExpression()) || p.isClassBody())
   const body = (method?.isClassBody() ? method : method?.parentPath) as Path | undefined
-  if (!name || !body?.isClassBody() || (method?.node as { static?: boolean }).static) return undefined
+  if (!name || !body?.isClassBody()) return undefined
+  const at = path.findParent((p) => p.parentPath === body)
+  // There, `this` is the class.
+  if (at?.isStaticBlock() || (at?.node as { static?: boolean }).static) return undefined
   const members = body.get('body') as Path[]
   const constructor = members.find((member) => member.isClassMethod({ kind: 'constructor' }))
   // `constructor(private app: Express)` declares a field too.
@@ -221,10 +227,11 @@ function resolve(path: Path): RouterStatus {
     case 'LogicalExpression':
       return agreed([of('left'), of('right')])
     case 'CallExpression':
+    case 'OptionalCallExpression':
     case 'NewExpression': {
       const callee = path.get('callee') as Path
       const created = createdBy(callee)
-      if (created !== undefined || !callee.isMemberExpression()) return created
+      if (created !== undefined || !isMember(callee.node)) return created
       const method = keyName(callee.node) ?? ''
       // `app.route('/x').get(handler)` has one argument too.
       const isRoute = ROUTE_OR_SETTING.has(method) && (node.arguments.length > 1 || isRouteChain(callee.node.object))
@@ -250,34 +257,51 @@ function resolve(path: Path): RouterStatus {
 /** Whether `node` is `….route('/x')`, with or without handlers added to it. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function isRouteChain(node: any): boolean {
-  if (node.type !== 'CallExpression' || node.callee.type !== 'MemberExpression') return false
+  if (!/^(Optional)?CallExpression$/.test(node.type) || !isMember(node.callee)) return false
   return keyName(node.callee) === 'route' || isRouteChain(node.callee.object)
 }
 
-export interface CallsInFile {
-  /** For every `object.method(…)` call, whether `object` is a router. */
-  routers: Map<unknown, RouterStatus>
-  /** The arguments that are variables but certainly not functions: `app.get('/x', options)`. */
-  notFunctions: Set<unknown>
+/** Whether `path`, an expression, is a function. `undefined` if the file doesn't show it. */
+function isFunction(path: Path, depth = 0): boolean | undefined {
+  const { node, scope } = path
+  if (depth > 20) return undefined
+  if (/^TS.*(Expression|Assertion)$/.test(node.type)) return isFunction(path.get('expression') as Path, depth + 1)
+  if (/^(ArrowFunctionExpression|FunctionDeclaration|FunctionExpression)$/.test(node.type)) return true
+  if (/^(Array|Object)Expression$|Literal$/.test(node.type)) return false
+  const binding = node.type === 'Identifier' ? scope.getBinding(node.name) : undefined
+  if (!binding?.constant) return undefined
+  const declared = binding.path as Path
+  if (declared.isFunctionDeclaration()) return true
+  const isVariable = declared.isVariableDeclarator() && declared.node.id.type === 'Identifier' && declared.node.init
+  return isVariable ? isFunction(declared.get('init') as Path, depth + 1) : undefined
 }
 
-export function findRouters(file: unknown): CallsInFile {
-  const routers: CallsInFile['routers'] = new Map()
-  const notFunctions: CallsInFile['notFunctions'] = new Set()
+export interface MethodCall {
+  /** Whether the object that the method is called on is a router. */
+  router: RouterStatus
+  /** Whether the last argument is a function. */
+  handler: boolean | undefined
+}
+
+/** Every `object.method(argument)` call in a parsed file. */
+export function findMethodCalls(file: unknown): Map<unknown, MethodCall> {
+  const calls = new Map<unknown, MethodCall>()
   localTypes = new Set()
   traverse(file as never, {
     'TSTypeAliasDeclaration|TSInterfaceDeclaration|TSTypeParameter'(path: Path) {
       localTypes.add(path.node.id?.name ?? path.node.name?.name ?? path.node.name)
     },
+    TSModuleDeclaration(path: Path) {
+      // `declare module 'fastify' { interface FastifyInstance { … } }` adds to the imported type.
+      if (path.node.id.type === 'StringLiteral' || path.node.global) path.skip()
+    },
   } as never)
   traverse(file as never, {
     'CallExpression|OptionalCallExpression'(path: Path) {
-      const callee = path.get('callee') as Path
-      if (!callee.isMemberExpression() && !callee.isOptionalMemberExpression()) return
-      routers.set(path.node, routerOf(callee.get('object') as Path))
       const last = (path.get('arguments') as Path[]).at(-1)
-      if (last?.isIdentifier() && routerOf(last) === null) notFunctions.add(last.node)
+      if (!last || !isMember(path.node.callee)) return
+      calls.set(path.node, { router: routerOf(path.get('callee.object') as Path), handler: isFunction(last) })
     },
   } as never)
-  return { routers, notFunctions }
+  return calls
 }

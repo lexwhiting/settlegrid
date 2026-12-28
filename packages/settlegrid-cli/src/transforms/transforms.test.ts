@@ -306,7 +306,7 @@ app.listen(3000)
 
   /** Converts `source` with `ROUTE` replaced, plus one certain route. Returns every method key that was added. */
   const routesIn = (source: string) => {
-    const before = `import express from 'express'\n${source.replace('ROUTE', "get('/things', handler)")}\nexpress().get('/certain', handler)`
+    const before = `import express from 'express'; const handler = () => {}\n${source.replace('ROUTE', "get('/things', handler)")}\nexpress().get('/certain', handler)`
     const reports: string[] = []
     const after = addRestTransform(before, { filename: 'app.ts', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })
     return { wrapped: [...after.matchAll(/method: '(.*?)'/g)].map((match) => match[1]), reports: reports.join() }
@@ -350,6 +350,23 @@ app.listen(3000)
     ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { handler })", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x)", [], 'get /x'],
     ["const app = express(); const x = app.route('/x'); x.get(handler)", [], 'get (path not found)'],
+    // Fastify takes a handler, or options with the handler inside
+    ["import Fastify from 'fastify'; const app = Fastify(); const x = { ...base, handler }; app.get('/x', x)", [], 'get /x'],
+    ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x as any)", [], 'get /x'],
+    ["import Fastify from 'fastify'; import { x } from './x.js'; const app = Fastify(); app.get('/x', x)", [], 'get /x'],
+    ["import Fastify from 'fastify'; import { x } from './x.js'; const app = Fastify(); app.get('/x', {}, x)", ['get:/x'], ''],
+    ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', x); async function x() {}", ['get:/x'], ''],
+    // `.route()` with a second argument, or with an object, returns the app
+    ["import { app } from './app.js'; app.route(PREFIX, other).get('/x', handler)", [], 'get /x'],
+    ["import { app } from './app.js'; app.route({ url: '/y' }).get('/x', handler)", [], 'get /x'],
+    ["const app = express(); app?.route('/x').get(handler)", ['get:/x'], ''],
+    ["import Router from '@koa/router'; new Router().get('user', '/x', handler)", ['get:/x'], ''],
+    // An addition to an imported type doesn't hide it
+    [
+      "import type { FastifyInstance } from 'fastify'; declare module 'fastify' { interface FastifyInstance { db: Db } } export default (app: FastifyInstance) => { app.get('/x', async () => 1) }",
+      ['get:/x'],
+      '',
+    ],
   ])('add-rest: converts the route in %j, or reports it', (source, keys, report) => {
     const { wrapped, reports } = routesIn(source)
     expect(wrapped).toEqual([...keys, 'get:/certain'])
@@ -400,6 +417,8 @@ app.listen(3000)
     // A field without a type can be set from anywhere
     'class Server { app = express(); start() { this.app.ROUTE } }',
     'class Server { static app: express.Express; app = new Map(); start() { this.app.ROUTE } }',
+    'class Server { app: express.Express; static app = new Map(); static { this.app.ROUTE } }',
+    'class Server { app: express.Express; static app = new Map(); static start = () => { this.app.ROUTE } }',
     'class Server { app = express(); reset() { ({ app: this.app } = { app: new Map() }) } start() { this.app.ROUTE } }',
     // A variable that is given different values, in any order
     'let api = new Map(); api = express(); api.ROUTE',
