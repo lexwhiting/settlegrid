@@ -361,6 +361,9 @@ app.listen(3000)
     ["import { app } from './app.js'; app.route({ url: '/y' }).get('/x', handler)", [], 'get /x'],
     ["const app = express(); app?.route('/x').get(handler)", ['get:/x'], ''],
     ["import Router from '@koa/router'; new Router().get('user', '/x', handler)", ['get:/x'], ''],
+    ["import Router from '@koa/router'; new Router().get('user', PATH, handler)", ['get:/'], ''],
+    ["const app = express(); app.get('*path', auth, handler)", ['get:*path'], ''],
+    ["const app = express(); app['get']('/x', handler)", ['get:/x'], ''],
     // An addition to an imported type doesn't hide it
     [
       "import type { FastifyInstance } from 'fastify'; declare module 'fastify' { interface FastifyInstance { db: Db } } export default (app: FastifyInstance) => { app.get('/x', async () => 1) }",

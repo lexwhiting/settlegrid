@@ -73,6 +73,12 @@ function findRouteCallInChain(calleeObject: any): any {
   return null
 }
 
+/** `get` in `app.get(…)` or `app['get'](…)`. */
+function methodName({ property, computed }: MemberExpression): string | undefined {
+  if (property.type === 'StringLiteral') return property.value
+  return property.type === 'Identifier' && !computed ? property.name : undefined
+}
+
 /** `handler` in `handler as RequestHandler`. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function withoutCast(node: any): any {
@@ -118,9 +124,7 @@ export const addRestTransform: Codemod = (source, ctx) => {
   const routeCalls = root.find(j.CallExpression).filter((p) => {
     const callee = p.node.callee
     if (!/^(Optional)?MemberExpression$/.test(callee?.type)) return false
-    const { property, computed } = callee as MemberExpression
-    if (!property || property.type !== 'Identifier' || computed) return false
-    if (!REST_METHODS.has(property.name)) return false
+    if (!REST_METHODS.has(methodName(callee as MemberExpression) ?? '')) return false
     const args = p.node.arguments
     return Array.isArray(args) && args.length >= 1
   })
@@ -139,7 +143,7 @@ export const addRestTransform: Codemod = (source, ctx) => {
   routeCalls.forEach((p) => {
     const args = p.node.arguments
     const callee = p.node.callee as MemberExpression
-    const verb = (callee.property as { name: string }).name
+    const verb = methodName(callee)
     const { router, handler: isFunction } = calls.get(p.node) ?? {}
     const handler = args[args.length - 1]
     if (isAlreadySgWrap(withoutCast(handler))) return
@@ -150,11 +154,12 @@ export const addRestTransform: Codemod = (source, ctx) => {
     const inChain = !router || router === 'express' ? findRouteCallInChain(callee.object) : null
     // Hono's `app.route('/x', other)` and Fastify's `app.route({ … })` return the app.
     const isChain = inChain?.arguments.length === 1 && inChain.arguments[0].type !== 'ObjectExpression'
-    const literalPath = isChain
-      ? extractLiteralPath(inChain.arguments[0])
-      : // Koa: `router.get('name', '/x', handler)`
-        ([args[1], args[0]].slice(args.length > 2 ? 0 : 1).map(extractLiteralPath).find((path) => path?.startsWith('/')) ??
-        extractLiteralPath(args[0]))
+    let literalPath = extractLiteralPath(isChain ? inChain.arguments[0] : args[0])
+    if (!isChain && args.length > 2 && !literalPath?.startsWith('/')) {
+      // Koa: `router.get('name', '/x', handler)`
+      const second = extractLiteralPath(args[1])
+      if (router === 'koa' || second?.startsWith('/')) literalPath = second
+    }
 
     // An object or a string in the handler's place is not a handler. Fastify's
     // `app.get('/x', options)` has the handler inside `options`, so there a
