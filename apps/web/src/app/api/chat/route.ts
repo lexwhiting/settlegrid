@@ -34,20 +34,44 @@ SettleGrid is settlement infrastructure for AI tools. It enables developers to m
 
 ## Quick-Start Code Snippets
 
-MCP tool wrapping (3 lines):
+MCP tool wrapping:
 \`\`\`ts
 import { settlegrid } from '@settlegrid/mcp';
-settlegrid.init({ apiKey: process.env.SETTLEGRID_API_KEY });
-export const myTool = settlegrid.wrap('my-tool-slug', originalToolHandler);
+
+const sg = settlegrid.init({
+  toolSlug: 'my-tool-slug',
+  pricing: { defaultCostCents: 5 },
+});
+export const myTool = sg.wrap(originalToolHandler);
+
+// In the tools/call handler, pass the caller's key along:
+// return myTool(request.params.arguments, { metadata: request.params._meta });
 \`\`\`
 
-REST middleware (5 lines):
+REST middleware, in a Next.js route:
 \`\`\`ts
 import { settlegridMiddleware } from '@settlegrid/mcp';
-app.use('/api/my-endpoint', settlegridMiddleware({
-  toolSlug: 'my-tool-slug',
-  costCents: 5,
-}));
+
+const withBilling = settlegridMiddleware({ toolSlug: 'my-tool-slug', costCents: 5 });
+
+export async function POST(request: Request) {
+  return withBilling(request, async () => Response.json(await myHandler(await request.json())));
+}
+\`\`\`
+
+REST middleware, in Express (it takes a Web Request, so the route creates one):
+\`\`\`ts
+import { settlegridMiddleware } from '@settlegrid/mcp';
+
+const withBilling = settlegridMiddleware({ toolSlug: 'my-tool-slug', costCents: 5 });
+
+app.post('/api/my-endpoint', async (req, res) => {
+  const request = new Request(new URL(req.url, 'http://localhost'), {
+    headers: req.headers as Record<string, string>,
+  });
+  const response = await withBilling(request, async () => Response.json(await myHandler(req.body)));
+  res.status(response.status).json(await response.json());
+});
 \`\`\`
 
 Test with curl:
@@ -61,7 +85,7 @@ npm install @settlegrid/mcp
 \`\`\`
 
 ## Key Features
-- SDK integration: \`@settlegrid/mcp\` package, \`settlegrid.init()\` + \`settlegrid.wrap()\`
+- SDK integration: \`@settlegrid/mcp\` package, \`settlegrid.init()\` + \`sg.wrap()\`
 - REST middleware: \`settlegridMiddleware()\` for Express/Next.js routes
 - Pricing: per-invocation, per-token, per-byte, per-second, tiered, outcome-based
 - Credit system: consumers pre-purchase credits; each call is checked against the balance, and the charge is sent as it completes
