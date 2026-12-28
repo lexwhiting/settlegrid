@@ -20,7 +20,7 @@ The server starts at `http://localhost:3000`.
 
 ## Pricing
 
-Billing is handled automatically by [SettleGrid](https://settlegrid.ai). Users purchase credits and are billed per call via the `x-settlegrid-api-key` header.
+Billing is handled automatically by [SettleGrid](https://settlegrid.ai). Users purchase credits and are billed per call. Callers send their SettleGrid API key in the `x-api-key` header; a call without one gets a 401.
 
 ## Development
 

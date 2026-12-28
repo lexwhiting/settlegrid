@@ -15,7 +15,7 @@ npm run dev
 | --- | --- |
 | `query` | {{PRICE_CENTS}} cents per call |
 
-Billing is handled automatically by [SettleGrid](https://settlegrid.ai). Users purchase credits and are billed per call.
+Billing is handled automatically by [SettleGrid](https://settlegrid.ai). Users purchase credits and are billed per call. Pass the caller's request headers, or an MCP request's `_meta`, as the second argument of `query`: that is where SettleGrid finds the API key to charge.
 
 ## Development
 

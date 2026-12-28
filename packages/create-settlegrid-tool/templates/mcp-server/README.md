@@ -34,7 +34,7 @@ Add to your MCP client configuration (e.g., Claude Desktop):
 
 ## Pricing
 
-Billing is handled automatically by [SettleGrid](https://settlegrid.ai). Users purchase credits and are billed per call.
+Billing is handled automatically by [SettleGrid](https://settlegrid.ai). Users purchase credits and are billed per call. Clients send their SettleGrid API key as `settlegrid-api-key` in the `_meta` of each tool call; a call without one is refused.
 
 ## Development
 
