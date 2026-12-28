@@ -77,7 +77,7 @@ function keyName(node: any): string | undefined {
   return node.computed ? undefined : key.name
 }
 
-type Export = { source: string; name: string }
+export type Export = { source: string; name: string }
 
 /**
  * The package export that `path`, an identifier, member or `require()`, stands

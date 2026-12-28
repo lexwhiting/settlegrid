@@ -1,5 +1,6 @@
+import type { JSCodeshift } from 'jscodeshift'
 import { monetize } from './billing.js'
-import { exportOf, traverse, type Path } from './routers.js'
+import { exportOf, traverse, type Export, type Path } from './routers.js'
 import type { Codemod } from './runner.js'
 
 /** The tool classes that a tool can extend. */
@@ -8,10 +9,9 @@ const TOOL_CLASSES = new Set(['StructuredTool', 'DynamicStructuredTool', 'Dynami
 /** Where LangChain passes the call's config: `_call(input, runManager, config)`, `invoke(input, config)`. */
 const CONFIG_ARGUMENT: Record<string, number> = { _call: 2, invoke: 1 }
 
-/** The name under which LangChain exports what `path` stands for. */
-function langchainExport(path: Path): string | undefined {
-  const found = exportOf(path)
-  return found && /^(@langchain\/|langchain(\/|$))/.test(found.source) ? found.name : undefined
+/** Whether LangChain exports it. */
+function isLangchain(found: Export | undefined): found is Export {
+  return found !== undefined && /^(@langchain\/|langchain(\/|$))/.test(found.source)
 }
 
 /** The class in this file that `path`, an identifier, stands for. */
@@ -21,10 +21,25 @@ function localClass(path: Path): Path | undefined {
   return value?.isClass() ? (value as Path) : undefined
 }
 
+/** The type `name<argument>`. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const generic = (j: JSCodeshift, name: string, argument: any) => j.tsTypeReference(j.identifier(name), j.tsTypeParameterInstantiation([argument]))
+
+/** The classes in this file that the class `path` extends, nearest first. */
+function ancestors(path: Path): Path[] {
+  const found: Path[] = []
+  for (let at: Path | undefined = path; at?.node.superClass; ) {
+    at = localClass(at.get('superClass') as Path)
+    if (!at || [path, ...found].some(({ node }) => node === at?.node)) break
+    found.push(at)
+  }
+  return found
+}
+
 /** The member that runs the tool. `invoke` ends up in `_call`: billing both would charge a call twice. */
 function runMember(path: Path): Path | undefined {
   const members = path.get('body.body') as Path[]
-  const named = (name: string) => members.find(({ node }) => !node.static && !node.computed && node.key?.name === name && node.type !== 'TSDeclareMethod')
+  const named = (name: string) => members.find(({ node }) => !node.static && !node.computed && (node.key?.name ?? node.key?.value) === name && node.type !== 'TSDeclareMethod')
   return named('_call') ?? named('invoke')
 }
 
@@ -42,54 +57,65 @@ export const addLangchainTransform: Codemod = (source, ctx) =>
     const notConverted: Array<{ line: number; what: string }> = []
     // `monetize` parses the file without its `#!` line.
     const report = ({ node }: Path, what: string) =>
-      notConverted.push({ line: (node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0), what })
+      notConverted.push({ line: ((node.loc ?? node.superClass?.loc)?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0), what })
     traverse(root.get().node, {
       Class(path: Path) {
         if (path.node.superClass) classes.push(path)
       },
       'CallExpression|NewExpression'(path: Path) {
-        const name = langchainExport(path.get('callee') as Path) ?? ''
-        if (path.isNewExpression() ? TOOL_CLASSES.has(name) : name === 'tool') report(path, `${name}()`)
+        const found = exportOf(path.get('callee') as Path)
+        if (!isLangchain(found)) return
+        const makesTool = path.isNewExpression() ? TOOL_CLASSES.has(found.name) : /^(tool|create\w*Tool)$/.test(found.name)
+        if (makesTool) report(path, `${found.name}()`)
       },
     } as never)
 
-    const parentOf = (path: Path) => localClass(path.get('superClass') as Path)
-    // A class and one that overrides it can call each other, which would charge twice.
-    const overridden = new Set<unknown>()
-    for (const path of classes.filter(runMember)) {
-      for (let parent = parentOf(path); parent && !overridden.has(parent.node); parent = parentOf(parent)) {
-        if (runMember(parent)) overridden.add(parent.node).add(path.node)
-        if (!parent.node.superClass) break
-      }
+    const tools = classes.map((path) => ({ path, member: runMember(path), above: ancestors(path) }))
+    // A tool whose code runs it again, itself or through a class that overrides it, would be charged twice.
+    const runsAgain = new Set<unknown>()
+    for (const { path, member, above } of tools) {
+      const overridden = above.filter(runMember)
+      if (member && overridden.length > 0) [path, ...overridden].forEach(({ node }) => runsAgain.add(node))
+      ;(path.get('body') as Path).traverse({
+        MemberExpression({ node: { object, property } }: Path) {
+          if (object.type !== 'ThisExpression' || !Object.hasOwn(CONFIG_ARGUMENT, property.name ?? '')) return
+          for (const { node } of [path, ...overridden]) runsAgain.add(node)
+        },
+      } as never)
     }
 
     let changed = false
-    for (const path of classes) {
-      let top = path
-      for (let depth = 0; depth < 20 && top.node.superClass; depth++) top = parentOf(top) ?? top
-      const member = runMember(path)
-      const isTool = TOOL_CLASSES.has((top.node.superClass && langchainExport(top.get('superClass') as Path)) ?? '')
-      // A parent from another file can be a tool class.
-      const canBeTool = member?.node.key.name === '_call' && top.node.superClass
-      if (!member || !(isTool || canBeTool)) continue
-      const fn = member.node
-      if (!isTool || overridden.has(path.node) || fn.type !== 'ClassMethod' || fn.kind !== 'method' || fn.generator) {
+    for (const { path, member, above } of tools) {
+      const top = above.at(-1) ?? path
+      const parent = top.node.superClass && exportOf(top.get('superClass') as Path)
+      const isTool = isLangchain(parent) && TOOL_CLASSES.has(parent.name)
+      // A parent from another file can be a tool class. LangChain's other classes, such as `LLM`, have a `_call` too.
+      const canBeTool = (member?.node.key.name ?? member?.node.key.value) === '_call' && top.node.superClass && !isLangchain(parent)
+      // `super({ func })` in a constructor. An abstract class has nothing to bill.
+      const isElsewhere = !member && isTool && !path.node.abstract && !above.some(runMember) && !tools.some((other) => other.above.some(({ node }) => node === path.node))
+      if (!(member && (isTool || canBeTool)) && !isElsewhere) continue
+      const fn = member?.node
+      if (!isTool || runsAgain.has(path.node) || fn?.type !== 'ClassMethod' || fn.kind !== 'method' || fn.generator) {
         report(path, `class ${path.node.id?.name ?? '(no name)'}`)
         continue
       }
 
+      const { key, returnType, body } = fn
       const wrapped = j(
         `function f() {
   return sg.wrap(async () => {}, { method: this.name })({}, {
     // The caller's API key: tool.invoke(input, { configurable: { settlegridKey } })
-    headers: { 'x-api-key': arguments[${CONFIG_ARGUMENT[fn.key.name]}]?.configurable?.settlegridKey },
+    headers: { 'x-api-key': arguments[${CONFIG_ARGUMENT[key.name ?? key.value]}]?.configurable?.settlegridKey },
   })
 }`,
       )
       wrapped.find(j.ArrowFunctionExpression).forEach((p) => {
-        p.node.body = fn.body
+        p.node.body = body
         // TypeScript checks the `return` statements in it against the type.
-        if (fn.returnType?.typeAnnotation.typeName?.name === 'Promise') p.node.returnType = fn.returnType
+        const type = returnType?.typeAnnotation
+        const isPromise = type?.typeName?.name === 'Promise'
+        // An async function needs a literal `Promise<…>`, not a name for one.
+        if (type) p.node.returnType = isPromise ? returnType : j.tsTypeAnnotation(generic(j, 'Promise', generic(j, 'Awaited', type)))
       })
       fn.body = wrapped.find(j.FunctionDeclaration).get().node.body
       changed = true

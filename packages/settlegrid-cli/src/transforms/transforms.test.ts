@@ -559,10 +559,16 @@ app.listen(3000)
   it.each([
     ['tool(run, { name })', 'tool() (line 1)'],
     ['new DynamicStructuredTool({ func })', 'DynamicStructuredTool() (line 1)'],
+    ['class A extends DynamicStructuredTool { constructor() { super({ func }) } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x) { return x ? this._call(x.slice(1)) : x } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x) { return x } async invoke(x, c) { return this._call(x) } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x) { return x } }\nclass B extends A { both(x) { return this._call(x) } }', 'class A (line 1)'],
+    ['const x = 1\nexport class A extends Base { _call = async (x) => x }', 'class A (line 2)'],
     ['class A extends Base { _call = async (x) => x }', 'class A (line 1)'],
     ['class A extends Base { async *_call(x) { yield x } }', 'class A (line 1)'],
     ["import { Mine } from './mine.js'\nclass A extends Mine { async _call(x) { return x } }", 'class A (line 2)'],
     ['class A extends Base { async _call(x) { return x } }\nclass B extends A { async _call(x) { return super._call(x) } }', 'class A (line 1), class B (line 2)'],
+    ['class A extends Base { async _call(x) { return x } }\nclass B extends A { async _call(x) { return 1 } }\nclass C extends A { async _call(x) { return 2 } }', 'class A (line 1), class B (line 2), class C (line 3)'],
   ])('add-langchain: lists what it does not convert in %j', (source, list) => {
     expect(langchain(source)).toEqual({ billed: 0, reports: [`these look like tools but are not converted: ${list}`] })
   })
@@ -572,9 +578,15 @@ app.listen(3000)
     expect(addLangchainTransform(source, { filename: 'a.js', toolSlug: 'x' })).toBe(source)
   })
 
+  it("add-langchain: leaves LangChain's other classes alone", () => {
+    expect(langchain("import { LLM } from '@langchain/core/language_models/llms'\nclass A extends LLM { async _call(x) { return x } }")).toEqual({ billed: 0, reports: [] })
+  })
+
   it("add-langchain: checks the `return` statements against the method's type", () => {
     const after = addLangchainTransform(`${LANGCHAIN}class A extends Base { async _call(x: string): Promise<[string, unknown]> { return [x, 1] } }`, { filename: 'a.ts', toolSlug: 'x' })
     expect(after).toContain('sg.wrap(async (): Promise<[string, unknown]> => {')
+    const alias = addLangchainTransform(`${LANGCHAIN}class A extends Base { _call(x: string): Out { return x } }`, { filename: 'a.ts', toolSlug: 'x' })
+    expect(alias).toContain('sg.wrap(async (): Promise<Awaited<Out>> => {')
   })
 
   it('stops instead of declaring a name the file already uses', () => {
