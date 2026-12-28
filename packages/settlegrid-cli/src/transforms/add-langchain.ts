@@ -76,10 +76,12 @@ export const addLangchainTransform: Codemod = (source, ctx) =>
     for (const { path, member, above } of tools) {
       const overridden = above.filter(runMember)
       if (member && overridden.length > 0) [path, ...overridden].forEach(({ node }) => runsAgain.add(node))
+      const below = tools.filter((other) => other.above.some(({ node }) => node === path.node)).map((other) => other.path)
       ;(path.get('body') as Path).traverse({
         MemberExpression({ node: { object, property } }: Path) {
-          if (object.type !== 'ThisExpression' || !Object.hasOwn(CONFIG_ARGUMENT, property.name ?? '')) return
-          for (const { node } of [path, ...overridden]) runsAgain.add(node)
+          const name = property.name ?? property.value
+          const isSelf = object.type === 'ThisExpression' && /^(call|invoke)$/.test(name)
+          if (isSelf || (name === '_call' && object.type !== 'Super')) [path, ...above, ...below].forEach(({ node }) => runsAgain.add(node))
         },
       } as never)
     }
@@ -90,7 +92,7 @@ export const addLangchainTransform: Codemod = (source, ctx) =>
       const parent = top.node.superClass && exportOf(top.get('superClass') as Path)
       const isTool = isLangchain(parent) && TOOL_CLASSES.has(parent.name)
       // A parent from another file can be a tool class. LangChain's other classes, such as `LLM`, have a `_call` too.
-      const canBeTool = (member?.node.key.name ?? member?.node.key.value) === '_call' && top.node.superClass && !isLangchain(parent)
+      const canBeTool = (member?.node.key.name ?? member?.node.key.value) === '_call' && top.node.superClass && (!isLangchain(parent) || /\/tools(\/|$)/.test(parent.source))
       // `super({ func })` in a constructor. An abstract class has nothing to bill.
       const isElsewhere = !member && isTool && !path.node.abstract && !above.some(runMember) && !tools.some((other) => other.above.some(({ node }) => node === path.node))
       if (!(member && (isTool || canBeTool)) && !isElsewhere) continue
