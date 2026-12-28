@@ -1,13 +1,11 @@
 /**
  * Adds SettleGrid billing to a file.
  *
- * NOTE ON THE SDK API: `sg.wrap(handler, { method })` returns a function
- * that takes `(args, { headers, metadata })` and looks for the caller's API
- * key in that second argument. A framework calls a handler with its own
- * arguments instead, `(req, res)` for example, so a handler can't be replaced
- * with `sg.wrap(handler)`. The codemods add a small `billed()` helper to the
- * file: it is called the way the framework calls handlers, and passes the
- * request's headers or metadata on to `sg.wrap`.
+ * `sg.wrap(handler, { method })` returns a function that takes
+ * `(args, { headers })` and looks for the caller's API key there. A framework
+ * calls a handler with its own arguments instead, such as `(req, res)`. So the
+ * codemods add a `billed()` helper to the file: it is called the way the
+ * framework calls handlers, and passes the key on to `sg.wrap`.
  */
 import jscodeshift from 'jscodeshift'
 import type { Collection, JSCodeshift } from 'jscodeshift'
@@ -81,9 +79,8 @@ export function monetize(
 }
 
 /**
- * Add the SDK import, `const sg = settlegrid.init(…)` and the helpers to the top
- * level of the file, right after the imports at the top. There they are in reach of every
- * handler, including one registered inside a function.
+ * Add the SDK import, `const sg = settlegrid.init(…)` and the helpers right after the
+ * imports at the top, in reach of every handler, also one registered inside a function.
  */
 function addBilling(
   j: JSCodeshift,

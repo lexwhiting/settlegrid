@@ -141,7 +141,7 @@ app.decorate('greeting', 'hello')
 app.get('/items/:id', { schema: {} }, async (request) => ({ id: request.params.id }))
 app.get('/instance', async function () { return this.greeting })
 app.get('/later', function (request, reply) { setTimeout(() => reply.send(this.greeting), 5) })
-app.get('/returns-timer', (request, reply) => setTimeout(() => reply.send('timer'), 5))
+app.get('/returns-value', () => ({ a: 1 }))
 app.get('/empty', async () => {})
 app.get('/not-found', (request, reply) => { reply.callNotFound() })
 app.get('/unsendable', { schema: { response: { 200: { type: 'object', required: ['a'], properties: { a: {} } } } } }, async () => ({}))
@@ -153,7 +153,7 @@ export const request = (path, init) => fetch(url + path, init)
 `
     await check(
       { file: 'app.ts', source },
-      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-timer': 'timer', '/empty': '' },
+      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-value': '{"a":1}', '/empty': '' },
       { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500' },
     )
   }, 30_000)
@@ -164,12 +164,13 @@ const app = new Hono()
 app.get('/items/:id', async (c) => c.json({ id: c.req.param('id') }))
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/not-found', (c) => c.text('none', 404))
+app.get('/nothing', async () => {})
 app.get('/passed-on', (c, next) => next())
 app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
 app.onError((error, c) => c.text('failed', 500))
 export const request = (path, init) => app.request(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/not-found': '404', '/passed-on': 'passed on' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/passed-on': 'passed on' })
   }, 30_000)
 
   // Koa is not installed in this repo: this calls the handler the way @koa/router does.
@@ -181,6 +182,7 @@ const register = (router: Router) => {
   router.get('/throws', async () => { throw new Error('broken') })
   router.get('/not-found', (ctx) => { ctx.status = 404 })
   router.get('/passed-on', (ctx, next) => next())
+  router.get('/after-next', async (ctx, next) => { await next(); ctx.body = 'mine' })
 }
 register({ get: (path, handler) => { routes[path.replace(':id', '7')] = handler } })
 export const request = async (path, { headers }) => {
@@ -189,7 +191,7 @@ export const request = async (path, { headers }) => {
   return new Response(JSON.stringify(ctx.body), { status: ctx.status })
 }
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/not-found': '404', '/passed-on': '"passed on"' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/after-next': '"mine"' }, { '/throws': '500', '/not-found': '404', '/passed-on': '"passed on"' })
   }, 30_000)
 
   it('two frameworks in one file: each route gets the code for its own framework', async () => {

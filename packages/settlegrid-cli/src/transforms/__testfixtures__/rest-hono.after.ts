@@ -24,7 +24,7 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
           return next()
         })
         // An error, or the request was left to another route: don't charge.
-        if (passedOn || response?.status >= 400) throw notServed
+        if (passedOn || !(response ? response.status < 400 : c.finalized)) throw notServed
         return response
       }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
     } catch (error) {

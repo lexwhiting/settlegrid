@@ -62,8 +62,8 @@ const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
         const end = () => (reply.raw.headersSent && reply.raw.statusCode < 400 ? charge() : skip(notServed))
         reply.raw.on('finish', end).on('close', end)
         const returned = handler.call(this, request, reply)
-        // Without a promise, the handler replies from a callback: wait for that.
-        resolve(typeof returned?.then === 'function' ? returned : reply)
+        // A handler that returns nothing replies from a callback: wait for that.
+        resolve(returned === undefined ? reply : returned)
       }), options)({}, { headers: { 'x-api-key': request.headers['x-api-key'] } }).catch((error) => {
         if (error === notServed) return
         if (error instanceof SettleGridError && !started) {
@@ -87,7 +87,7 @@ const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
           return next()
         })
         // An error, or the request was left to another route: don't charge.
-        if (passedOn || response?.status >= 400) throw notServed
+        if (passedOn || !(response ? response.status < 400 : c.finalized)) throw notServed
         return response
       }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
     } catch (error) {
@@ -102,12 +102,14 @@ const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
     try {
       await sg.wrap(async () => {
         let passedOn = false
-        await handler(ctx, () => {
+        let other/*: unknown*/
+        await handler(ctx, async () => {
           passedOn = ctx.body == null
-          return next()
+          await next()
+          other = ctx.body
         })
-        // An error, or the request was left to another route: don't charge.
-        if (passedOn || ctx.status >= 400) throw notServed
+        // An error, or the answer came from another route: don't charge.
+        if ((passedOn && ctx.body === other) || ctx.status >= 400) throw notServed
       }, options)({}, { headers: { 'x-api-key': ctx.headers['x-api-key'] } })
     } catch (error) {
       if (error === notServed) return
