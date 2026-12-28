@@ -46,7 +46,7 @@ function usesName(j: JSCodeshift, root: Collection, name: string): boolean {
 /** A CommonJS file: an `import` in it would be a syntax error. */
 function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean {
   if (/\.cjs$/.test(filename)) return true
-  if (!/\.jsx?$/.test(filename)) return false
+  if (!/\.(jsx?|cts)$/.test(filename)) return false
   const esm = [j.ImportDeclaration, j.ExportNamedDeclaration, j.ExportDefaultDeclaration, j.ExportAllDeclaration]
   if (esm.some((type) => root.find(type as typeof j.ImportDeclaration).length > 0)) return false
   return ['require', 'module', 'exports'].some((name) => usesName(j, root, name))

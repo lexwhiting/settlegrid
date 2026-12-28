@@ -25,6 +25,13 @@ const HELPER_BODY = `    const extra = args[args.length - 1]
       throw error
     }`
 
+/** Whether `node` can be evaluated twice: `'x'`, `NAME` or `tools.echo.name`, not `names[i++]`. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isPlain(node: any): boolean {
+  if (node?.type === 'MemberExpression') return !node.computed && isPlain(node.object)
+  return /^(Identifier|StringLiteral|ThisExpression)$/.test(node?.type)
+}
+
 /**
  * Bill the tool calls of an MCP server:
  *   - `server.tool(name, …, handler)` and `server.registerTool(name, config, handler)`,
@@ -42,6 +49,11 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     const hasTools = [...calls.values()].some(({ router, method }) => router === 'mcp' && /^(t|registerT)ool$/.test(method ?? ''))
     const notConverted: string[] = []
     let changed = false
+    let hasCallHandler = false
+    const report = (node: { loc?: { start: { line: number } } | null }, what: string) => {
+      // `monetize` parses the file without its `#!` line.
+      notConverted.push(`${what} (line ${(node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0)})`)
+    }
     root.find(j.CallExpression).forEach((p) => {
       const { method = '', router, functions = [], firstArgument } = calls.get(p.node) ?? {}
       const args = p.node.arguments
@@ -50,32 +62,33 @@ export const addMcpTransform: Codemod = (source, ctx) =>
       const isHandler = last > 0 && (functions[last] ?? looksLikeFunction(args[last]))
 
       let name: unknown
-      let looksLikeTool = /^registerTool/.test(method)
+      let looksLikeTool = method === 'registerToolTask'
       if (method === 'tool' || method === 'registerTool') {
-        looksLikeTool = router === 'mcp' || (router === undefined && (isHandler || method === 'registerTool'))
-        // The name is used twice, so evaluating it must not change anything: not `names[i++]`.
-        const isPlain = /^(Identifier|StringLiteral)$/.test(first?.type) || (first?.type === 'MemberExpression' && !first.computed)
-        if (router === 'mcp' && isPlain) name = first
+        looksLikeTool = router === 'mcp' || (router === undefined && (last > 0 || first?.type === 'SpreadElement'))
+        if (router === 'mcp' && isPlain(first)) name = first
       } else if (method === 'setRequestHandler' && first) {
         const { type, name: variable, property } = first as { type: string; name?: string; property?: { name?: string } }
         const schema = firstArgument?.name ?? property?.name ?? variable
         const isCall = schema === 'CallToolRequestSchema' || (first as { value?: unknown }).value === 'tools/call'
-        looksLikeTool = isCall || (type !== 'StringLiteral' && !/Schema$/.test(schema ?? ''))
-        // Behind `McpServer` tools it would run them, and charge each call twice.
-        if (isCall && !hasTools) name = 'call-tool'
+        looksLikeTool = isCall || !(type === 'StringLiteral' || firstArgument?.source.startsWith('@modelcontextprotocol/'))
+        // Added to `McpServer` tools or to another such handler, it can run those: that would charge a call twice.
+        if (isCall && !hasTools && !hasCallHandler) name = 'call-tool'
+        hasCallHandler ||= isCall
       } else if (method === 'update') {
         // A registered tool gets a new handler.
-        looksLikeTool = first?.type === 'ObjectExpression' && first.properties.some((property) => 'key' in property && (property.key as { name?: string }).name === 'callback')
+        looksLikeTool = first?.type === 'ObjectExpression' && first.properties.some((property) => 'key' in property && (property.key as { name?: string }).name === 'callback' && 'value' in property && looksLikeFunction(property.value))
       }
 
       if (name && isHandler && !args.some((argument) => argument.type === 'SpreadElement')) {
         args[last] = buildBilledCall(j, args[last], name)
         changed = true
       } else if (looksLikeTool) {
-        // `monetize` parses the file without its `#!` line.
-        const line = (p.node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0)
-        notConverted.push(`${method}() (line ${line})`)
+        report(p.node, `${method}()`)
       }
+    })
+    // `const add = server.registerTool.bind(server)`
+    root.find(j.MemberExpression, { property: { name: 'registerTool' } }).forEach((p) => {
+      if (p.parent.node.callee !== p.node) report(p.node, 'registerTool')
     })
 
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
