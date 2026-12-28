@@ -324,7 +324,7 @@ export function addCommand(program: Command): void {
           if (!jsonMode) {
             outro(
               kleur.green(
-                `wrapped ${transform.changedFiles.length} file(s) — skipped PR per --no-pr. Next: \`npm install\` + set ${transform.envVarsRequired.join(', ')}.`,
+                `wrapped ${transform.changedFiles.length} file(s) — skipped PR per --no-pr. Next: \`npm install\`, then check \`toolSlug\` and the price in each settlegrid.init().`,
               ),
             )
           }

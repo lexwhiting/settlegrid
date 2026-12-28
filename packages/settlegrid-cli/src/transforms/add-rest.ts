@@ -222,6 +222,7 @@ export const addRestTransform: Codemod = (source, ctx) =>
       ctx.onSkip?.(`these look like routes but are not converted: ${notConverted.join(', ')}`)
     }
 
+    if (routes.length === 0) return undefined
     const used = [...new Set(routes.map((route) => route.framework))]
     const nameFor = (framework: string) =>
       used.length === 1 ? 'billed' : `billed${framework[0].toUpperCase()}${framework.slice(1)}`

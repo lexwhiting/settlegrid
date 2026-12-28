@@ -203,9 +203,9 @@ describe('codemod hostile-review regression guards', () => {
     // registers handlers here must still get `const sg = …` hoisted
     // above the first `sg.wrap(…)` reference.
     const before = `import { server } from './setup.js'
-import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
+server.setRequestHandler(CallToolRequestSchema, async () => ({ content: [] }))
 `
     const after = addMcpTransform(before, {
       filename: 'handlers.ts',
@@ -221,10 +221,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
   it('add-mcp: matches `new namespace.Server()` namespace-import callees', () => {
     // Repro for Finding 7 ("MCP namespace constructors not matched").
     const before = `import * as sdk from '@modelcontextprotocol/sdk/server/index.js'
-import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 
 const server = new sdk.Server({ name: 'ns', version: '0.0.0' })
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
+server.setRequestHandler(CallToolRequestSchema, async () => ({ content: [] }))
 `
     const after = addMcpTransform(before, {
       filename: 'ns.ts',
@@ -241,15 +241,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
 import * as schemas from '@modelcontextprotocol/sdk/types.js'
 
 const server = new Server({ name: 'mem', version: '0.0.0' })
-server.setRequestHandler(schemas.ListToolsRequestSchema, async () => ({ tools: [] }))
+server.setRequestHandler(schemas.CallToolRequestSchema, async () => ({ content: [] }))
 `
     const after = addMcpTransform(before, {
       filename: 'mem.ts',
       toolSlug: 'mem-sample',
     })
-    // Both "list-tools" kebab output and NOT the raw identifier.
-    expect(after).toContain("method: 'list-tools'")
-    expect(after).not.toContain("method: 'ListToolsRequestSchema'")
+    // Both "call-tool" kebab output and NOT the raw identifier.
+    expect(after).toContain("method: 'call-tool'")
+    expect(after).not.toContain("method: 'CallToolRequestSchema'")
   })
 
   it('add-rest: does NOT wrap non-function handler args (looksLikeFunction guard)', () => {
@@ -469,6 +469,25 @@ app.listen(3000)
     run(() => app, { init: () => ({ wrap }) }, () => {}, true)
     app.get.mock.lastCall?.at(-1)({ headers: {} }, {})
     expect(wrap).toHaveBeenCalledWith(expect.any(Function), { method: 'get:/things' })
+  })
+
+  it('add-rest: converts a .ts file with a `<type>value` cast', () => {
+    const before = "import express from 'express'\nconst port = <string>process.env.PORT\nconst app = express()\napp.get('/things', handler)\n"
+    const after = addRestTransform(before, { filename: 'app.ts', toolSlug: 'x' })
+    expect(after).toContain("app.get('/things', billed(handler, {")
+  })
+
+  it('add-mcp: lists the tools it does not convert', () => {
+    const reports: string[] = []
+    const before = `#!/usr/bin/env node
+server.experimental.tasks.registerToolTask('a', {}, taskHandler)
+registry.tool('b', async () => ({ content: [] }))
+server.setRequestHandler(CallTool, handler)
+server.setRequestHandler({ shape: {} }, handler)
+server.setRequestHandler(ListToolsRequestSchema, handler)
+`
+    expect(addMcpTransform(before, { filename: 'a.js', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })).toContain('server.setRequestHandler(CallTool, billed(handler')
+    expect(reports).toEqual(['these look like tools but are not converted: registerToolTask() (line 2), tool() (line 3), setRequestHandler() (line 5)'])
   })
 
   it('stops instead of declaring a name the file already uses', () => {
