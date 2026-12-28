@@ -9,7 +9,6 @@
  */
 import { readdirSync, readFileSync } from 'node:fs'
 import { createServer, type RequestListener, type Server } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
@@ -640,7 +639,7 @@ describe('an Express app that `settlegrid add` converted', () => {
     try {
       await import(/* @vite-ignore */ converted)
       await vi.waitFor(() => expect(server.listening).toBe(true))
-      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/users/7`
+      const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/users/7`
       expect((await call(url, { headers: { 'x-api-key': key } })).status).toBe(status)
       await vi.waitFor(() => expect(charges).toEqual(expected), 5_000) // the reply is sent before the charge
       expect(await money()).toEqual(after)
