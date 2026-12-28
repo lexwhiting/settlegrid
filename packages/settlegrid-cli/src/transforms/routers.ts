@@ -254,6 +254,16 @@ function resolve(path: Path): RouterStatus {
   return undefined
 }
 
+/** The value of a variable that is given just one: `const a = value`, or `let a; a = value`. */
+function onlyValueOf(binding: Binding | undefined): Path | undefined {
+  const declared = binding?.path as Path | undefined
+  if (!binding || !declared?.isVariableDeclarator() || declared.node.id.type !== 'Identifier') return undefined
+  if (binding.constant) return declared.node.init ? (declared.get('init') as Path) : undefined
+  const [write, ...others] = binding.constantViolations as Path[]
+  const isOnly = !declared.node.init && others.length === 0 && write.isAssignmentExpression({ operator: '=' })
+  return isOnly && write.node.left.type === 'Identifier' ? (write.get('right') as Path) : undefined
+}
+
 /**
  * The path argument of the `.route('/x')` that `path`, an expression, comes
  * from: `app.route('/x')` itself, with handlers added to it, or in a variable.
@@ -263,13 +273,12 @@ function routePathOf(path: Path, depth = 0): Path | undefined {
   if (depth > 100) return undefined
   if (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(node.type)) return routePathOf(path.get('expression') as Path, depth + 1)
   if (node.type === 'Identifier') {
-    const binding = scope.getBinding(node.name)
-    const isVariable = binding?.constant && binding.path.isVariableDeclarator() && binding.path.node.id.type === 'Identifier' && binding.path.node.init
-    return isVariable ? routePathOf(binding.path.get('init') as Path, depth + 1) : undefined
+    const value = onlyValueOf(scope.getBinding(node.name))
+    return value && routePathOf(value, depth + 1)
   }
   if (!/^(Optional)?CallExpression$/.test(node.type) || !isMember(node.callee)) return undefined
   const method = keyName(node.callee) ?? ''
-  if (ROUTE_OR_SETTING.has(method)) return routePathOf(path.get('callee.object') as Path, depth + 1)
+  if (ROUTE_OR_SETTING.has(method) || method === 'options') return routePathOf(path.get('callee.object') as Path, depth + 1)
   // Hono's `app.route('/x', other)` and Fastify's `app.route({ … })` return the app.
   const isRoute = method === 'route' && node.arguments.length === 1 && node.arguments[0].type !== 'ObjectExpression'
   return isRoute ? (path.get('arguments.0') as Path) : undefined
@@ -281,13 +290,11 @@ function isFunction(path: Path, depth = 0): boolean | undefined {
   if (depth > 20) return undefined
   if (/^TS.*(Expression|Assertion)$/.test(node.type)) return isFunction(path.get('expression') as Path, depth + 1)
   if (/^(ArrowFunctionExpression|FunctionDeclaration|FunctionExpression)$/.test(node.type)) return true
-  if (/^(Array|Object)Expression$|Literal$/.test(node.type)) return false
+  if (/^(Array|Binary|Object)Expression$|Literal$/.test(node.type)) return false
   const binding = node.type === 'Identifier' ? scope.getBinding(node.name) : undefined
-  if (!binding?.constant) return undefined
-  const declared = binding.path as Path
-  if (declared.isFunctionDeclaration()) return true
-  const isVariable = declared.isVariableDeclarator() && declared.node.id.type === 'Identifier' && declared.node.init
-  return isVariable ? isFunction(declared.get('init') as Path, depth + 1) : undefined
+  if (binding?.constant && binding.path.isFunctionDeclaration()) return true
+  const value = onlyValueOf(binding)
+  return value && isFunction(value, depth + 1)
 }
 
 export interface MethodCall {
@@ -314,8 +321,11 @@ export function findMethodCalls(file: unknown): Map<unknown, MethodCall> {
   } as never)
   traverse(file as never, {
     'CallExpression|OptionalCallExpression'(path: Path) {
-      if (!isMember(path.node.callee)) return
-      const object = path.get('callee.object') as Path
+      let callee = path.get('callee') as Path
+      // `(app.get as any)('/x', handler)`
+      while (/^TS.*(Expression|Assertion)$/.test(callee.node.type)) callee = callee.get('expression') as Path
+      if (!isMember(callee.node)) return
+      const object = callee.get('object') as Path
       const functions = (path.get('arguments') as Path[]).map((argument) => isFunction(argument))
       calls.set(path.node, { router: routerOf(object), routePath: routePathOf(object)?.node, functions })
     },

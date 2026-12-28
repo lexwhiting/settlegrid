@@ -28,7 +28,8 @@ const REST_METHODS = new Set([
 /**
  * Extract the literal path string from a path argument node.
  * Returns null if the argument isn't a string literal (dynamic paths
- * like template strings or identifiers fall back to '/' in the caller).
+ * like template strings or identifiers fall back to '/' in the caller,
+ * except where it can't tell a path from something else).
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function extractLiteralPath(arg: any): string | null {
@@ -88,7 +89,7 @@ export const addRestTransform: Codemod = (source, ctx) => {
   // chain form from direct form and reject non-function handler args.
   // `app?.get(…)` is an OptionalCallExpression, which is a kind of CallExpression here.
   const routeCalls = root.find(j.CallExpression).filter((p) => {
-    const callee = p.node.callee
+    const callee = withoutCast(p.node.callee)
     if (!/^(Optional)?MemberExpression$/.test(callee?.type)) return false
     if (!REST_METHODS.has(methodName(callee as MemberExpression) ?? '')) return false
     const args = p.node.arguments
@@ -108,7 +109,7 @@ export const addRestTransform: Codemod = (source, ctx) => {
 
   routeCalls.forEach((p) => {
     const args = p.node.arguments
-    const callee = p.node.callee as MemberExpression
+    const callee = withoutCast(p.node.callee) as MemberExpression
     const verb = methodName(callee)
     const { router, routePath, functions = [] } = calls.get(p.node) ?? {}
     const handler = args[args.length - 1]
