@@ -25,8 +25,8 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
     try {
       return await sg.wrap(async () => {
         result = await handler(...args)
-        // Don't charge for a failed call.
-        if (result?.isError) throw failed
+        // Don't charge for a failed call, or one the client gave up on.
+        if (result?.isError || extra?.signal?.aborted) throw failed
         return result
       }, options)({}, {
         metadata: extra?._meta ?? args[0]?.params?._meta,

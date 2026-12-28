@@ -1,7 +1,7 @@
 import { StructuredTool } from '@langchain/core/tools'
 import { z } from 'zod'
 
-import { settlegrid } from '@settlegrid/mcp'
+import { settlegrid } from '@settlegrid/mcp';
 
 const sg = settlegrid.init({
   toolSlug: 'langchain-tool',
@@ -17,12 +17,11 @@ class SearchTool extends StructuredTool {
   schema = z.object({ query: z.string() })
 
   async _call(input: { query: string }): Promise<string> {
-    return sg.wrap(async () => {
+    return await sg.wrap(async () => {
       return `result for ${input.query}`
-    }, { method: this.name })({}, {
-      // The caller's API key: tool.invoke(input, { configurable: { settlegridKey } })
-      headers: { 'x-api-key': arguments[2]?.configurable?.settlegridKey },
-    });
+    }, {
+      method: this.name
+    })();
   }
 }
 

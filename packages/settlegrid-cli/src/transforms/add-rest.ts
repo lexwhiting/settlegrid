@@ -199,7 +199,7 @@ export const addRestTransform: Codemod = (source, ctx) =>
       const isSocket = router === 'fastify' && args.length > 2 && j(args[1]).find(j.Identifier, { name: 'websocket' }).length > 0
       const isHandler = functions[args.length - 1] ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
 
-      if (!router || !isHandler || isUnclear || isSocket || (args.length === 1 && !isChain)) {
+      if (!router || router === 'mcp' || !isHandler || isUnclear || isSocket || (args.length === 1 && !isChain)) {
         // On a router, `app.get('setting')` is no route, any other call can be one.
         // On something the file doesn't show, only a path with a function is
         // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.

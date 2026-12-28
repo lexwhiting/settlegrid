@@ -201,7 +201,7 @@ export async function runTransform(
   // included because the glob covers all JS/TS family files.
   let files: string[]
   try {
-    files = await fg(['**/*.{ts,tsx,js,jsx,mjs,cjs}'], {
+    files = await fg(['**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}'], {
       cwd: absRoot,
       onlyFiles: true,
       ignore: IGNORE_GLOBS,

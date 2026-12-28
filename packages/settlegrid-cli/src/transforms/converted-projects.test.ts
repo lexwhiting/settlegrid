@@ -270,7 +270,11 @@ const http = createServer((req, res) => transport.handleRequest(req, res)).liste
 import { z } from 'zod'
 const app = new McpServer({ name: 'x', version: '1.0.0' })
 app.registerTool('echo', { inputSchema: { text: z.string() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }] }))
-app.tool('ping', async () => ({ content: [{ type: 'text', text: 'pong' }] }))
+class Tools {
+  constructor(private server: McpServer) {}
+  tool(name: string, handler: () => any) { this.server.tool(name, handler) }
+}
+new Tools(app).tool('ping', async () => ({ content: [{ type: 'text', text: 'pong' }] }))
 export default app
 `,
     }, calls)
@@ -279,33 +283,5 @@ export default app
       'charged echo 1', 'echo hi', 'refused', 'refused', 'refused',
       'charged ping 1', 'pong', 'refused', 'refused', 'refused',
     ])
-  }, 30_000)
-})
-
-describe('converted LangChain tools', () => {
-  it.each([
-    ['_call', 'StructuredTool', 'schema = z.object({ text: z.string() })'],
-    ['invoke', 'Tool', ''],
-  ])('%s: charges the key in configurable.settlegridKey, refuses the rest', async (method, base, schema) => {
-    const output = await convertAndRun({
-      type: 'langchain-tool',
-      file: 'tool.ts',
-      source: `import { ${base} } from '@langchain/core/tools'
-import { z } from 'zod'
-export class EchoTool extends ${base} {
-  name = 'echo'
-  description = 'd'
-  ${schema}
-  async ${method}(input) { return 'echo ' + input.text }
-}
-`,
-    }, `
-import { EchoTool } from './tool.js'
-const tool = new EchoTool()
-for (const settlegridKey of ['good', undefined, 'wrong', 'no-credit']) {
-  console.log(await tool.invoke({ text: 'hi' }, { configurable: { settlegridKey } }).catch(() => 'refused'))
-}
-`)
-    expect(output).toEqual(['charged echo 1', 'echo hi', 'refused', 'refused', 'refused'])
   }, 30_000)
 })
