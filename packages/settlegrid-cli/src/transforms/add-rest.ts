@@ -1,3 +1,4 @@
+import jscodeshift from 'jscodeshift'
 import type { ASTPath, Collection, JSCodeshift } from 'jscodeshift'
 import { buildBilledCall, monetize } from './billing.js'
 import { looksLikeFunction } from './shared.js'
@@ -126,69 +127,92 @@ const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
 function importedFrameworks(j: JSCodeshift, root: Collection): RestFramework[] {
   const names = root.find(j.ImportDeclaration).nodes().map((node) => node.source.value)
   const requires = root.find(j.CallExpression, { callee: { name: 'require' } }).nodes()
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  names.push(...requires.map((node) => (node.arguments[0] as any)?.value))
+  names.push(...requires.map((node: AnyNode) => node.arguments[0]?.value))
   return restFrameworksOf(names.map(String))
 }
 
-/** The import, or the variable and its value, that declares `name` where `path` is. */
-function declarationOf(path: ASTPath, name: string): ASTPath | undefined {
-  let declared = path.scope?.lookup(name)?.getBindings()[name]?.[0]
-  while (declared && !/^(ImportDeclaration|VariableDeclarator)$|Function|Program/.test(declared.node.type)) {
-    declared = declared.parent
-  }
-  return declared
-}
-
-/** The framework that `node`, a router, comes from, if the file shows it. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function frameworkOf(path: ASTPath, node: any, depth = 0): RestFramework | undefined {
-  if (node?.type === 'MemberExpression') return frameworkOf(path, node.object, depth)
-  if (node?.type === 'CallExpression' || node?.type === 'NewExpression') {
-    return node.callee.name === 'require'
-      ? restFrameworksOf([String(node.arguments[0]?.value)])[0]
-      : frameworkOf(path, node.callee, depth)
+type AnyNode = any
+
+/** The innermost import, variable, function or parameter called `name` where `path` is. */
+function declarationOf(path: ASTPath, name: string): ASTPath | undefined {
+  const around: AnyNode[] = []
+  for (let p = path; p; p = p.parent) around.push(p.node)
+  let found: { declared: ASTPath; depth: number } | undefined
+  for (let declared of path.scope?.lookup(name)?.getBindings()[name] ?? []) {
+    while (!/^(Import|Variable|Function|Class)Declarat|Function|Program/.test(declared.node.type)) declared = declared.parent
+    let block = declared.node.id?.name === name ? declared.parent : declared
+    while (!/Function|Program|BlockStatement|^For/.test(block.node.type)) block = block.parent
+    const depth = around.indexOf(block.node)
+    if (depth >= 0 && depth < (found?.depth ?? Infinity)) found = { declared, depth }
   }
-  if (node?.type !== 'Identifier' || depth > 9) return undefined
-  const declared = declarationOf(path, node.name)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { type, source, init } = (declared?.node ?? {}) as any
-  if (type === 'ImportDeclaration') return restFrameworksOf([source.value])[0]
-  return declared && type === 'VariableDeclarator' ? frameworkOf(declared, init, depth + 1) : undefined
+  return found?.declared
 }
 
-const ROUTER_NAME = /express|fastify|hono|koa|router|server|^app$|App$|^instance$/i
+const ROUTER_NAME = /^(app|instance|router|server|[Ee]xpress|[Ff]astify|[Hh]ono|[Kk]oa)$|(App|Router)$/
+
+/** The package or export that creates a router: `express`, `@koa/router`, `OpenAPIHono`. */
+const CREATES_ROUTER = /(^|[/-])(default|express|fastify|hono|koa|router)$|Hono$/i
 
 /** Calls that return the router they are made on, or part of it. */
-const CHAINABLE = new Set([...REST_METHODS, 'options', 'route', 'use', 'basePath', 'withTypeProvider'])
+const CHAINABLE = new Set(['options', 'route', 'use', 'basePath', 'withTypeProvider'])
+
+/** What a package's export `name`, or its default export, creates: see `routerOf`. */
+function fromPackage(source: string, name = source): RestFramework | null | undefined {
+  const framework = restFrameworksOf([source])[0]
+  if (framework) return CREATES_ROUTER.test(name) ? framework : null
+  // `./app.js`, `~/app` and `@/app` are the project's own files.
+  return /^([.~#]|@\/)/.test(source) ? undefined : null
+}
 
 /**
- * Whether routes are registered on `node`: `app`, `this.app`, `app.route('/x')`.
- * A variable is recognised by what it is set to (`express()`, `new Hono()`) or
- * by its name, and a parameter or an import by its name. So `axios.post(url, body)`
- * and `cache.get(key, fallback)` are not routes.
+ * What `node` is, as far as the file shows it: the framework of a router, `'router'`
+ * if only a name says that it is one, `null` for anything else, and `undefined` if
+ * it can't be told. A variable is followed to what it is set to, so `const api = app`
+ * is a router and `const server = new Map()` is not. A name only counts for what is
+ * set elsewhere, such as a parameter.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isRouter(path: ASTPath, node: any): boolean {
-  if (node?.type === 'CallExpression' || node?.type === 'NewExpression') {
-    const { callee } = node
-    if (callee.type === 'Identifier' && callee.name === 'require') {
-      return Boolean(frameworkOf(path, node))
-    }
-    if (callee.type === 'MemberExpression' && CHAINABLE.has(callee.property.name)) {
-      return isRouter(path, callee.object)
-    }
-    return callee.type === 'Identifier' ? ROUTER_NAME.test(callee.name) : isRouter(path, callee)
+function routerOf(path: ASTPath, node: AnyNode, depth = 0): RestFramework | 'router' | null | undefined {
+  const byName = (name: string) => (ROUTER_NAME.test(name) ? 'router' : undefined)
+  if (depth > 50) return undefined
+  // `express() as Express`, `await Fastify()`
+  if (/^(TS.*(Expression|Assertion)|AwaitExpression)$/.test(node?.type)) {
+    return routerOf(path, node.expression ?? node.argument, depth + 1)
   }
-  if (node?.type === 'MemberExpression') return ROUTER_NAME.test(node.property.name ?? '')
-  if (node?.type !== 'Identifier') return false
-  if (ROUTER_NAME.test(node.name)) return true
+  if (node?.type === 'CallExpression' || node?.type === 'NewExpression') {
+    const { callee, arguments: args } = node
+    if (callee.name === 'require') return fromPackage(String(args[0]?.value))
+    if (callee.type !== 'MemberExpression') return routerOf(path, callee, depth + 1)
+    // `app.get('/x', handler)` returns the router, `app.get('setting')` does not.
+    const method = callee.property.name
+    const isRoute = REST_METHODS.has(method) && (args.length > 1 || findRouteCallInChain(callee.object))
+    if (!isRoute && !CHAINABLE.has(method) && !CREATES_ROUTER.test(method)) return byName(method) ?? null
+    return routerOf(path, callee.object, depth + 1)
+  }
+  if (node?.type === 'MemberExpression') return byName(node.property.name)
+  if (node?.type !== 'Identifier') return /^(Conditional|Logical)/.test(node?.type) ? undefined : null
+
   const declared = declarationOf(path, node.name)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const init = (declared?.node as any)?.init
-  return (
-    (init?.type === 'CallExpression' || init?.type === 'NewExpression') && isRouter(declared!, init)
-  )
+  // Not declared: a global, such as `Map`.
+  if (!declared) return byName(node.name) ?? null
+  const { type, source, specifiers, id, init }: AnyNode = declared.node
+  if (type === 'ImportDeclaration') {
+    const { imported } = specifiers.find((specifier: AnyNode) => specifier.local?.name === node.name) ?? {}
+    const created = fromPackage(source.value, imported?.name)
+    // `import { app } from '@acme/web'` can still be a router, `const server = axios` is not.
+    return created || byName(node.name) || (depth > 0 ? created : undefined)
+  }
+  if (type === 'VariableDeclarator' && id.type === 'Identifier') {
+    const left = { type: 'Identifier' as const, name: node.name }
+    const value = init ?? jscodeshift(declared.scope.path).find(jscodeshift.AssignmentExpression, { left }).nodes()[0]?.right
+    const router = value && routerOf(declared, value, depth + 1)
+    if (router !== undefined) return router
+  } else if (type === 'VariableDeclarator' && init?.callee?.name === 'require') {
+    // `const { Router } = require('express')`
+    const key = id.properties?.find((property: AnyNode) => property.value?.name === node.name)?.key?.name
+    return fromPackage(String(init.arguments[0]?.value), key) || byName(node.name)
+  }
+  return byName(node.name)
 }
 
 /**
@@ -261,7 +285,8 @@ export const addRestTransform: Codemod = (source, ctx) =>
       if (callee.type !== 'MemberExpression' || callee.property.type !== 'Identifier') return
       const verb = callee.property.name
       if (!REST_METHODS.has(verb) || args.length < 1) return
-      if (!isRouter(p, callee.object)) return
+      const router = routerOf(p, callee.object)
+      if (!router) return
 
       // Chain form — must have a `.route(…)` ancestor, otherwise this call is
       // almost certainly not a route registration (`app.get('trust proxy')`).
@@ -273,7 +298,7 @@ export const addRestTransform: Codemod = (source, ctx) =>
 
       const handler = args[args.length - 1]
       if (!looksLikeFunction(handler)) return
-      const framework = frameworkOf(p, callee.object) ?? (known.length === 1 ? known[0] : undefined)
+      const framework = router !== 'router' ? router : known.length === 1 ? known[0] : undefined
       if (!framework) {
         // Each framework calls its handlers in its own way, so a guess could break the route.
         throw new Error(`can't tell which framework the route ${verb}:${path} belongs to`)

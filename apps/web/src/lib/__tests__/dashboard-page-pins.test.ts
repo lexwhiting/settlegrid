@@ -21,6 +21,15 @@ describe('dashboard pages (source pins)', () => {
     expect(page).not.toContain("const takeRate = 'Progressive'")
   })
 
+  it('uses one minimum-payout range for the Settings check, field and text', () => {
+    const page = read('settings/page.tsx')
+    expect(page).not.toContain('between $10 and $500')
+    expect(page).toContain('payoutMinimumToCents(payoutMinimumDollars)')
+    expect(page).toContain('min={PAYOUT_MINIMUM_DOLLARS.min}')
+    expect(page).toContain('max={PAYOUT_MINIMUM_DOLLARS.max}')
+    expect(page).toContain('Adjustable from ${PAYOUT_MINIMUM_DOLLARS.min} to ${PAYOUT_MINIMUM_DOLLARS.max}.')
+  })
+
   it('hides the status toggle for deleted tools and names the https:// rule on both URL fields', () => {
     const page = read('tools/page.tsx')
     expect(page).toMatch(/tool\.status !== 'deleted' && \(\s*<Button[\s\S]{0,200}onToggleStatus/)

@@ -304,32 +304,42 @@ app.listen(3000)
     expect(wrapCount).toBe(1)
   })
 
-  it('add-rest: leaves calls on other objects, settings and OPTIONS routes alone', () => {
-    const others = `import axios from 'axios'
-import express from 'express'
-const app = express()
-const cache = new Map()
-axios.post('/upstream', body)
-cache.get('key', fallback)
-app.locals.cache.get('key', fallback)
-app.options('/things', cors)
-app.get('trust proxy')
-`
-    const context = { filename: 'app.ts', toolSlug: 'x' }
-    expect(addRestTransform(others, context)).toBe(others)
+  /** How often `source` has a route after `ROUTE` is replaced and a second, certain route is added. */
+  const routesIn = (source: string) => {
+    const before = `import express from 'express'\n${source.replace('ROUTE', "get('/things', handler)")}\nexpress().get('/ok', handler)`
+    return addRestTransform(before, { filename: 'app.ts', toolSlug: 'x' }).match(/billed\w*\(handler, \{/g)
+  }
 
-    const after = addRestTransform(others + "app.get('/things', handler)\n", context)
-    expect(after.match(/, billed\(/g)).toHaveLength(1)
-    expect(after).toContain("app.get('/things', billed(handler, {")
-  })
+  it.each([
+    'const v1 = new express.Router(); v1.ROUTE',
+    "const { Router } = require('express'); const v1 = Router(); v1.ROUTE",
+    "import { Hono as Web } from 'hono'; const v1 = new Web().basePath('/v1'); v1.ROUTE",
+    "import Fastify from 'fastify'; const v1 = (await Fastify()).withTypeProvider(); v1.ROUTE",
+    'let v1; v1 = express() as Express; v1.ROUTE',
+    'const app = express(); const api = app; const v1 = api; v1.ROUTE',
+    "const v1 = express().get('/a', middleware, last); v1.ROUTE",
+    'const v1 = new Map(); if (on) { const v1 = express(); v1.ROUTE }',
+    "import { app } from './app.js'; app.ROUTE",
+    'function make() {} const app = make(); app.ROUTE',
+    'export default (router) => router.ROUTE',
+  ])('add-rest: finds the router in %j', (source) => expect(routesIn(source)).toHaveLength(2))
 
-  it('add-rest: finds routers by what they are set to', () => {
-    const context: CodemodContext = { filename: 'app.js', toolSlug: 'x', frameworks: ['express'] }
-    for (const router of ["require('express')()", 'express.Router()', 'new Hono()', 'Fastify().withTypeProvider()']) {
-      const after = addRestTransform(`const v1 = ${router}\nv1.get('/things', handler)\n`, context)
-      expect(after).toContain("v1.get('/things', billed(handler, {")
-    }
-  })
+  it.each([
+    "import axios from 'axios'; axios.ROUTE",
+    'const app = express(); app.locals.cache.ROUTE',
+    "const app = express(); app.options('/things', handler); app.get('trust proxy')",
+    'const serverCache = { get: (key, fallback) => fallback() }; serverCache.ROUTE',
+    'const app = { get: (key, fallback) => fallback() }; app.ROUTE',
+    "import axios from 'axios'; const instance = axios.create(); instance.ROUTE",
+    "import axios from 'axios'; const server = axios; server.ROUTE",
+    'const cache = new Map(); const app = cache; app.ROUTE',
+    "const app = express(); const cache = app.get('cache'); cache.ROUTE",
+    "const app = express(); const server = app.get('server'); server.ROUTE",
+    'const app = express(); if (on) { const app = new Map(); app.ROUTE }',
+    'const v1 = express(); export default (v1) => v1.ROUTE',
+    'const v1 = express.json(); v1.ROUTE',
+    'const a = b; const b = a; a.ROUTE',
+  ])('add-rest: finds no router in %j', (source) => expect(routesIn(source)).toHaveLength(1))
 
   it('stops instead of declaring a name the file already uses', () => {
     const before = "const sg = 1\napp.get('/things', handler)\n"

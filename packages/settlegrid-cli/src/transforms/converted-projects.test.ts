@@ -168,10 +168,12 @@ export const request = (path, init) => app.request(path, init)
   // Koa is not installed in this repo: this calls the handler the way @koa/router does.
   it('koa: charges an answered call, refuses one without a valid key', async () => {
     const source = `const routes = {}
-const router = { get: (path, handler) => { routes[path.replace(':id', '7')] = handler } }
-router.get('/items/:id', async (ctx) => { ctx.body = { id: ctx.params.id } })
-router.get('/throws', async () => { throw new Error('broken') })
-router.get('/passed-on', (ctx, next) => next())
+const register = (router) => {
+  router.get('/items/:id', async (ctx) => { ctx.body = { id: ctx.params.id } })
+  router.get('/throws', async () => { throw new Error('broken') })
+  router.get('/passed-on', (ctx, next) => next())
+}
+register({ get: (path, handler) => { routes[path.replace(':id', '7')] = handler } })
 export const request = async (path, { headers }) => {
   const ctx = { status: 200, params: { id: '7' }, headers }
   await routes[path](ctx, async () => { ctx.body = 'passed on' }).catch(() => { ctx.status = 500 })
