@@ -1,5 +1,6 @@
+import type { MemberExpression } from 'jscodeshift'
 import { buildBilledCall, monetize } from './billing.js'
-import { findRouters, type RestFramework } from './routers.js'
+import { findMethodCalls, type RestFramework } from './routers.js'
 import { looksLikeFunction } from './shared.js'
 import type { Codemod } from './runner.js'
 
@@ -139,11 +140,12 @@ function extractLiteralPath(arg: any): string | null {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function findRouteCallInChain(calleeObject: any): any {
   let node = calleeObject
-  while (node && node.type === 'CallExpression') {
+  const isMember = (callee: { type: string }) => /^(Optional)?MemberExpression$/.test(callee.type)
+  while (node && /^(Optional)?CallExpression$/.test(node.type)) {
     const cal = node.callee
     if (
       cal &&
-      cal.type === 'MemberExpression' &&
+      isMember(cal) &&
       cal.property &&
       cal.property.type === 'Identifier' &&
       cal.property.name === 'route'
@@ -151,7 +153,7 @@ function findRouteCallInChain(calleeObject: any): any {
       return node
     }
     // Keep walking up the chain.
-    if (cal && cal.type === 'MemberExpression') {
+    if (cal && isMember(cal)) {
       node = cal.object
     } else {
       break
@@ -160,58 +162,90 @@ function findRouteCallInChain(calleeObject: any): any {
   return null
 }
 
+/** `get` in `app.get(…)` or `app['get'](…)`. */
+function methodName({ property, computed }: MemberExpression): string | undefined {
+  if (property.type === 'StringLiteral') return property.value
+  return property.type === 'Identifier' && !computed ? property.name : undefined
+}
+
+/** `handler` in `handler as RequestHandler`. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function withoutCast(node: any): any {
+  return /^TS.*(Expression|Assertion)$/.test(node?.type) ? withoutCast(node.expression) : node
+}
+
 /**
  * Transform a REST-framework file (express/hono/fastify/koa) by replacing
  * every route handler with `billed(handler, { method: '<verb>:<path>' })`.
  *
  * Supports both route-registration forms:
  *   - Direct: `app.get('/x', handler)` (two+ args, path first)
- *   - Chain:  `app.route('/x').get(handler)` (one arg, path walked
- *             up from the enclosing `.route()` call)
+ *   - Chain:  `app.route('/x').get(handler)` (Express: path walked up
+ *             from the enclosing `.route()` call)
  *
  * Only wraps when the file shows that the call is made on a web router (see
- * `findRouters`) and the handler position holds something that plausibly
+ * `findMethodCalls`) and the handler position holds something that plausibly
  * evaluates to a function, so `cache.get(key, fallback)` / `list.get(idx)` /
  * `app.get('/health')` (no handler) are NOT misidentified as routes. A call that
- * looks like a route on something the file doesn't show is reported, not wrapped.
+ * looks like a route on something the file doesn't show is reported, not wrapped,
+ * and so is a route whose handler can't be told.
  * Files with no route registrations are returned unchanged.
  */
 export const addRestTransform: Codemod = (source, ctx) =>
   monetize(source, ctx, (j, root) => {
-    const routers = findRouters(root.get().node)
-    const unconfirmed: string[] = []
+    const calls = findMethodCalls(root.get().node)
+    const notConverted: string[] = []
     const routes: Array<{ framework: RestFramework; bill: (helper: string) => void }> = []
     root.find(j.CallExpression).forEach((p) => {
-      const { callee, arguments: args } = p.node
-      if (callee.type !== 'MemberExpression' || callee.property.type !== 'Identifier') return
-      const verb = callee.property.name
-      if (!REST_METHODS.has(verb) || args.length < 1) return
-
-      // Chain form — must have a `.route(…)` ancestor, otherwise this call is
-      // almost certainly not a route registration (`app.get('trust proxy')`).
-      // Direct form: `app.<verb>('/x', ..., handler)`. Path is arg[0], handler is
-      // the last arg (anything in between is middleware).
-      const routeCall = args.length === 1 ? findRouteCallInChain(callee.object) : p.node
-      if (!routeCall) return
-      const path = extractLiteralPath(routeCall.arguments?.[0])
-
+      const args = p.node.arguments
+      // `app?.get(…)` is an OptionalCallExpression, which is a kind of CallExpression here.
+      if (args.length < 1 || !/^(Optional)?MemberExpression$/.test(p.node.callee.type)) return
+      const callee = p.node.callee as MemberExpression
+      const verb = methodName(callee)
+      if (!REST_METHODS.has(verb ?? '')) return
+      const { router, handler: isFunction } = calls.get(p.node) ?? {}
       const handler = args[args.length - 1]
-      if (!looksLikeFunction(handler)) return
-      const framework = routers.get(p.node)
-      if (!framework) {
+
+      // Chain form: `app.route('/x').get(..., handler)`, as in Express. Direct
+      // form: `app.<verb>('/x', ..., handler)`. In both, the handler is the last
+      // arg, and anything between it and the path is middleware or options.
+      const inChain = !router || router === 'express' ? findRouteCallInChain(callee.object) : null
+      // Hono's `app.route('/x', other)` and Fastify's `app.route({ … })` return the app.
+      const isChain = inChain?.arguments.length === 1 && inChain.arguments[0].type !== 'ObjectExpression'
+      let literalPath = extractLiteralPath(isChain ? inChain.arguments[0] : args[0])
+      if (!isChain && args.length > 2 && !literalPath?.startsWith('/')) {
+        // Koa: `router.get('name', '/x', handler)`
+        const second = extractLiteralPath(args[1])
+        if (router === 'koa' || second?.startsWith('/')) literalPath = second
+      }
+
+      // An object or a string in the handler's place is not a handler. Fastify's
+      // `app.get('/x', options)` has the handler inside `options`, so there a
+      // second arg from elsewhere, which can be either, is not enough.
+      const canBeOptions = router === 'fastify' && args.length === 2
+      const isHandler = isFunction ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
+
+      if (!router || !isHandler || (args.length === 1 && !isChain)) {
+        // On a router, `app.get('setting')` is no route, any other call can be one.
+        // On something the file doesn't show, only a path with a function is
+        // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
+        const looksLikeRoute = router
+          ? args.length > 1 || isChain || isHandler
+          : router === undefined && isHandler && literalPath?.startsWith('/') && (args.length > 1 || isChain)
         // `monetize` parses the file without its `#!` line.
         const line = (p.node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0)
-        if (framework === undefined && path?.startsWith('/')) unconfirmed.push(`${verb} ${path} (line ${line})`)
+        if (looksLikeRoute) notConverted.push(`${verb} ${literalPath ?? '(path not found)'} (line ${line})`)
         return
       }
+
       routes.push({
-        framework,
-        bill: (helper) => (args[args.length - 1] = buildBilledCall(j, handler, `${verb}:${path ?? '/'}`, helper)),
+        framework: router,
+        bill: (helper) => (args[args.length - 1] = buildBilledCall(j, handler, `${verb}:${literalPath ?? '/'}`, helper)),
       })
     })
 
-    if (unconfirmed.length > 0) {
-      ctx.onSkip?.(`can't confirm that these are routes, so they are not converted: ${unconfirmed.join(', ')}`)
+    if (notConverted.length > 0) {
+      ctx.onSkip?.(`these look like routes but are not converted: ${notConverted.join(', ')}`)
     }
 
     const used = [...new Set(routes.map((route) => route.framework))]

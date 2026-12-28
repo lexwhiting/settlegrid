@@ -404,7 +404,7 @@ app.listen(3000)
       // The file doesn't show what `app` is.
       expect(result.changedFiles.map((file) => file.path)).toEqual(['server.ts'])
       expect(result.skipped).toEqual([
-        { path: 'plugin.js', reason: "can't confirm that these are routes, so they are not converted: get /y (line 2)" },
+        { path: 'plugin.js', reason: 'these look like routes but are not converted: get /y (line 2)' },
       ])
     })
   })

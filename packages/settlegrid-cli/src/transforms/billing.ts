@@ -82,7 +82,7 @@ export function monetize(
 
 /**
  * Add the SDK import, `const sg = settlegrid.init(…)` and the helpers to the top
- * level of the file, right after its imports. There they are in reach of every
+ * level of the file, right after the imports at the top. There they are in reach of every
  * handler, including one registered inside a function.
  */
 function addBilling(
@@ -105,15 +105,15 @@ function addBilling(
   const added = [...parse(sdkImport), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
 
   const body = root.get().node.program.body
-  let index = 0
+  // Only the ones at the top: a later import can follow a route.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  body.forEach((statement: any, i: number) => {
-    const isImport = commonJs
-      ? statement.type === 'VariableDeclaration' &&
-        j(statement).find(j.CallExpression, { callee: { name: 'require' } }).length > 0
-      : statement.type === 'ImportDeclaration'
-    if (isImport) index = i + 1
-  })
+  const firstOther = body.findIndex((statement: any) =>
+    commonJs
+      ? statement.type !== 'VariableDeclaration' ||
+        j(statement).find(j.CallExpression, { callee: { name: 'require' } }).length === 0
+      : statement.type !== 'ImportDeclaration',
+  )
+  const index = firstOther < 0 ? body.length : firstOther
   if (index === 0 && body.length > 0) {
     // Keep a leading comment, such as a licence, at the top.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
