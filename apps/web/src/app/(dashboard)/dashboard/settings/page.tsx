@@ -31,6 +31,7 @@ import {
 } from '@/lib/notification-events'
 import { getProgressiveTakeDescription, TAKE_RATE_BRACKETS } from '@/lib/pricing'
 import { takeRateSummary } from '@/lib/dashboard-summaries'
+import { PAYOUT_MINIMUM_DOLLARS, payoutMinimumToCents } from '@/lib/payout-minimum'
 import { getEffectiveTier } from '@/lib/tier-config'
 import {
   LOG_RETENTION_OPTIONS,
@@ -660,9 +661,9 @@ export default function SettingsPage() {
   }, [profileName, profileSlug, profileBio, publicProfile, profile?.slug, toast])
 
   const savePayoutSettings = useCallback(async () => {
-    const dollars = parseFloat(payoutMinimumDollars)
-    if (isNaN(dollars) || dollars < 10 || dollars > 500) {
-      toast('Minimum payout must be between $10 and $500', 'error')
+    const payoutMinimumCents = payoutMinimumToCents(payoutMinimumDollars)
+    if (payoutMinimumCents === null) {
+      toast(`Minimum payout must be between $${PAYOUT_MINIMUM_DOLLARS.min} and $${PAYOUT_MINIMUM_DOLLARS.max}`, 'error')
       return
     }
     setSavingPayouts(true)
@@ -672,7 +673,7 @@ export default function SettingsPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           payoutSchedule,
-          payoutMinimumCents: Math.round(dollars * 100),
+          payoutMinimumCents,
         }),
       })
       if (!res.ok) {
@@ -683,7 +684,7 @@ export default function SettingsPage() {
       setProfile((prev) => prev ? {
         ...prev,
         payoutSchedule,
-        payoutMinimumCents: Math.round(dollars * 100),
+        payoutMinimumCents,
       } : prev)
       toast('Payout settings saved', 'success')
     } catch {
@@ -1472,8 +1473,8 @@ export default function SettingsPage() {
                     <Input
                       id="payout-minimum"
                       type="number"
-                      min={1}
-                      max={500}
+                      min={PAYOUT_MINIMUM_DOLLARS.min}
+                      max={PAYOUT_MINIMUM_DOLLARS.max}
                       step={1}
                       value={payoutMinimumDollars}
                       onChange={(e) => setPayoutMinimumDollars(e.target.value)}
@@ -1490,7 +1491,7 @@ export default function SettingsPage() {
                     >
                       Stripe Connect pricing
                     </a>
-                    . Adjustable from $1 to $500.
+                    . Adjustable from ${PAYOUT_MINIMUM_DOLLARS.min} to ${PAYOUT_MINIMUM_DOLLARS.max}.
                   </p>
                 </div>
 
