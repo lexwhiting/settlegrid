@@ -97,7 +97,7 @@ $ settlegrid add --path ./fixtures/mcp-sample --dry-run
 │  changed files:
 │                   - src/index.ts
 │  skipped files:  (none)
-│  deps to add:   @settlegrid/mcp@^0.4.0
+│  deps to add:   @settlegrid/mcp@^0.5.0
 │  env required:  SETTLEGRID_API_KEY
 │
 ◇  preview: src/index.ts
@@ -121,7 +121,7 @@ With `--json`, the same run emits a single line to stdout for scripting:
 
 ```
 $ settlegrid add --path ./fixtures/mcp-sample --dry-run --json
-{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.4.0"},"envVarsRequired":["SETTLEGRID_API_KEY"]},"pr":null,"patchFile":null,"error":null}
+{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.5.0"},"envVarsRequired":["SETTLEGRID_API_KEY"]},"pr":null,"patchFile":null,"error":null}
 ```
 
 `detect` and `transform` match the shapes returned by `detectRepoType()`
