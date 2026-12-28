@@ -3,8 +3,9 @@
  * `app.get('/x', handler)` only if the file shows that `app` is one: a guess
  * would break code that happens to look the same (`cache.get(key, fallback)`).
  *
- * Babel's own scope analysis says which declaration a name belongs to, and
- * where else it is assigned.
+ * The rules are simple on purpose. A variable is a router if every value it is
+ * ever given is one; which of them it has at the call is not worked out. What
+ * they don't cover is "not shown", which `add-rest` reports to the developer.
  */
 import babelTraverse, { type Binding, type NodePath } from '@babel/traverse'
 
@@ -13,17 +14,30 @@ const traverse = (babelTraverse as unknown as { default?: typeof babelTraverse }
 
 export type RestFramework = 'express' | 'fastify' | 'hono' | 'koa'
 
-/** The framework of a router, `null` for something else, `undefined` if the file doesn't show it. */
+/** The framework of a router, `null` for what is certainly not one, `undefined` if the file doesn't show it. */
 export type RouterStatus = RestFramework | null | undefined
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Path = NodePath<any>
 
-/** What a framework's package exports that creates a router, and the types of routers. */
-const CREATORS = /^(express|[Ff]astify|Router|\w*Hono)$/
-const TYPES = /^(Express|Application|I?Router|FastifyInstance|\w*Hono)$/
-/** The packages whose default export creates one: `express`, `@koa/router`. */
-const CREATOR_PACKAGE = /(^|[/-])(express|fastify|hono|koa|router)$/
+/** The exports of each package that create a router, and those that are the type of one. */
+const PACKAGES: Record<string, { framework: RestFramework; creators: string[]; types: string[] }> = {
+  express: { framework: 'express', creators: ['default', 'Router'], types: ['Application', 'Express', 'IRouter', 'Router'] },
+  'express-promise-router': { framework: 'express', creators: ['default'], types: [] },
+  fastify: { framework: 'fastify', creators: ['default', 'fastify'], types: ['FastifyInstance'] },
+  hono: { framework: 'hono', creators: ['Hono'], types: ['Hono'] },
+  'hono/quick': { framework: 'hono', creators: ['Hono'], types: ['Hono'] },
+  'hono/tiny': { framework: 'hono', creators: ['Hono'], types: ['Hono'] },
+  '@hono/zod-openapi': { framework: 'hono', creators: ['OpenAPIHono'], types: ['OpenAPIHono'] },
+  '@koa/router': { framework: 'koa', creators: ['default', 'Router'], types: ['default', 'Router'] },
+  'koa-router': { framework: 'koa', creators: ['default'], types: ['default'] },
+}
+
+/** Packages that call routes instead of serving them: `axios.post('/x', body)`. */
+const HTTP_CLIENTS = new Set(['axios', 'got', 'ky', 'superagent', 'supertest'])
+
+/** JavaScript's own classes with a `get` or `delete` method. */
+const COLLECTIONS = new Set(['FormData', 'Headers', 'Map', 'URLSearchParams', 'WeakMap'])
 
 /** Methods that return the router they are called on, or a part of it. */
 const RETURNS_ROUTER = new Set([
@@ -33,10 +47,8 @@ const RETURNS_ROUTER = new Set([
 /** These do too, except with one argument: `app.get('setting')` returns the setting. */
 const ROUTE_OR_SETTING = new Set(['all', 'delete', 'get', 'head', 'patch', 'post', 'put', 'set'])
 
-/** What an undeclared name is: JavaScript's own `Map`, or something the file doesn't show. */
-function undeclared(name: string): RouterStatus {
-  return name in globalThis ? null : undefined
-}
+/** `a.name` or `a?.name`. */
+const isMember = (node: { type: string }) => /^(Optional)?MemberExpression$/.test(node.type)
 
 /** The one status that all of `statuses` agree on. */
 function agreed(statuses: RouterStatus[]): RouterStatus {
@@ -56,174 +68,149 @@ function keyName(node: any): string | undefined {
   return node.computed ? undefined : key.name
 }
 
-/** What an export of a package is. `name` is `default` for the default export, `*` for all of them. */
-function exported(source: string, name: string | undefined, names: RegExp): RouterStatus {
-  const framework = (['express', 'fastify', 'hono', 'koa'] as const).find((candidate) =>
-    new RegExp(`^@?${candidate}(?:$|[/-])`).test(source),
-  )
-  if (framework && (name === 'default' || name === '*' ? CREATOR_PACKAGE.test(source) : names.test(name ?? ''))) return framework
-  if (name === '*') return undefined
-  // `./app.js`, `~/app` and `@/app` are the project's own files.
-  return /^([.~#]|@\/)/.test(source) ? undefined : null
-}
+type Export = { source: string; name: string }
 
-/** The package in `require('package')`. */
-function required(path: Path): string | undefined {
-  const { type, callee, arguments: args } = path.node ?? {}
-  if (type !== 'CallExpression' || callee.name !== 'require' || path.scope.getBinding('require')) return undefined
-  return args[0]?.type === 'StringLiteral' ? args[0].value : undefined
-}
-
-/** Babel marks `import type` as `unknown`, so `binding.kind` can't be used. */
-const isImport = (binding: Binding) => /Import/.test(binding.path.node.type)
-
-function importedAs(binding: Binding, names: RegExp): RouterStatus {
-  const { node, parent } = binding.path as Path
-  // `import express = require('express')`
-  if (node.type === 'TSImportEqualsDeclaration') return exported(node.moduleReference.expression?.value ?? '.', 'default', names)
-  const named = node.type === 'ImportSpecifier' ? (node.imported.name ?? node.imported.value) : 'default'
-  const name = node.type === 'ImportNamespaceSpecifier' ? '*' : named
-  return exported((parent as { source: { value: string } }).source.value, name, names)
-}
-
-/** Whether `path`, an expression, is a function or class that creates routers: `express`, `express.Router`. */
-function creatorOf(path: Path, depth = 0): RouterStatus {
+/**
+ * The package export that `path`, an identifier, member or `require()`, stands
+ * for. `require('x')` and `import * as x` count as the default export of `x`,
+ * and `x.Router` as its export `Router`.
+ */
+function exportOf(path: Path, depth = 0): Export | undefined {
   const { node, scope } = path
   if (depth > 20) return undefined
-  const source = required(path)
-  if (source !== undefined) return exported(source, 'default', CREATORS)
-  if (node.type === 'MemberExpression') {
-    const owner = creatorOf(path.get('object') as Path, depth + 1)
-    return owner && !/^default$|^express$|^[Ff]astify$|^Router$|Hono$/.test(keyName(node) ?? '') ? null : owner
+  if (node.type === 'CallExpression') {
+    const [source] = node.arguments
+    const isRequire = node.callee.name === 'require' && !scope.getBinding('require')
+    return isRequire && source?.type === 'StringLiteral' ? { source: source.value, name: 'default' } : undefined
   }
-  if (node.type !== 'Identifier') return undefined
-  const binding = scope.getBinding(node.name)
-  if (!binding) return undeclared(node.name)
-  if (isImport(binding)) return importedAs(binding, CREATORS)
-  if (!binding.path.isVariableDeclarator() || !binding.constant) return undefined
-  const { id, init } = binding.path.node
-  if (!init) return undefined
-  const value = binding.path.get('init') as Path
-  if (id.type === 'Identifier') return creatorOf(value, depth + 1)
-  if (id.type !== 'ObjectPattern') return undefined
-  // `const { Router } = require('express')`, or `= express`
-  const property = id.properties.find((p) => p.type === 'ObjectProperty' && p.value === binding.identifier)
-  const from = required(value)
-  const name = property && keyName(property)
-  if (from !== undefined) return exported(from, name, CREATORS)
-  return CREATORS.test(name ?? '') ? creatorOf(value, depth + 1) : undefined
+  if (node.type === 'MemberExpression' || node.type === 'TSQualifiedName') {
+    const owner = exportOf(path.get(node.type === 'MemberExpression' ? 'object' : 'left') as Path, depth + 1)
+    const name = node.type === 'MemberExpression' ? keyName(node) : node.right.name
+    return owner?.name === 'default' && name ? { source: owner.source, name } : undefined
+  }
+  const binding = node.type === 'Identifier' ? scope.getBinding(node.name) : undefined
+  if (!binding) return undefined
+  const { node: declared } = binding.path as Path
+  const from = (binding.path.parent as { source?: { value: string } }).source?.value ?? ''
+  switch (declared.type) {
+    case 'ImportSpecifier':
+      return { source: from, name: declared.imported.name ?? declared.imported.value }
+    case 'ImportDefaultSpecifier':
+    case 'ImportNamespaceSpecifier':
+      return { source: from, name: 'default' }
+    case 'TSImportEqualsDeclaration': {
+      // `import express = require('express')`
+      const source = declared.moduleReference.expression?.value
+      return source && { source, name: 'default' }
+    }
+    case 'VariableDeclarator': {
+      if (!declared.init || !binding.constant) return undefined
+      const value = exportOf(binding.path.get('init') as Path, depth + 1)
+      if (declared.id.type === 'Identifier') return value
+      // `const { Router } = require('express')`
+      const property = declared.id.properties?.find((p: { value?: unknown }) => p.value === binding.identifier)
+      const name = property && keyName(property)
+      return value?.name === 'default' && name ? { source: value.source, name } : undefined
+    }
+  }
+  return undefined
 }
 
-type Annotation = { typeAnnotation?: unknown } | null | undefined
+/** Types that the file declares itself. Babel doesn't track them, so one can hide an import. */
+let localTypes = new Set<string>()
 
 /** What a type annotation says: `Express`, `express.Router`, `FastifyInstance`. */
-function typeStatus(path: Path, annotation: Annotation): RouterStatus {
-  const type = annotation?.typeAnnotation as { type: string; typeName: { type: string; name: string; left: { name: string }; right: { name: string } } }
-  if (type?.type !== 'TSTypeReference') return undefined
-  const { left, right, name } = type.typeName
-  const binding = path.scope.getBinding(left?.name ?? name)
-  if (!binding) return undeclared(left?.name ?? name)
-  if (!isImport(binding)) return undefined
-  const owner = importedAs(binding, TYPES)
-  return owner && right && !TYPES.test(right.name) ? null : owner
+function typeStatus(path: Path): RouterStatus {
+  const type = path.node?.typeAnnotation?.typeAnnotation ?? path.node?.typeAnnotation
+  if (type?.type !== 'TSTypeReference' || localTypes.has(type.typeName.left?.name ?? type.typeName.name)) return undefined
+  const at = (path.node.typeAnnotation === type ? 'typeAnnotation' : 'typeAnnotation.typeAnnotation') + '.typeName'
+  const found = exportOf(path.get(at) as Path)
+  const known = found && Object.hasOwn(PACKAGES, found.source) ? PACKAGES[found.source] : undefined
+  return known?.types.includes(found?.name ?? '') ? known.framework : undefined
 }
 
-/** A place where a variable gets a value; `status` says what it is. */
-type Write = { path: Path; status: () => RouterStatus }
+/** What calling `callee`, or using it with `new`, creates. */
+function createdBy(callee: Path): RouterStatus {
+  const { node, scope, parent } = callee
+  if (parent.type === 'NewExpression' && COLLECTIONS.has(node.name) && !scope.getBinding(node.name)) return null
+  const found = exportOf(callee)
+  if (!found) return undefined
+  if (HTTP_CLIENTS.has(found.source)) return null
+  const known = Object.hasOwn(PACKAGES, found.source) ? PACKAGES[found.source] : undefined
+  return known?.creators.includes(found.name) ? known.framework : undefined
+}
 
-function writesOf(binding: Binding): Write[] {
-  return [binding.path as Path, ...(binding.constantViolations as Path[])].flatMap((path): Write[] => {
-    const { node } = path
-    if (binding.kind === 'param' && path === binding.path) return [{ path, status: () => parameterStatus(path) }]
+/** `app.register(async (instance) => …)`: Fastify passes the plugin a router. */
+function isFastifyInstance(parameter: Path): boolean {
+  const plugin = parameter.parentPath as Path
+  const call = plugin.parentPath as Path
+  // `({ redis }) => …` takes something out of the instance.
+  if (parameter.node.type !== 'Identifier') return false
+  if (parameter.listKey !== 'params' || parameter.key !== 0 || plugin.listKey !== 'arguments' || plugin.key !== 0) return false
+  const callee = call.get('callee') as Path
+  return callee.isMemberExpression() && keyName(callee.node) === 'register' && routerOf(callee.get('object') as Path) === 'fastify'
+}
+
+/** A variable or parameter: what all the values it is ever given agree on. */
+function variableStatus(path: Path, binding: Binding): RouterStatus {
+  const found = exportOf(path)
+  if (found) return HTTP_CLIENTS.has(found.source) ? null : undefined
+  const declared = binding.path as Path
+  const name = declared.isVariableDeclarator() ? (declared.get('id') as Path) : declared
+  // In `{ redis }: FastifyInstance`, the type is not that of `redis`.
+  const typed = name.isIdentifier() ? typeStatus(name) : undefined
+  const writes = [declared, ...(binding.constantViolations as Path[])].flatMap((write): RouterStatus[] => {
+    const { node } = write
     if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier') {
-      const typed = typeStatus(path, node.id.typeAnnotation)
-      if (node.init) return [{ path, status: () => orType(routerOf(path.get('init') as Path), typed) }]
-      // `let app` has no value yet.
-      if (!path.parentPath?.parentPath?.isForXStatement()) return []
+      if (node.init) return [routerOf(write.get('init') as Path)]
+      // `let app` gives it no value, `for (const app of apps)` does.
+      return write.parentPath?.parentPath?.isForXStatement() ? [undefined] : []
     }
     if (node.type === 'AssignmentExpression' && node.left.type === 'Identifier' && /^(=|\|\|=|\?\?=)$/.test(node.operator)) {
-      return [{ path, status: () => routerOf(path.get('right') as Path) }]
+      return [routerOf(write.get('right') as Path)]
     }
-    return [{ path, status: () => undefined }]
+    return [isFastifyInstance(write) ? 'fastify' : undefined]
   })
+  return agreed(writes.length > 0 ? writes.map((status) => orType(status, typed)) : [typed])
 }
 
-/** The writes whose value can be in the variable at `use`. */
-function reaching(writes: Write[], use: Path): Write[] {
-  const inside = use.getFunctionParent()
-  // A function can run at any time after it is created.
-  if (writes.some(({ path }) => path.getFunctionParent() !== inside && path.listKey !== 'params')) return writes
-  const at = use.node.start
-  const after = writes.filter(({ path }) => path.node.end > at)
-  if (use.findParent((p) => p.isLoop() && after.some(({ path }) => path === p || path.isDescendant(p)))) return writes
-  const before = writes.filter((write) => !after.includes(write)).sort((a, b) => b.path.node.start - a.path.node.start)
-  // Nothing from before a write that always runs is left.
-  const last = before.findIndex(({ path }) => {
-    if (path.listKey === 'params') return true
-    const statement = path.parentPath as Path
-    const conditional = path.isAssignmentExpression() && path.node.operator !== '='
-    return !conditional && statement.isStatement() && statement.inList && use.isDescendant(statement.parentPath as Path)
-  })
-  return last < 0 ? before : before.slice(0, last + 1)
-}
-
-function parameterStatus(path: Path): RouterStatus {
-  const { node } = path
-  if (node.type === 'TSParameterProperty') return typeStatus(path, node.parameter.typeAnnotation)
-  if (node.type !== 'Identifier') return undefined
-  // `app.register(async (instance) => …)`: Fastify passes the plugin a router.
-  const call = path.parentPath?.parentPath as Path
-  const plugin = path.key === 0 && path.parentPath?.key === 0 && call?.isCallExpression() && (call.get('callee') as Path)
-  if (plugin && plugin.isMemberExpression() && keyName(plugin.node) === 'register') {
-    if (routerOf(plugin.get('object') as Path) === 'fastify') return 'fastify'
-  }
-  return typeStatus(path, node.typeAnnotation)
-}
-
-/** `this.app`, from every place in the class that sets or declares it. */
+/** `this.app`: only its type counts, since a field can be set from anywhere. */
 function fieldStatus(path: Path): RouterStatus {
   const name = keyName(path.node)
   const method = path.findParent((p) => (p.isFunction() && !p.isArrowFunctionExpression()) || p.isClassBody())
   const body = (method?.isClassBody() ? method : method?.parentPath) as Path | undefined
   if (!name || !body?.isClassBody()) return undefined
-  const statuses: RouterStatus[] = []
-  body.traverse({
-    // Another class has its own `this`.
-    Class: (p) => p.skip(),
-    ClassProperty(p) {
-      if (keyName(p.node) !== name) return
-      const typed = typeStatus(p, p.node.typeAnnotation as Annotation)
-      if (p.node.value) statuses.push(orType(routerOf(p.get('value') as Path), typed))
-      else if (typed) statuses.push(typed)
-    },
-    TSParameterProperty(p) {
-      if ((p.node.parameter as { name?: string }).name === name) statuses.push(parameterStatus(p))
-    },
-    AssignmentExpression(p) {
-      const { left } = p.node
-      if (left.type !== 'MemberExpression' || left.object.type !== 'ThisExpression' || keyName(left) !== name) return
-      statuses.push(routerOf(p.get('right') as Path))
-    },
-  })
-  return agreed(statuses)
+  const at = path.findParent((p) => p.parentPath === body)
+  // There, `this` is the class.
+  if (at?.isStaticBlock() || (at?.node as { static?: boolean }).static) return undefined
+  const members = body.get('body') as Path[]
+  const constructor = members.find((member) => member.isClassMethod({ kind: 'constructor' }))
+  // `constructor(private app: Express)` declares a field too.
+  const parameters = ((constructor?.get('params') ?? []) as Path[]).filter((p) => p.node.type === 'TSParameterProperty')
+  const field = members.find((member) => member.isClassProperty() && !member.node.static && keyName(member.node) === name)
+  const parameter = parameters.map((p) => p.get('parameter') as Path).find((p) => p.node.name === name)
+  return typeStatus((field ?? parameter ?? path) as Path)
 }
 
-/** What `routerOf` found for an expression, or `undefined` while it is looking. */
+/** What was found for an expression or variable, or `undefined` while it is looked up. */
 const answers = new WeakMap<object, RouterStatus>()
 
-/** Whether `path`, an expression, is a router. */
-export function routerOf(path: Path): RouterStatus {
-  const { node } = path
-  // Variables can be set from each other, so the same question can come back.
-  if (!answers.has(node)) {
-    answers.set(node, undefined)
-    answers.set(node, resolve(path))
+/** `find()`, once for each `subject`. Variables can be set from each other, so a question can come back. */
+function answerFor(subject: object, find: () => RouterStatus): RouterStatus {
+  if (!answers.has(subject)) {
+    answers.set(subject, undefined)
+    answers.set(subject, find())
   }
-  return answers.get(node)
+  return answers.get(subject)
+}
+
+/** Whether `path`, an expression, is a router. */
+function routerOf(path: Path): RouterStatus {
+  return answerFor(path.node, () => resolve(path))
 }
 
 function resolve(path: Path): RouterStatus {
-  const { node, scope } = path
+  const { node } = path
   const of = (key: string) => routerOf(path.get(key) as Path)
   switch (node.type) {
     case 'AwaitExpression':
@@ -231,60 +218,90 @@ function resolve(path: Path): RouterStatus {
     case 'TSAsExpression':
     case 'TSSatisfiesExpression':
     case 'TSTypeAssertion':
-      return orType(of('expression'), typeStatus(path, node))
+      return orType(of('expression'), typeStatus(path))
     case 'TSNonNullExpression':
     case 'ParenthesizedExpression':
       return of('expression')
-    case 'AssignmentExpression':
-      return node.operator === '=' ? of('right') : undefined
     case 'ConditionalExpression':
       return agreed([of('consequent'), of('alternate')])
     case 'LogicalExpression':
-      return node.operator === '&&' ? of('right') : agreed([of('left'), of('right')])
+      return agreed([of('left'), of('right')])
     case 'CallExpression':
+    case 'OptionalCallExpression':
     case 'NewExpression': {
       const callee = path.get('callee') as Path
-      const created = creatorOf(callee)
-      if (created !== undefined || !callee.isMemberExpression()) return created
-      const router = routerOf(callee.get('object') as Path)
-      if (!router) return undefined
+      const created = createdBy(callee)
+      if (created !== undefined || !isMember(callee.node)) return created
       const method = keyName(callee.node) ?? ''
       // `app.route('/x').get(handler)` has one argument too.
-      const isSetting = node.arguments.length < 2 && !isRouteChain(callee.node.object)
-      if (ROUTE_OR_SETTING.has(method)) return isSetting ? null : router
-      return RETURNS_ROUTER.has(method) ? router : undefined
+      const isRoute = ROUTE_OR_SETTING.has(method) && (node.arguments.length > 1 || isRouteChain(callee.node.object))
+      return isRoute || RETURNS_ROUTER.has(method) ? routerOf(callee.get('object') as Path) || undefined : undefined
     }
     case 'MemberExpression':
       return node.object.type === 'ThisExpression' ? fieldStatus(path) : undefined
     case 'Identifier': {
-      const binding = scope.getBinding(node.name)
-      if (!binding) return undefined
-      if (isImport(binding)) {
-        // `import { app } from '@acme/web'` may be a router, `axios` is not.
-        return importedAs(binding, /^$/) === undefined || /app|router|server/i.test(node.name) ? undefined : null
-      }
-      return agreed(reaching(writesOf(binding), path).map((write) => write.status()))
+      const binding = path.scope.getBinding(node.name)
+      return binding && answerFor(binding, () => variableStatus(path, binding))
     }
-    default:
-      return /Literal$|^(Object|Array|Function|ArrowFunction|Class)Expression$/.test(node.type) ? null : undefined
+    case 'ObjectExpression':
+      // `{ ...app }` has the methods of `app`.
+      return node.properties.some((property: { type: string }) => property.type === 'SpreadElement') ? undefined : null
+    case 'ArrayExpression':
+    case 'StringLiteral':
+    case 'TemplateLiteral':
+      return null
   }
+  return undefined
 }
 
 /** Whether `node` is `….route('/x')`, with or without handlers added to it. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function isRouteChain(node: any): boolean {
-  if (node.type !== 'CallExpression' || node.callee.type !== 'MemberExpression') return false
+  if (!/^(Optional)?CallExpression$/.test(node.type) || !isMember(node.callee)) return false
   return keyName(node.callee) === 'route' || isRouteChain(node.callee.object)
 }
 
-/** For every `object.method(…)` call in a parsed file, whether `object` is a router. */
-export function findRouters(file: unknown): Map<unknown, RouterStatus> {
-  const found = new Map<unknown, RouterStatus>()
+/** Whether `path`, an expression, is a function. `undefined` if the file doesn't show it. */
+function isFunction(path: Path, depth = 0): boolean | undefined {
+  const { node, scope } = path
+  if (depth > 20) return undefined
+  if (/^TS.*(Expression|Assertion)$/.test(node.type)) return isFunction(path.get('expression') as Path, depth + 1)
+  if (/^(ArrowFunctionExpression|FunctionDeclaration|FunctionExpression)$/.test(node.type)) return true
+  if (/^(Array|Object)Expression$|Literal$/.test(node.type)) return false
+  const binding = node.type === 'Identifier' ? scope.getBinding(node.name) : undefined
+  if (!binding?.constant) return undefined
+  const declared = binding.path as Path
+  if (declared.isFunctionDeclaration()) return true
+  const isVariable = declared.isVariableDeclarator() && declared.node.id.type === 'Identifier' && declared.node.init
+  return isVariable ? isFunction(declared.get('init') as Path, depth + 1) : undefined
+}
+
+export interface MethodCall {
+  /** Whether the object that the method is called on is a router. */
+  router: RouterStatus
+  /** Whether the last argument is a function. */
+  handler: boolean | undefined
+}
+
+/** Every `object.method(argument)` call in a parsed file. */
+export function findMethodCalls(file: unknown): Map<unknown, MethodCall> {
+  const calls = new Map<unknown, MethodCall>()
+  localTypes = new Set()
   traverse(file as never, {
-    CallExpression(path) {
-      const callee = path.get('callee')
-      if (callee.isMemberExpression()) found.set(path.node, routerOf(callee.get('object') as Path))
+    'TSTypeAliasDeclaration|TSInterfaceDeclaration|TSTypeParameter'(path: Path) {
+      localTypes.add(path.node.id?.name ?? path.node.name?.name ?? path.node.name)
     },
-  })
-  return found
+    TSModuleDeclaration(path: Path) {
+      // `declare module 'fastify' { interface FastifyInstance { … } }` adds to the imported type.
+      if (path.node.id.type === 'StringLiteral' || path.node.global) path.skip()
+    },
+  } as never)
+  traverse(file as never, {
+    'CallExpression|OptionalCallExpression'(path: Path) {
+      const last = (path.get('arguments') as Path[]).at(-1)
+      if (!last || !isMember(path.node.callee)) return
+      calls.set(path.node, { router: routerOf(path.get('callee.object') as Path), handler: isFunction(last) })
+    },
+  } as never)
+  return calls
 }

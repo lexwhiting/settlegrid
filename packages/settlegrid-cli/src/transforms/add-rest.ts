@@ -1,4 +1,5 @@
 import jscodeshift from 'jscodeshift'
+import type { MemberExpression } from 'jscodeshift'
 import {
   buildSettlegridInitStatement,
   buildSgWrapCall,
@@ -7,7 +8,7 @@ import {
   isAlreadySgWrap,
   looksLikeFunction,
 } from './shared.js'
-import { findRouters } from './routers.js'
+import { findMethodCalls } from './routers.js'
 import type { Codemod } from './runner.js'
 
 // Method names on express / hono / koa / fastify app instances that
@@ -50,11 +51,12 @@ function extractLiteralPath(arg: any): string | null {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function findRouteCallInChain(calleeObject: any): any {
   let node = calleeObject
-  while (node && node.type === 'CallExpression') {
+  const isMember = (callee: { type: string }) => /^(Optional)?MemberExpression$/.test(callee.type)
+  while (node && /^(Optional)?CallExpression$/.test(node.type)) {
     const cal = node.callee
     if (
       cal &&
-      cal.type === 'MemberExpression' &&
+      isMember(cal) &&
       cal.property &&
       cal.property.type === 'Identifier' &&
       cal.property.name === 'route'
@@ -62,7 +64,7 @@ function findRouteCallInChain(calleeObject: any): any {
       return node
     }
     // Keep walking up the chain.
-    if (cal && cal.type === 'MemberExpression') {
+    if (cal && isMember(cal)) {
       node = cal.object
     } else {
       break
@@ -71,26 +73,39 @@ function findRouteCallInChain(calleeObject: any): any {
   return null
 }
 
+/** `get` in `app.get(…)` or `app['get'](…)`. */
+function methodName({ property, computed }: MemberExpression): string | undefined {
+  if (property.type === 'StringLiteral') return property.value
+  return property.type === 'Identifier' && !computed ? property.name : undefined
+}
+
+/** `handler` in `handler as RequestHandler`. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function withoutCast(node: any): any {
+  return /^TS.*(Expression|Assertion)$/.test(node?.type) ? withoutCast(node.expression) : node
+}
+
 /**
  * Transform a REST-framework file (express/hono/fastify/koa) by wrapping
  * every route handler argument in `sg.wrap(handler, { method: '<verb>:<path>' })`.
  *
  * Supports both route-registration forms:
  *   - Direct: `app.get('/x', handler)` (two+ args, path first)
- *   - Chain:  `app.route('/x').get(handler)` (one arg, path walked
- *             up from the enclosing `.route()` call)
+ *   - Chain:  `app.route('/x').get(handler)` (Express: path walked up
+ *             from the enclosing `.route()` call)
  *
  * Only wraps when the file shows that the call is made on a web router (see
- * `findRouters`) and the handler position holds something that plausibly
+ * `findMethodCalls`) and the handler position holds something that plausibly
  * evaluates to a function, so `cache.get(key, fallback)` / `list.get(idx)` /
  * `app.get('/health')` (no handler) are NOT misidentified as routes. A call that
- * looks like a route on something the file doesn't show is reported, not wrapped.
+ * looks like a route on something the file doesn't show is reported, not wrapped,
+ * and so is a route whose handler can't be told.
  *
  * Adds the settlegrid import at top and `settlegrid.init(...)` before
  * the first route registration — functional invariant: `const sg = …`
  * must precede every inline `sg.wrap(…)` or module load hits a TDZ
- * ReferenceError. If a function or block registers one, it goes right after the
- * imports instead, in reach of all of them. Files with no route registrations are returned
+ * ReferenceError. If a function registers one, it goes right after the imports at
+ * the top instead, before anything that could call the function. Files with no route registrations are returned
  * unchanged.
  */
 export const addRestTransform: Codemod = (source, ctx) => {
@@ -105,19 +120,19 @@ export const addRestTransform: Codemod = (source, ctx) => {
   // Candidate calls: anything matching `<expr>.<verb>(...)` with at least
   // one arg. Handler/arity-splitting happens below so we can distinguish
   // chain form from direct form and reject non-function handler args.
+  // `app?.get(…)` is an OptionalCallExpression, which is a kind of CallExpression here.
   const routeCalls = root.find(j.CallExpression).filter((p) => {
     const callee = p.node.callee
-    if (!callee || callee.type !== 'MemberExpression') return false
-    if (!callee.property || callee.property.type !== 'Identifier') return false
-    if (!REST_METHODS.has(callee.property.name)) return false
+    if (!/^(Optional)?MemberExpression$/.test(callee?.type)) return false
+    if (!REST_METHODS.has(methodName(callee as MemberExpression) ?? '')) return false
     const args = p.node.arguments
     return Array.isArray(args) && args.length >= 1
   })
 
   if (routeCalls.length === 0) return source
 
-  const routers = findRouters(root.get().node)
-  const unconfirmed: string[] = []
+  const calls = findMethodCalls(root.get().node)
+  const notConverted: string[] = []
 
   let modified = false
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -127,59 +142,51 @@ export const addRestTransform: Codemod = (source, ctx) => {
 
   routeCalls.forEach((p) => {
     const args = p.node.arguments
-    if (!Array.isArray(args) || args.length < 1) return
-    const callee = p.node.callee
-    if (!callee || callee.type !== 'MemberExpression') return
-    const property = callee.property
-    if (!property || property.type !== 'Identifier') return
+    const callee = p.node.callee as MemberExpression
+    const verb = methodName(callee)
+    const { router, handler: isFunction } = calls.get(p.node) ?? {}
+    const handler = args[args.length - 1]
+    if (isAlreadySgWrap(withoutCast(handler))) return
 
-    let literalPath: string | null
-    let handlerIndex: number
-
-    if (args.length === 1) {
-      // Chain form — must have a `.route(…)` ancestor, otherwise this
-      // call is almost certainly not a route registration (could be
-      // Immutable.List.get(idx), Map.get(key), a custom DSL, etc.).
-      // Skipping is strictly safer than speculatively wrapping a
-      // non-function single arg.
-      const routeCall = findRouteCallInChain(callee.object)
-      if (!routeCall) return
-      const pathArg = Array.isArray(routeCall.arguments)
-        ? routeCall.arguments[0]
-        : null
-      literalPath = extractLiteralPath(pathArg)
-      handlerIndex = 0
-    } else {
-      // Direct form: `app.<verb>('/x', ..., handler)`. Path is arg[0],
-      // handler is the last arg (anything in between is middleware).
-      literalPath = extractLiteralPath(args[0])
-      handlerIndex = args.length - 1
+    // Chain form: `app.route('/x').get(..., handler)`, as in Express. Direct
+    // form: `app.<verb>('/x', ..., handler)`. In both, the handler is the last
+    // arg, and anything between it and the path is middleware or options.
+    const inChain = !router || router === 'express' ? findRouteCallInChain(callee.object) : null
+    // Hono's `app.route('/x', other)` and Fastify's `app.route({ … })` return the app.
+    const isChain = inChain?.arguments.length === 1 && inChain.arguments[0].type !== 'ObjectExpression'
+    let literalPath = extractLiteralPath(isChain ? inChain.arguments[0] : args[0])
+    if (!isChain && args.length > 2 && !literalPath?.startsWith('/')) {
+      // Koa: `router.get('name', '/x', handler)`
+      const second = extractLiteralPath(args[1])
+      if (router === 'koa' || second?.startsWith('/')) literalPath = second
     }
 
-    const handler = args[handlerIndex]
-    if (isAlreadySgWrap(handler)) return
-    // Don't wrap literal / object / primitive args that happen to land
-    // in the handler slot (defensive against the method-name collisions
-    // noted above).
-    if (!looksLikeFunction(handler)) return
+    // An object or a string in the handler's place is not a handler. Fastify's
+    // `app.get('/x', options)` has the handler inside `options`, so there a
+    // second arg from elsewhere, which can be either, is not enough.
+    const canBeOptions = router === 'fastify' && args.length === 2
+    const isHandler = isFunction ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
 
-    const router = routers.get(p.node)
-    if (!router) {
-      if (router === undefined && literalPath?.startsWith('/')) {
-        unconfirmed.push(`${property.name} ${literalPath} (line ${p.node.loc?.start.line})`)
-      }
+    if (!router || !isHandler || (args.length === 1 && !isChain)) {
+      // On a router, `app.get('setting')` is no route, any other call can be one.
+      // On something the file doesn't show, only a path with a function is
+      // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
+      const looksLikeRoute = router
+        ? args.length > 1 || isChain || isHandler
+        : router === undefined && isHandler && literalPath?.startsWith('/') && (args.length > 1 || isChain)
+      if (looksLikeRoute) notConverted.push(`${verb} ${literalPath ?? '(path not found)'} (line ${p.node.loc?.start.line})`)
       return
     }
 
-    const methodKey = `${property.name}:${literalPath ?? '/'}`
+    const methodKey = `${verb}:${literalPath ?? '/'}`
 
-    args[handlerIndex] = buildSgWrapCall(j, handler, methodKey)
+    args[args.length - 1] = buildSgWrapCall(j, handler, methodKey)
     wrapped.push(p)
     modified = true
   })
 
-  if (unconfirmed.length > 0) {
-    ctx.onSkip?.(`can't confirm that these are routes, so they are not converted: ${unconfirmed.join(', ')}`)
+  if (notConverted.length > 0) {
+    ctx.onSkip?.(`these look like routes but are not converted: ${notConverted.join(', ')}`)
   }
 
   // If we only inserted the import but didn't actually wrap any handler
@@ -193,14 +200,17 @@ export const addRestTransform: Codemod = (source, ctx) => {
     // See the P2.3 spec-diff commit for why the spec's literal "before
     // app.listen" placement is unsafe here.
     const { body } = root.get().node.program
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const afterImports = body.findIndex((statement: any) => statement.type !== 'ImportDeclaration')
     const positions = wrapped.map((path) => {
       let top = path
-      while (top.parent.node.type !== 'Program' && !/Function|Method|BlockStatement/.test(top.node.type)) top = top.parent
+      for (; top.parent.node.type !== 'Program' || /Function/.test(top.node.type); top = top.parent) {
+        // A function can be called before the statement it is in.
+        if (/Function|Method/.test(top.node.type)) return afterImports
+      }
       return body.indexOf(top.node)
     })
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const afterImports = body.findLastIndex((statement: any) => statement.type === 'ImportDeclaration') + 1
-    body.splice(Math.max(Math.min(...positions), afterImports), 0, buildSettlegridInitStatement(j, ctx.toolSlug))
+    body.splice(Math.min(...positions), 0, buildSettlegridInitStatement(j, ctx.toolSlug))
     modified = true
   }
 
