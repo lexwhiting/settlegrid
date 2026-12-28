@@ -349,6 +349,7 @@ app.listen(3000)
     ["export default (app) => { app.route('/x').options(cors()).get(handler) }", [], 'get /x'],
     ["const app = express(); let x; x = app.route('/x'); x.get(auth, handler)", ['get:/x'], ''],
     ["const app = express(); (app.get as any)('/x', handler)", ['get:/x'], ''],
+    ["const app = express(); (app.route as any)('/x').get(auth, handler)", ['get:/x'], ''],
     ["import { Hono } from 'hono'; const app = new Hono(); app.route('/x', other).get('/y', handler)", ['get:/y'], ''],
     ["const app = express(); app.get('/x', handler as express.RequestHandler)", ['get:/x'], ''],
     ["const app = express(); app?.get('/x', handler)", ['get:/x'], ''],

@@ -50,6 +50,13 @@ const ROUTE_OR_SETTING = new Set(['all', 'delete', 'get', 'head', 'patch', 'post
 /** `a.name` or `a?.name`. */
 const isMember = (node: { type: string }) => /^(Optional)?MemberExpression$/.test(node.type)
 
+/** What `call` calls, without a cast: `app.get` in `(app.get as any)('/x', handler)`. */
+function calleeOf(call: Path): Path {
+  let callee = call.get('callee') as Path
+  while (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(callee.node.type)) callee = callee.get('expression') as Path
+  return callee
+}
+
 /** The one status that all of `statuses` agree on. */
 function agreed(statuses: RouterStatus[]): RouterStatus {
   return statuses.every((status) => status === statuses[0]) ? statuses[0] : undefined
@@ -147,7 +154,7 @@ function isFastifyInstance(parameter: Path): boolean {
   // `({ redis }) => …` takes something out of the instance.
   if (parameter.node.type !== 'Identifier') return false
   if (parameter.listKey !== 'params' || parameter.key !== 0 || plugin.listKey !== 'arguments' || plugin.key !== 0) return false
-  const callee = call.get('callee') as Path
+  const callee = calleeOf(call)
   return callee.isMemberExpression() && keyName(callee.node) === 'register' && routerOf(callee.get('object') as Path) === 'fastify'
 }
 
@@ -229,7 +236,7 @@ function resolve(path: Path): RouterStatus {
     case 'CallExpression':
     case 'OptionalCallExpression':
     case 'NewExpression': {
-      const callee = path.get('callee') as Path
+      const callee = calleeOf(path)
       const created = createdBy(callee)
       if (created !== undefined || !isMember(callee.node)) return created
       const method = keyName(callee.node) ?? ''
@@ -276,9 +283,10 @@ function routePathOf(path: Path, depth = 0): Path | undefined {
     const value = onlyValueOf(scope.getBinding(node.name))
     return value && routePathOf(value, depth + 1)
   }
-  if (!/^(Optional)?CallExpression$/.test(node.type) || !isMember(node.callee)) return undefined
-  const method = keyName(node.callee) ?? ''
-  if (ROUTE_OR_SETTING.has(method) || method === 'options') return routePathOf(path.get('callee.object') as Path, depth + 1)
+  if (!/^(Optional)?CallExpression$/.test(node.type)) return undefined
+  const callee = calleeOf(path)
+  const method = (isMember(callee.node) && keyName(callee.node)) || ''
+  if (ROUTE_OR_SETTING.has(method) || method === 'options') return routePathOf(callee.get('object') as Path, depth + 1)
   // Hono's `app.route('/x', other)` and Fastify's `app.route({ … })` return the app.
   const isRoute = method === 'route' && node.arguments.length === 1 && node.arguments[0].type !== 'ObjectExpression'
   return isRoute ? (path.get('arguments.0') as Path) : undefined
@@ -321,9 +329,7 @@ export function findMethodCalls(file: unknown): Map<unknown, MethodCall> {
   } as never)
   traverse(file as never, {
     'CallExpression|OptionalCallExpression'(path: Path) {
-      let callee = path.get('callee') as Path
-      // `(app.get as any)('/x', handler)`
-      while (/^TS.*(Expression|Assertion)$/.test(callee.node.type)) callee = callee.get('expression') as Path
+      const callee = calleeOf(path)
       if (!isMember(callee.node)) return
       const object = callee.get('object') as Path
       const functions = (path.get('arguments') as Path[]).map((argument) => isFunction(argument))
