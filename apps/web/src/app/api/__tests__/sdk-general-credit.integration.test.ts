@@ -51,7 +51,7 @@ vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: vi.fn() }))
 vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn() }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 
-import { settlegrid, settlegridMiddleware, InsufficientCreditsError } from '@settlegrid/mcp'
+import { settlegrid, settlegridMiddleware, BudgetExceededError, InsufficientCreditsError } from '@settlegrid/mcp'
 import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
 import { POST as meter } from '@/app/api/sdk/meter/route'
 import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/route'
@@ -628,6 +628,37 @@ describe('the price of one SDK call', () => {
     const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: { defaultCostCents: 5 } })
     expect(await sg.wrap(async () => 'result', { costCents })({}, { headers: key })).toBe('result')
     expect(await money()).toEqual(after)
+  })
+
+  // 7 units cost 5 x 1 + 2 x 2 = 9 cents by these tiers.
+  const tiered = {
+    model: 'tiered' as const,
+    defaultCostCents: 5,
+    tiers: [{ upTo: 5, costCents: 1 }, { upTo: 100, costCents: 2 }],
+  }
+  it.each<[string, number, number | undefined, object]>([
+    ['3 a unit', 100, 3, { tool: 79, general: 0, developer: 21, revenue: 21, calls: 1 }],
+    ['0, with less credit than the tiers ask', 8, 0, { tool: 8, general: 0, developer: 0, revenue: 0, calls: 1 }],
+    ['none given, so the tiers apply', 100, undefined, { tool: 91, general: 0, developer: 9, revenue: 9, calls: 1 }],
+  ])('tiered pricing with sg.wrap() costCents: %s', async (_name, credit, costCents, after) => {
+    await start({ tool: credit })
+    const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: tiered })
+    expect(await sg.wrap(async () => 'result', { costCents, units: 7 })({}, { headers: key })).toBe('result')
+    expect(await money()).toEqual(after)
+  })
+
+  it.each<[string, number, Record<string, unknown>, unknown]>([
+    ['the credit', 20, {}, InsufficientCreditsError],
+    ['the budget cap', 100, { 'settlegrid-max-cost-cents': 20 }, BudgetExceededError],
+  ])('tiered pricing: a wrapped price over %s stops the call, and no money moves', async (_name, credit, metadata, error) => {
+    await start({ tool: credit })
+    const before = await money()
+    const tool = vi.fn(async () => 'result')
+    const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: tiered })
+    const call = sg.wrap(tool, { costCents: 3, units: 7 })
+    await expect(call({}, { headers: key, metadata })).rejects.toBeInstanceOf(error)
+    expect(tool).not.toHaveBeenCalled()
+    expect(await money()).toEqual(before)
   })
 
   it('general credit does not pay a wrapped price above the published one, and the tool does not run', async () => {

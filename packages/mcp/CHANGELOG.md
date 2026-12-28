@@ -7,7 +7,8 @@ All notable changes to `@settlegrid/mcp`.
 ### Fixed
 - **`sg.wrap(fn, { costCents })` now charges that price.** The option was documented but not used, so
   the call was charged the price in `pricing`. **If your code passes `costCents`, its calls are charged
-  that amount from this version on**, and `costCents: 0` makes them free. A value that isn't a whole
+  that amount from this version on**, and `costCents: 0` makes them free. It replaces every price in
+  `pricing`, tiers included; in per-unit and tiered pricing it is the price of one unit. A value that isn't a whole
   number of cents, 0 or more, throws when `sg.wrap()` is called.
 - **`settlegridMiddleware()` finds a method's price more reliably.** When a route doesn't name its
   method, the last part of the path is matched to `pricing.methods` without regard to letter case,

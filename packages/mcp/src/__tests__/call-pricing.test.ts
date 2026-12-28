@@ -32,6 +32,9 @@ afterEach(() => {
 describe('sg.wrap() with costCents', () => {
   const legacy = { defaultCostCents: 5, methods }
   const perToken = { model: 'per-token' as const, defaultCostCents: 5, methods }
+  // 7 units cost 5 x 1 + 2 x 2 = 9 cents.
+  const tiers = [{ upTo: 5, costCents: 1 }, { upTo: 100, costCents: 2 }]
+  const tiered = { model: 'tiered' as const, defaultCostCents: 5, methods, tiers }
 
   it.each<[string, Parameters<typeof settlegrid.init>[0]['pricing'], WrapOptions, number]>([
     ['replaces the default price', legacy, { costCents: 50 }, 50],
@@ -43,6 +46,11 @@ describe('sg.wrap() with costCents', () => {
       defaultCostCents: 0,
       outcomeConfig: { successCostCents: 9, failureCostCents: 0, successCondition: 'ok' },
     }, { costCents: 4 }, 4],
+    ['replaces the tiers, as the price of one unit', tiered, { costCents: 3, units: 7 }, 21],
+    ['replaces the tiers for a method with its own price', tiered, { method: 'search', costCents: 3, units: 7 }, 21],
+    ['replaces the tiers when no units are given', tiered, { costCents: 3 }, 3],
+    ['0 is a free call whatever the tiers', tiered, { costCents: 0, units: 7 }, 0],
+    ['without it the tiers apply', tiered, { units: 7 }, 9],
   ])('%s', async (_name, pricing, options, expected) => {
     const call = settlegrid.init({ toolSlug: 'demo', pricing }).wrap(async () => 'result', options)
     expect(await call({}, { headers })).toBe('result')
@@ -65,6 +73,23 @@ describe('sg.wrap() with costCents', () => {
     await expect(call({}, { headers, metadata })).rejects.toBeInstanceOf(error)
     expect(tool).not.toHaveBeenCalled()
     expect(charges).toEqual([])
+  })
+
+  it.each<[string, number, Record<string, unknown>, unknown]>([
+    ['credit', 15, {}, InsufficientCreditsError],
+    ['budget cap', 3, { 'settlegrid-max-cost-cents': 20 }, BudgetExceededError],
+  ])('tiered: refuses the call before it runs when the price is over the %s', async (_name, costCents, metadata, error) => {
+    const tool = vi.fn(async () => 'result')
+    const call = settlegrid.init({ toolSlug: 'demo', pricing: tiered }).wrap(tool, { costCents, units: 7 })
+    await expect(call({}, { headers, metadata })).rejects.toBeInstanceOf(error)
+    expect(tool).not.toHaveBeenCalled()
+    expect(charges).toEqual([])
+  })
+
+  it('tiered: a price of 0 passes a budget cap that the tiers would not', async () => {
+    const call = settlegrid.init({ toolSlug: 'demo', pricing: tiered }).wrap(async () => 'result', { costCents: 0, units: 7 })
+    expect(await call({}, { headers, metadata: { 'settlegrid-max-cost-cents': 0 } })).toBe('result')
+    expect(charges).toEqual([{ method: 'default', costCents: 0 }])
   })
 
   it.each([-1, 2.5, NaN, Infinity, '5', null])('throws at wrap time for %s', (costCents) => {

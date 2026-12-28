@@ -400,7 +400,9 @@ export function createMiddleware(
    * multiplier to 1 (equivalent to a one-unit call).
    *
    * `priceCents` (WrapOptions.costCents) takes the place of the method's
-   * price in the pricing config, so it follows the same unit rules.
+   * price in the pricing config. The resolver reads that price before the
+   * default, the tiers and the outcome prices, so it replaces them all, and
+   * in unit-based models it is multiplied by `units`.
    */
   function checkCredits(
     balanceCents: number,

@@ -189,9 +189,9 @@ export interface WrapOptions {
   /** Override the method name (defaults to 'default'). Must match a key in your pricing config for method-specific pricing. */
   method?: string
   /**
-   * Price of this wrapped function, in whole cents. Used in place of the price
-   * that `method` has in your pricing config, with the same unit rules; 0 makes
-   * the call free. Publish the same price for the tool on SettleGrid: a buyer
+   * Price of this wrapped function, in whole cents. Used in place of every price
+   * in your pricing config, tiers included. In per-unit and tiered pricing it is
+   * the price of one unit; 0 makes the call free. Publish the same price for the tool on SettleGrid: a buyer
    * who pays from general credit is refused above the tool's published price.
    */
   costCents?: number
