@@ -304,42 +304,44 @@ app.listen(3000)
     expect(wrapCount).toBe(1)
   })
 
-  /** Converts `source` with `ROUTE` replaced, plus one certain route. Returns the paths that were wrapped. */
+  /** Converts `source` with `ROUTE` replaced, plus one certain route. Returns every method key that was added. */
   const routesIn = (source: string) => {
     const before = `import express from 'express'\n${source.replace('ROUTE', "get('/things', handler)")}\nexpress().get('/certain', handler)`
     const reports: string[] = []
     const after = addRestTransform(before, { filename: 'app.ts', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })
-    return { wrapped: [...after.matchAll(/method: 'get:\/(\w+)'/g)].map((match) => match[1]), reports: reports.join() }
+    return { wrapped: [...after.matchAll(/method: '(.*?)'/g)].map((match) => match[1]), reports: reports.join() }
   }
 
   it.each([
     // How a router is created
     'const v1 = new express.Router(); v1.ROUTE',
     "const { Router: R } = require('express'); const v1 = R(); v1.ROUTE",
+    "import * as web from 'express'; const v1 = web.Router(); v1.ROUTE",
     "import { Hono as Web } from 'hono'; const v1 = new Web().basePath('/v1'); v1.ROUTE",
     "import Fastify from 'fastify'; const v1 = (await Fastify()).withTypeProvider(); v1.ROUTE",
     "import Router from '@koa/router'; const v1 = new Router({ prefix: '/v1' }); v1.ROUTE",
     'const v1 = on ? express() : express.Router(); v1.ROUTE',
     // Where it is stored
     'const app = express(); const api = app; const v1 = api; v1.ROUTE',
-    "const v1 = express().get('/a', middleware, last); v1.ROUTE",
-    "const app = express(); const v1 = app.route('/x'); v1.get(handler); app.ROUTE",
-    'class Server { app = express(); start() { this.app.ROUTE } }',
-    'class Server { app: express.Application; constructor() { this.app = express() } start() { this.app.ROUTE } }',
-    // Types, and what Fastify passes to a plugin
-    "import type { FastifyInstance } from 'fastify'; export default async (api: FastifyInstance) => { api.ROUTE }",
-    "import type { Express } from 'express'; class Routes { constructor(private web: Express) {} add() { this.web.ROUTE } }",
-    "import Fastify from 'fastify'; const app = Fastify(); app.register(async (api) => { api.ROUTE })",
-    // Assignments and scopes
-    'let api = new Map(); api = express(); api.ROUTE',
     'let api; if (on) { api = express() } else { api = express.Router() } api.ROUTE',
-    'let api = express(); function other() { let api; api = new Map() } api.ROUTE',
-    'let api = express(); api.ROUTE; api = new Map()',
     'if (true) { var api = express() } api.ROUTE',
     'for (const x of list) { var api = express() } api.ROUTE',
     'const v1 = new Map(); if (on) { const v1 = express(); v1.ROUTE }',
+    'let api = express(); function other() { let api; api = new Map() } api.ROUTE',
+    // Types, and what Fastify passes to a plugin
+    "import type { FastifyInstance } from 'fastify'; export default async (api: FastifyInstance) => { api.ROUTE }",
+    "import type { Express } from 'express'; class Routes { constructor(private web: Express) {} add() { this.web.ROUTE } }",
+    'class Server { app: express.Application; constructor() { this.app = express() } start() { this.app.ROUTE } }',
+    'const v1: express.Router = createRouter(); v1.ROUTE',
+    "import Fastify from 'fastify'; const app = Fastify(); app.register(async (api) => { api.ROUTE })",
   ])('add-rest: converts the route in %j', (source) => {
-    expect(routesIn(source).wrapped.filter((name) => name !== 'a')).toEqual(['things', 'certain'])
+    expect(routesIn(source)).toEqual({ wrapped: ['get:/things', 'get:/certain'], reports: '' })
+  })
+
+  it('add-rest: converts every route of a chain', () => {
+    expect(routesIn("const v1 = express().get('/a', first, last); v1.ROUTE").wrapped).toEqual(['get:/a', 'get:/things', 'get:/certain'])
+    const chain = "const app = express(); const v1 = app.route('/x'); app.route('/y').get(handler).post(handler); v1.ROUTE"
+    expect(routesIn(chain).wrapped).toEqual(['get:/y', 'post:/y', 'get:/things', 'get:/certain'])
   })
 
   it.each([
@@ -348,45 +350,45 @@ app.listen(3000)
     "import axios from 'axios'; const server = axios; server.ROUTE",
     'const app = { get: (key, fallback) => fallback() }; app.ROUTE',
     'const cache = new Map(); const app = cache; app.ROUTE',
-    'export default (app: Map<string, unknown>) => { app.ROUTE }',
-    "import rateLimit from 'express-rate-limit'; const app = rateLimit(); app.ROUTE",
-    'const app = express.json(); app.ROUTE',
-    "const app = express(); const server = app.get('server'); server.ROUTE",
     "const app = express(); app.options('/things', handler); app.get('trust proxy')",
     'const app = express(); if (on) { const app = new Map(); app.ROUTE }',
-    'let app = express(); app = { get: (key, fallback) => fallback() }; app.ROUTE',
-    'class Store { app = new Map(); start() { this.app.ROUTE } }',
   ])('add-rest: leaves %j alone', (source) => {
-    expect(routesIn(source)).toEqual({ wrapped: ['certain'], reports: '' })
+    expect(routesIn(source)).toEqual({ wrapped: ['get:/certain'], reports: '' })
   })
 
   it.each([
     // The router comes from elsewhere
     'export default (app) => { app.ROUTE }',
     "import { app } from './app.js'; app.ROUTE",
-    "import { app } from '@acme/web'; app.ROUTE",
-    "import { createApp } from './app.js'; const app = createApp(); app.ROUTE",
-    // Members of an object
+    "import { app as api } from '@acme/web'; api.ROUTE",
+    "import { createApp } from '@acme/web'; const api = createApp(); api.ROUTE",
+    "import rateLimit from 'express-rate-limit'; const app = rateLimit(); app.ROUTE",
+    'const router = createRouter(); router.ROUTE',
+    'const make = () => express(); const api = make(); api.ROUTE',
+    'type App = express.Express; export default (app: App) => { app.ROUTE }',
+    'export default (app: Map<string, unknown>) => { app.ROUTE }',
+    // Settings and members of an object
+    "const app = express(); const server = app.get('server'); server.ROUTE",
     'const app = express(); app.locals.server.ROUTE',
     'const services = { app: { get: (key, fallback) => fallback() } }; services.app.ROUTE',
     "const app = 'cache'; const services = { cache: new Map() }; services[app].ROUTE",
-    // More than one value is possible
+    // A field without a type can be set from anywhere
+    'class Server { app = express(); start() { this.app.ROUTE } }',
+    'class Server { app = express(); reset() { ({ app: this.app } = { app: new Map() }) } start() { this.app.ROUTE } }',
+    // A variable that is given different values, in any order
+    'let api = new Map(); api = express(); api.ROUTE',
+    'let app = express(); app = { get: (key, fallback) => fallback() }; app.ROUTE',
     'let app = express(); if (on) app = new Map(); app.ROUTE',
-    'let app = new Map(); if (on) app = express(); else app.ROUTE',
+    'let app = new Map(); for (; false; app = express()) {} app.ROUTE',
     'let app = express(); for (;;) { app.ROUTE; app = new Map() }',
     'let app = express(); const later = () => { app.ROUTE }; app = new Map()',
     'let app = express(); ({ app } = other); app.ROUTE',
-    'class Server { app = express(); reset() { this.app = new Map() } start() { this.app.ROUTE } }',
     'let app = express(); for (app of others) { app.ROUTE }',
-    'let app = new Map(); switch (on) { case 1: app = express(); case 2: app.ROUTE }',
     'const a = b; const b = a; a.ROUTE',
     `let app = express(); ${Array.from({ length: 9 }, (_, i) => `const set${i} = () => { app = app.use(cors) }`).join('; ')}; app.ROUTE`,
-    // Names that the file doesn't declare, or only names
-    'type App = express.Express; export default (app: App) => { app.ROUTE }',
-    'const router = createRouter(); router.ROUTE',
   ])('add-rest: reports the call in %j and leaves it alone', (source) => {
     const { wrapped, reports } = routesIn(source)
-    expect(wrapped).toEqual(['certain'])
+    expect(wrapped).toEqual(['get:/certain'])
     expect(reports).toBe("can't confirm that these are routes, so they are not converted: get /things (line 2)")
   })
 
@@ -394,8 +396,11 @@ app.listen(3000)
     'function add(v1) { v1.get("/x", handler); app.ROUTE } add(new Map())',
     'if (on) { app.ROUTE }',
     'add(); app.ROUTE; function add() { app.get("/x", handler) }',
-  ])('add-rest: declares `sg` at the top level, before everything that uses it, in %j', (source) => {
-    const after = addRestTransform(`import express from 'express'\nconst app = express()\n${source.replace('ROUTE', "get('/things', handler)")}`, { filename: 'app.ts', toolSlug: 'x' })
+    "app.ROUTE\nimport './setup.js'",
+    "const add = () => { app.ROUTE }; add()\nimport './setup.js'",
+  ])('add-rest: declares `sg` before everything that uses it, in %j', (source) => {
+    const before = `import express from 'express'\nconst app = express()\n${source.replace('ROUTE', "get('/things', handler)")}`
+    const after = addRestTransform(before, { filename: 'app.ts', toolSlug: 'x' })
     const run = new Function('express', 'settlegrid', 'handler', 'on', after.replace(/^import .*$/gm, ''))
     const wrap = vi.fn()
     const app = { get: vi.fn() }

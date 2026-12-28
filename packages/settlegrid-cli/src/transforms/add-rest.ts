@@ -89,8 +89,8 @@ function findRouteCallInChain(calleeObject: any): any {
  * Adds the settlegrid import at top and `settlegrid.init(...)` before
  * the first route registration — functional invariant: `const sg = …`
  * must precede every inline `sg.wrap(…)` or module load hits a TDZ
- * ReferenceError. If a function or block registers one, it goes right after the
- * imports instead, in reach of all of them. Files with no route registrations are returned
+ * ReferenceError. If a function registers one, it goes right after the imports at
+ * the top instead, before anything that could call the function. Files with no route registrations are returned
  * unchanged.
  */
 export const addRestTransform: Codemod = (source, ctx) => {
@@ -193,14 +193,17 @@ export const addRestTransform: Codemod = (source, ctx) => {
     // See the P2.3 spec-diff commit for why the spec's literal "before
     // app.listen" placement is unsafe here.
     const { body } = root.get().node.program
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const afterImports = body.findIndex((statement: any) => statement.type !== 'ImportDeclaration')
     const positions = wrapped.map((path) => {
       let top = path
-      while (top.parent.node.type !== 'Program' && !/Function|Method|BlockStatement/.test(top.node.type)) top = top.parent
+      for (; top.parent.node.type !== 'Program' || /Function/.test(top.node.type); top = top.parent) {
+        // A function can be called before the statement it is in.
+        if (/Function|Method/.test(top.node.type)) return afterImports
+      }
       return body.indexOf(top.node)
     })
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const afterImports = body.findLastIndex((statement: any) => statement.type === 'ImportDeclaration') + 1
-    body.splice(Math.max(Math.min(...positions), afterImports), 0, buildSettlegridInitStatement(j, ctx.toolSlug))
+    body.splice(Math.min(...positions), 0, buildSettlegridInitStatement(j, ctx.toolSlug))
     modified = true
   }
 
