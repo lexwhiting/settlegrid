@@ -241,7 +241,7 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
   faqs: [
     {
       q: 'How do payouts work?',
-      a: 'Revenue from your tools accumulates in your SettleGrid developer balance. Payouts are disbursed via Stripe Connect Express to your linked bank account. You can choose weekly or monthly payout schedules, or trigger a manual payout from the dashboard at any time.',
+      a: 'Revenue from your tools accumulates in your SettleGrid developer balance. Payouts are disbursed via Stripe Connect Express to your linked bank account. You can choose a daily, weekly, or monthly payout schedule, or trigger a manual payout from the dashboard once your balance reaches the minimum.',
     },
     {
       q: 'What is the revenue split?',
@@ -249,7 +249,7 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
     },
     {
       q: 'What is the minimum payout?',
-      a: 'The default minimum payout is just $1.00 — the lowest of any AI monetization platform. Get paid from your very first earnings. You can adjust this threshold up to $500 in Settings > Payouts.',
+      a: 'The default minimum payout is $25. Revenue stays in your SettleGrid balance until it reaches the minimum. You can change the amount in Settings > Payouts.',
     },
     {
       q: 'How long do payouts take?',
@@ -1155,7 +1155,7 @@ try {
               <li><strong>Developers:</strong> Free to sign up. Set your own prices. Keep 95–100% of revenue.</li>
               <li><strong>Consumers:</strong> Prepaid credits. Purchase $5, $20, $50, or custom amounts.</li>
               <li><strong>Platform fee:</strong> Progressive take rate: 0% on first $1K/mo, 2% on $1K-$10K, 2.5% on $10K-$50K, 5% above $50K.</li>
-              <li><strong>Payouts:</strong> Daily, weekly, or monthly via Stripe Connect. $1 minimum — the lowest in the industry.</li>
+              <li><strong>Payouts:</strong> Daily, weekly, or monthly via Stripe Connect. The default minimum payout is $25.</li>
             </ul>
           </Section>
 

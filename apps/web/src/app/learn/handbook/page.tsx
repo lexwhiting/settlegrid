@@ -465,8 +465,8 @@ export async function POST(request: Request) {
             <div>
               <h3 className="text-xl font-bold text-gray-100 mb-3">6. Your First Payout</h3>
               <p className="text-gray-300 leading-relaxed">
-                SettleGrid has a $1 minimum payout — the lowest of any AI monetization platform.
-                Once your balance hits $1, you can withdraw to your Stripe account.
+                The default minimum payout is $25, and you can change it in your settings.
+                Once your balance reaches the minimum, you can withdraw to your Stripe account.
                 Daily, weekly, or monthly payout schedules are available.
               </p>
             </div>

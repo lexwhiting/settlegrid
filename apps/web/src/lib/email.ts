@@ -405,8 +405,8 @@ export function stripeConnectCompleteEmail(
 <p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Great news, ${escapeHtml(name)}! Your Stripe Connect account is now active. You'll receive payouts automatically based on your payout schedule.</p>
 <ul class="sg-text" style="color:#4b5563;line-height:1.8;padding-left:20px">
 <li>Revenue split: Progressive take rate — 0% on your first $1K/mo</li>
-<li>Minimum payout: $1.00 — get paid from your very first earnings</li>
-<li>Schedule: Based on your settings (weekly or monthly)</li>
+<li>Minimum payout: $25 by default. You can change it in your settings</li>
+<li>Schedule: Based on your settings (daily, weekly, or monthly)</li>
 </ul>
 ${ctaButton('View Settings', 'https://settlegrid.ai/dashboard/developer/settings')}
 `,
@@ -1958,8 +1958,8 @@ export function onboardingNudgeStripeEmail(devName: string): EmailTemplate {
       `
 <h2 class="sg-heading" style="color:#1A1F3A;margin:0 0 16px;font-family:${FONT_STACK}">Connect Stripe to Get Paid</h2>
 <p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Hi ${escapeHtml(devName)}, you have a tool on SettleGrid but have not connected your Stripe account yet. Without Stripe, you cannot receive payouts.</p>
-${alertBanner('info', 'Industry-low $1 minimum payout', 'SettleGrid has the lowest minimum payout in the industry. Free-tier developers keep 100% of revenue with a 0% take rate.')}
-<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">Connecting takes about 60 seconds through Stripe Connect Express.</p>
+${alertBanner('info', 'How payouts work', 'The default minimum payout is $25, and you can change it in your settings. Our take rate is 0% on your first $1,000 of revenue each month.')}
+<p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">You connect through Stripe Connect Express.</p>
 ${ctaButton('Connect Stripe', 'https://settlegrid.ai/dashboard/settings#stripe')}
 ${UNSUBSCRIBE_FOOTER}
 `,
