@@ -8,7 +8,8 @@ import type { RepoType } from '../detect/index.js'
 import { runTransform } from './runner.js'
 
 // Converts small projects with `runTransform`, then runs each one in its own process and calls it.
-// SettleGrid's API is replaced by a stand-in inside that process; nothing leaves the machine.
+// SettleGrid's API is replaced by a stand-in inside that process, which prints the charges it is asked for.
+// What a charge does to the balances is tested in apps/web (templates-metering.integration.test.ts).
 
 const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -25,7 +26,7 @@ globalThis.fetch = async (url, init) => {
   }
   if (pathname.endsWith('/meter')) {
     const { method, costCents } = JSON.parse(init.body)
-    console.log('charged ' + method + ' ' + costCents)
+    console.log('metered ' + method + ' ' + costCents)
     return Response.json({ success: true, invocationId: 'i', costCents, remainingBalanceCents: 1 })
   }
   return Response.json({})
@@ -38,23 +39,16 @@ afterEach(async () => {
 })
 
 type Project = { type?: RepoType; file: string; source: string; dependencies?: Record<string, string> }
-
 /** Convert `source`, run `calls` against it and return what was printed, line by line. */
 async function convertAndRun(project: Project, calls: string): Promise<string[]> {
   // Inside the package, so that the project finds the workspace's own dependencies
   const dir = await fsp.mkdtemp(path.join(packageDir, '.tmp-converted-'))
   dirs.push(dir)
-  const manifest = {
-    name: 'sample',
-    type: project.file.endsWith('.ts') ? 'module' : 'commonjs',
-  }
+  const manifest = { name: 'sample', type: project.file.endsWith('.ts') ? 'module' : 'commonjs' }
   await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify(manifest))
   await fsp.writeFile(path.join(dir, project.file), project.source)
-  const { changedFiles } = await runTransform({
-    rootDir: dir,
-    detect: { type: project.type ?? 'rest-api', confidence: 1, language: 'ts', entryPoints: [], reasons: [] },
-    dryRun: false,
-  })
+  const detect = { type: project.type ?? 'rest-api', confidence: 1, language: 'ts' as const, entryPoints: [], reasons: [] }
+  const { changedFiles } = await runTransform({ rootDir: dir, detect, dryRun: false })
   expect(changedFiles.map((file) => file.path)).toEqual([project.file])
 
   await fsp.writeFile(path.join(dir, 'stand-in.mjs'), STAND_IN)
@@ -65,20 +59,20 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
 }
 
 /**
- * Requests every path with a good key, then `/items/7` without one, with a wrong one and with one
- * that has no credit. `request` is a function that the converted file exports.
+ * Requests every path with a good key, then `/items/7` and `alsoRefused` without one, with a wrong one
+ * and with one that has no credit. `request` is a function that the converted file exports.
  */
-const callAll = (paths: string[]) => `
+const callAll = (paths: string[], alsoRefused: string[]) => `
 import { request } from './app.js'
 const call = async (path, key) => {
   // The app's own token must not be taken for the caller's key
   const response = await request(path, { headers: { authorization: 'Bearer app', ...(key && { 'x-api-key': key }) } })
-  console.log(path + ' ' + (response.ok ? await response.text() : response.status))
+  console.log(path + ' ' + (response.ok ? await response.text().catch(() => 'cut off') : response.status))
   // Leave time for a charge that should not be made
   await new Promise((done) => setTimeout(done, 50))
 }
 for (const path of ${JSON.stringify(paths)}) await call(path, 'good')
-for (const key of [undefined, 'wrong', 'no-credit']) await call('/items/7', key)
+for (const path of ['/items/7', ...${JSON.stringify(alsoRefused)}]) for (const key of [undefined, 'wrong', 'no-credit']) await call(path, key)
 process.exit()
 `
 const REFUSED = ['/items/7 401', '/items/7 401', '/items/7 402']
@@ -105,26 +99,31 @@ app.get('/falls-through', (req, res, next) => { next() })
 app.get('/not-found', (req, res) => { res.status(404).end() })
 app.get('/no-file', (req, res) => { res.sendFile('/no/such/file') })
 app.all('/then-next', (req, res) => {})
+app.use(['/flushed', '/cut-off'], (req, res, next) => { res.flushHeaders(); next() })
+app.get('/cut-off', (req, res) => { res.write('paid'); setTimeout(() => res.destroy(), 5) })
+app.get('/flushed', (req, res, next) => { next() })
+app.get('/flushed', (req, res) => { res.end('paid') })
 app.use(['/falls-through', '/later-on'], (req, res) => { res.send('fell through') })
 app.use('/then-next', () => {})
-app.use((error, req, res, next) => { res.status(500).end() })
+app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(500).end() })
 `
-const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent' }
+const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
 const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/not-found': '404', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
-  ...Object.keys(charged).map((route) => `charged get:${route.replace('7', ':id')} 1`),
+  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id')} 1`),
   ...Object.entries({ ...charged, ...free }).map((answer) => answer.join(' ')),
   ...REFUSED,
 ]
 
 describe('converted REST projects', () => {
   // The reply can be sent before the charge is made, so the lines are compared in sorted order
-  const check = async (project: Project, charged: Record<string, string>, free: Record<string, string>) => {
-    const calls = callAll(Object.keys({ ...charged, ...free }))
-    expect((await convertAndRun(project, calls)).sort()).toEqual(printed(charged, free).sort())
+  const check = async (project: Project, charged: Record<string, string>, free: Record<string, string>, cutOff: string[] = []) => {
+    const calls = callAll(Object.keys({ ...charged, ...free }), cutOff)
+    const refused = cutOff.flatMap((route) => Array(3).fill(`${route} cut off`))
+    expect((await convertAndRun(project, calls)).sort()).toEqual([...printed(charged, free), ...refused].sort())
   }
 
   it.each([
@@ -132,7 +131,7 @@ describe('converted REST projects', () => {
     ['JavaScript, CommonJS', 'app.js', "#!/usr/bin/env node\n'use strict'\nconst express = require('express')\n", 'exports.request ='],
   ])('express (%s): charges an answered call, refuses one without a valid key', async (_name, file, start, exported) => {
     const source = `${start}const app = express()\n${EXPRESS_ROUTES}${listen(exported)}`
-    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE)
+    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE, ['/flushed'])
   }, 30_000)
 
   it('fastify: charges an answered call, refuses one without a valid key', async () => {
@@ -166,33 +165,16 @@ app.get('/items/:id', async (c) => c.json({ id: c.req.param('id') }))
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/not-found', (c) => c.text('none', 404))
 app.get('/nothing', async () => {})
+app.get('/sets-error', async (c) => { c.res = c.text('none', 404) })
+app.get('/sets-answer', async (c) => { c.res = c.text('set') })
+app.get('/after-next', async (c, next) => { await next(); return c.text('outer') })
+app.get('/after-next', (c) => c.text('inner'))
 app.get('/passed-on', (c, next) => next())
 app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
 app.onError((error, c) => c.text('failed', 500))
 export const request = (path, init) => app.request(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/passed-on': 'passed on' })
-  }, 30_000)
-
-  // Koa is not installed in this repo: this calls the handler the way @koa/router does.
-  it('koa: charges an answered call, refuses one without a valid key', async () => {
-    const source = `import type Router from '@koa/router'
-const routes = {}
-const register = (router: Router) => {
-  router.get('/items/:id', async (ctx) => { ctx.body = { id: ctx.params.id } })
-  router.get('/throws', async () => { throw new Error('broken') })
-  router.get('/not-found', (ctx) => { ctx.status = 404 })
-  router.get('/passed-on', (ctx, next) => next())
-  router.get('/after-next', async (ctx, next) => { await next(); ctx.body = 'mine' })
-}
-register({ get: (path, handler) => { routes[path.replace(':id', '7')] = handler } })
-export const request = async (path, { headers }) => {
-  const ctx = { status: 200, params: { id: '7' }, headers }
-  await routes[path](ctx, async () => { ctx.body = 'passed on' }).catch(() => { ctx.status = 500 })
-  return new Response(JSON.stringify(ctx.body), { status: ctx.status })
-}
-`
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/after-next': '"mine"' }, { '/throws': '500', '/not-found': '404', '/passed-on': '"passed on"' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/sets-error': '404', '/passed-on': 'passed on' })
   }, 30_000)
 
   it('two frameworks in one file: each route gets the code for its own framework', async () => {
@@ -239,7 +221,7 @@ process.exit()
     const failing = "const failed = await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })\nconsole.log(failed.isError, failed.content[0].text)\nprocess.exit()"
     const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: SERVER }, calls.replace('process.exit()', failing))
     // A tool that reports an error is not charged
-    expect(output).toEqual(['echo', 'charged call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true echo fail'])
+    expect(output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true echo fail'])
   }, 30_000)
 
   it('Server over HTTP: takes the key from the x-api-key header', async () => {
@@ -259,7 +241,7 @@ const http = createServer((req, res) => transport.handleRequest(req, res)).liste
   process.exit()
 })
 `)
-    expect(output).toEqual(['charged call-tool 1', 'echo hi'])
+    expect(output).toEqual(['metered call-tool 1', 'echo hi'])
   }, 30_000)
 
   it('McpServer: bills registerTool() and tool() callbacks under the name of the tool', async () => {
@@ -280,8 +262,8 @@ export default app
     }, calls)
     expect(output).toEqual([
       'echo,ping',
-      'charged echo 1', 'echo hi', 'refused', 'refused', 'refused',
-      'charged ping 1', 'pong', 'refused', 'refused', 'refused',
+      'metered echo 1', 'echo hi', 'refused', 'refused', 'refused',
+      'metered ping 1', 'pong', 'refused', 'refused', 'refused',
     ])
   }, 30_000)
 })
@@ -310,6 +292,6 @@ for (const settlegridKey of ['good', undefined, 'wrong', 'no-credit']) {
   console.log(await tool.invoke({ text: 'hi' }, { configurable: { settlegridKey } }).catch(() => 'refused'))
 }
 `)
-    expect(output).toEqual(['charged echo 1', 'echo hi', 'refused', 'refused', 'refused'])
+    expect(output).toEqual(['metered echo 1', 'echo hi', 'refused', 'refused', 'refused'])
   }, 30_000)
 })

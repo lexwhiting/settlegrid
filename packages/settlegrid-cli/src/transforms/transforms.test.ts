@@ -319,7 +319,6 @@ app.listen(3000)
     "import * as web from 'express'; const v1 = web.Router(); v1.ROUTE",
     "import { Hono as Web } from 'hono'; const v1 = new Web().basePath('/v1'); v1.ROUTE",
     "import Fastify from 'fastify'; const v1 = (await Fastify()).withTypeProvider(); v1.ROUTE",
-    "import Router from '@koa/router'; const v1 = new Router({ prefix: '/v1' }); v1.ROUTE",
     'const v1 = on ? express() : express.Router(); v1.ROUTE',
     // Where it is stored
     'const app = express(); const api = app; const v1 = api; v1.ROUTE',
@@ -357,6 +356,9 @@ app.listen(3000)
     // Calls on a router whose handler or path isn't clear
     ["const app = express(); app.get('/x', [auth, handler])", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { websocket: true }, handler)", [], 'get /x'],
+    ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { 'websocket': true }, handler)", [], 'get /x'],
+    ["import Fastify from 'fastify'; const app = Fastify(); const x = { websocket: true }; app.get('/x', x, handler)", [], 'get /x'],
+    ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { ...x }, handler)", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { handler })", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x)", [], 'get /x'],
     // Fastify takes a handler, or options with the handler inside
@@ -369,13 +371,14 @@ app.listen(3000)
     ["import { app } from './app.js'; app.route(PREFIX, other).get('/x', handler)", [], 'get /x'],
     ["import { app } from './app.js'; app.route({ url: '/y' }).get('/x', handler)", [], 'get /x'],
     ["const app = express(); app?.route('/x').get(handler)", ['get:/x'], ''],
-    ["import Router from '@koa/router'; new Router().get('user', '/x', handler)", ['get:/x'], ''],
-    ["import Router from '@koa/router'; new Router().get('/user', '/x', handler)", ['get:/x'], ''],
-    ["import Router from '@koa/router'; new Router().get('/user', `/${x}`, handler)", ['get:/'], ''],
-    ["import Router from '@koa/router'; new Router().get('/user', base + '/x', handler)", ['get:/'], ''],
-    ["import Router from '@koa/router'; const x = '/x'; new Router().get('/user', x, handler)", ['get:/'], ''],
+    // Koa's routes are reported, with the right path
+    ["import Router from '@koa/router'; new Router().get('user', '/x', handler)", [], 'get /x'],
+    ["import Router from '@koa/router'; new Router().get('/user', '/x', handler)", [], 'get /x'],
+    ["import Router from '@koa/router'; new Router().get('/user', `/${x}`, handler)", [], 'get (path not found)'],
+    ["import Router from '@koa/router'; new Router().get('/user', base + '/x', handler)", [], 'get (path not found)'],
+    ["import Router from '@koa/router'; const x = '/x'; new Router().get('/user', x, handler)", [], 'get (path not found)'],
     ["import Router from '@koa/router'; new Router().get('user', PATH, handler)", [], 'get (path not found)'],
-    ["import Router from '@koa/router'; new Router().get('/x', auth, handler)", ['get:/x'], ''],
+    ["import Router from '@koa/router'; new Router().get('/x', auth, handler)", [], 'get /x'],
     ["const app = express(); app.get('*path', auth, handler)", ['get:*path'], ''],
     ["const app = express(); app['get']('/x', handler)", ['get:/x'], ''],
     // An addition to an imported type doesn't hide it
@@ -592,16 +595,16 @@ app.listen(3000)
     expect(alias).toContain('sg.wrap(async (): Promise<Awaited<Out>> => {')
   })
 
-  it('stops instead of declaring a name the file already uses', () => {
-    const before = "import { Hono } from 'hono'\nconst sg = 1\nnew Hono().get('/things', handler)\n"
-    expect(() => addRestTransform(before, { filename: 'app.js', toolSlug: 'x' })).toThrow('already uses the name "sg"')
-  })
-
   it('add-rest: reports the right line in a file that starts with `#!`', () => {
     const reports: string[] = []
     const before = "#!/usr/bin/env node\nexport default (app) => app.get('/things', handler)\n"
     expect(addRestTransform(before, { filename: 'app.js', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })).toBe(before)
     expect(reports.join()).toContain('get /things (line 2)')
+  })
+
+  it('stops instead of declaring a name the file already uses', () => {
+    const before = "import { Hono } from 'hono'\nconst sg = 1\nnew Hono().get('/things', handler)\n"
+    expect(() => addRestTransform(before, { filename: 'app.js', toolSlug: 'x' })).toThrow('already uses the name "sg"')
   })
 
   it('add-langchain: AST idempotency ignores comments mentioning "sg.wrap("', () => {

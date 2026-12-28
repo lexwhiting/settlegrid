@@ -13,22 +13,26 @@ const sg = settlegrid.init({
 // Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove billed().
 function billed<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H {
   return (async (req: any, res: any, next: any) => {
-    // Another route answered already: there is nothing to charge for.
-    if (res.headersSent) return handler(req, res, next)
+    // Another billed route answered this request, and then passed it on: don't charge again.
+    const charged = Symbol.for('settlegrid.charged')
+    if (req[charged]) return (async () => handler(req, res, next))().catch(next)
+    const early = res.headersSent && req.socket.bytesWritten // sent by middleware
+    const answered = () => res.writableEnded || (early ? req.socket.bytesWritten > early : res.headersSent)
     let served: boolean | undefined
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
       await sg.wrap(() => new Promise<void>((resolve, reject) => {
         const end = (ok: boolean) => {
           served = served ?? (ok && res.statusCode < 400)
+          req[charged] = req[charged] || served
           return served ? resolve() : reject(new Error('not served'))
         }
+        // The handler failed, or left the request to another route: don't charge.
         const passOn = (...args: unknown[]) => {
-          // The handler failed, or left the request to another route: don't charge.
-          end(!args[0] && res.headersSent)
+          end(!args[0] && answered())
           next(...args)
         }
-        res.on('finish', () => end(true)).on('close', () => end(res.headersSent))
+        res.on('finish', () => end(true)).on('close', () => end(answered()))
         new Promise((done) => done(handler(req, res, passOn)))
           .catch((error) => passOn(error || new Error('Rejected promise')))
       }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
