@@ -1,18 +1,12 @@
-import jscodeshift from 'jscodeshift'
-import {
-  buildSettlegridInitStatement,
-  buildSgWrapCall,
-  ensureSettlegridImport,
-  findEnclosingStatement,
-  hasSettlegridInit,
-  isAlreadySgWrap,
-  looksLikeFunction,
-} from './shared.js'
+import type { Collection, JSCodeshift } from 'jscodeshift'
+import { billedHelper, buildBilledCall, monetize } from './billing.js'
+import { looksLikeFunction } from './shared.js'
 import type { Codemod } from './runner.js'
 
 // Method names on express / hono / koa / fastify app instances that
 // register HTTP route handlers. `use` is excluded — it's for middleware,
-// not a billable endpoint.
+// not a billable endpoint. So is `options`: browsers send those requests
+// before a cross-origin call, and never with a key.
 const REST_METHODS = new Set([
   'get',
   'post',
@@ -20,9 +14,118 @@ const REST_METHODS = new Set([
   'delete',
   'patch',
   'head',
-  'options',
   'all',
 ])
+
+export type RestFramework = 'express' | 'fastify' | 'hono' | 'koa'
+
+/** The framework a package belongs to: `koa` for `@koa/router`, for example. */
+export function restFrameworkOf(packageName: string): RestFramework | undefined {
+  return (['fastify', 'hono', 'koa', 'express'] as const).find((framework) =>
+    new RegExp(`^@?${framework}(?:$|[/-])`).test(packageName),
+  )
+}
+
+/** How each framework calls a handler, and how a refused call is answered. */
+const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
+  express: {
+    params: ['req', 'res', 'next'],
+    body: `    let passedOn = false
+    try {
+      await sg.wrap(async () => {
+        await handler(req, res, (...args/*: unknown[]*/) => {
+          passedOn = true
+          next(...args)
+        })
+        // The handler failed, or left the request to another route: don't charge.
+        if (passedOn) throw new Error('passed on')
+      }, options)({}, { headers: req.headers })
+    } catch (error) {
+      if (passedOn) return
+      if (res.headersSent || !(error instanceof SettleGridError)) next(error)
+      else res.status(error.statusCode).json({ error: error.message })
+    }`,
+  },
+  fastify: {
+    params: ['request', 'reply'],
+    body: `    try {
+      const result = await sg.wrap(() => handler(request, reply), options)({}, { headers: request.headers })
+      return result === undefined ? reply : result
+    } catch (error) {
+      if (!(error instanceof SettleGridError)) throw error
+      return reply.code(error.statusCode).send({ error: error.message })
+    }`,
+  },
+  hono: {
+    params: ['c', 'next'],
+    body: `    try {
+      return await sg.wrap(() => handler(c, next), options)({}, { headers: c.req.header() })
+    } catch (error) {
+      if (!(error instanceof SettleGridError)) throw error
+      return c.json({ error: error.message }, error.statusCode)
+    }`,
+  },
+  koa: {
+    params: ['ctx', 'next'],
+    body: `    try {
+      await sg.wrap(() => handler(ctx, next), options)({}, { headers: ctx.headers })
+    } catch (error) {
+      if (!(error instanceof SettleGridError)) throw error
+      ctx.status = error.statusCode
+      ctx.body = { error: error.message }
+    }`,
+  },
+}
+
+/** The framework a file imports or requires, if it does. */
+function importedFramework(j: JSCodeshift, root: Collection): RestFramework | undefined {
+  const names = [
+    ...root.find(j.ImportDeclaration).nodes().map((node) => node.source.value),
+    ...root
+      .find(j.CallExpression, { callee: { name: 'require' } })
+      .nodes()
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .map((node) => (node.arguments[0] as any)?.value),
+  ]
+  for (const name of names) {
+    const framework = typeof name === 'string' ? restFrameworkOf(name) : undefined
+    if (framework) return framework
+  }
+  return undefined
+}
+
+const ROUTER_NAME = /express|fastify|hono|koa|router|server|^app$|App$|^instance$/i
+
+/** Calls that return the router they are made on, or part of it. */
+const CHAINABLE = new Set([...REST_METHODS, 'options', 'route', 'use', 'basePath', 'withTypeProvider'])
+
+/**
+ * Whether routes are registered on `node`: `app`, `this.app`, `app.route('/x')`.
+ * A variable is recognised by what it is set to (`express()`, `new Hono()`) or
+ * by its name, and a parameter or an import by its name. So `axios.post(url, body)`
+ * and `cache.get(key, fallback)` are not routes.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isRouter(j: JSCodeshift, root: Collection, node: any): boolean {
+  if (node?.type === 'CallExpression' || node?.type === 'NewExpression') {
+    const { callee } = node
+    if (callee.type === 'Identifier' && callee.name === 'require') {
+      return Boolean(restFrameworkOf(String(node.arguments[0]?.value)))
+    }
+    if (callee.type === 'MemberExpression' && CHAINABLE.has(callee.property.name)) {
+      return isRouter(j, root, callee.object)
+    }
+    return callee.type === 'Identifier' ? ROUTER_NAME.test(callee.name) : isRouter(j, root, callee)
+  }
+  if (node?.type === 'MemberExpression') return ROUTER_NAME.test(node.property.name ?? '')
+  if (node?.type !== 'Identifier') return false
+  if (ROUTER_NAME.test(node.name)) return true
+  const [declared] = root.find(j.VariableDeclarator, { id: { name: node.name } }).nodes()
+  const init = declared?.init
+  return (
+    (init?.type === 'CallExpression' || init?.type === 'NewExpression') && isRouter(j, root, init)
+  )
+}
 
 /**
  * Extract the literal path string from a path argument node.
@@ -72,116 +175,51 @@ function findRouteCallInChain(calleeObject: any): any {
 }
 
 /**
- * Transform a REST-framework file (express/hono/fastify/koa) by wrapping
- * every route handler argument in `sg.wrap(handler, { method: '<verb>:<path>' })`.
+ * Transform a REST-framework file (express/hono/fastify/koa) by replacing
+ * every route handler with `billed(handler, { method: '<verb>:<path>' })`.
  *
  * Supports both route-registration forms:
  *   - Direct: `app.get('/x', handler)` (two+ args, path first)
  *   - Chain:  `app.route('/x').get(handler)` (one arg, path walked
  *             up from the enclosing `.route()` call)
  *
- * Only wraps when the handler position holds something that plausibly
- * evaluates to a function, so `someMap.get(key)` / `list.get(idx)` /
- * `app.get('/health')` (no handler) are NOT misidentified as routes.
- *
- * Adds the settlegrid import at top and `settlegrid.init(...)` before
- * the first route registration — functional invariant: `const sg = …`
- * must precede every inline `sg.wrap(…)` or module load hits a TDZ
- * ReferenceError. Files with no route registrations are returned
- * unchanged.
+ * Only wraps when the call is made on a router and the handler position holds
+ * something that plausibly evaluates to a function, so `someMap.get(key)` /
+ * `list.get(idx)` / `app.get('/health')` (no handler) are NOT misidentified as
+ * routes. Files with no route registrations are returned unchanged.
  */
-export const addRestTransform: Codemod = (source, ctx) => {
-  const j = jscodeshift.withParser('tsx')
-  let root
-  try {
-    root = j(source)
-  } catch {
-    return source
-  }
+export const addRestTransform: Codemod = (source, ctx) =>
+  monetize(source, ctx, (j, root) => {
+    let changed = false
+    root.find(j.CallExpression).forEach((p) => {
+      const { callee, arguments: args } = p.node
+      if (callee.type !== 'MemberExpression' || callee.property.type !== 'Identifier') return
+      const verb = callee.property.name
+      if (!REST_METHODS.has(verb) || args.length < 1) return
+      if (!isRouter(j, root, callee.object)) return
 
-  // Candidate calls: anything matching `<expr>.<verb>(...)` with at least
-  // one arg. Handler/arity-splitting happens below so we can distinguish
-  // chain form from direct form and reject non-function handler args.
-  const routeCalls = root.find(j.CallExpression).filter((p) => {
-    const callee = p.node.callee
-    if (!callee || callee.type !== 'MemberExpression') return false
-    if (!callee.property || callee.property.type !== 'Identifier') return false
-    if (!REST_METHODS.has(callee.property.name)) return false
-    const args = p.node.arguments
-    return Array.isArray(args) && args.length >= 1
-  })
-
-  if (routeCalls.length === 0) return source
-
-  let modified = false
-  let wrappedAny = false
-
-  if (ensureSettlegridImport(j, root)) modified = true
-
-  routeCalls.forEach((p) => {
-    const args = p.node.arguments
-    if (!Array.isArray(args) || args.length < 1) return
-    const callee = p.node.callee
-    if (!callee || callee.type !== 'MemberExpression') return
-    const property = callee.property
-    if (!property || property.type !== 'Identifier') return
-
-    let pathStr: string
-    let handlerIndex: number
-
-    if (args.length === 1) {
-      // Chain form — must have a `.route(…)` ancestor, otherwise this
-      // call is almost certainly not a route registration (could be
-      // Immutable.List.get(idx), Map.get(key), a custom DSL, etc.).
-      // Skipping is strictly safer than speculatively wrapping a
-      // non-function single arg.
-      const routeCall = findRouteCallInChain(callee.object)
+      // Chain form — must have a `.route(…)` ancestor, otherwise this call is
+      // almost certainly not a route registration (`app.get('trust proxy')`).
+      // Direct form: `app.<verb>('/x', ..., handler)`. Path is arg[0], handler is
+      // the last arg (anything in between is middleware).
+      const routeCall = args.length === 1 ? findRouteCallInChain(callee.object) : p.node
       if (!routeCall) return
-      const pathArg = Array.isArray(routeCall.arguments)
-        ? routeCall.arguments[0]
-        : null
-      pathStr = extractLiteralPath(pathArg) ?? '/'
-      handlerIndex = 0
-    } else {
-      // Direct form: `app.<verb>('/x', ..., handler)`. Path is arg[0],
-      // handler is the last arg (anything in between is middleware).
-      pathStr = extractLiteralPath(args[0]) ?? '/'
-      handlerIndex = args.length - 1
+      const path = extractLiteralPath(routeCall.arguments?.[0]) ?? '/'
+
+      const handler = args[args.length - 1]
+      if (!looksLikeFunction(handler)) return
+      args[args.length - 1] = buildBilledCall(j, handler, `${verb}:${path}`)
+      changed = true
+    })
+
+    const { params, body } = HELPERS[importedFramework(j, root) ?? ctx.framework ?? 'express']
+    return {
+      changed,
+      helper: billedHelper(
+        ctx.filename,
+        "Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove billed().",
+        params,
+        body,
+      ),
     }
-
-    const handler = args[handlerIndex]
-    if (isAlreadySgWrap(handler)) return
-    // Don't wrap literal / object / primitive args that happen to land
-    // in the handler slot (defensive against the method-name collisions
-    // noted above).
-    if (!looksLikeFunction(handler)) return
-
-    const methodKey = `${property.name}:${pathStr}`
-
-    args[handlerIndex] = buildSgWrapCall(j, handler, methodKey)
-    wrappedAny = true
-    modified = true
   })
-
-  // If we only inserted the import but didn't actually wrap any handler
-  // (e.g. every route's handler was non-function), bail out so the
-  // file isn't touched at all — a bare import with no init or wrap
-  // would be dead weight in the target repo.
-  if (!wrappedAny) return source
-
-  if (!hasSettlegridInit(j, root)) {
-    // Insert init IMMEDIATELY BEFORE the first route registration so
-    // `const sg = …` precedes every inline `sg.wrap(…)`. See the
-    // P2.3 spec-diff commit for why the spec's literal "before
-    // app.listen" placement is unsafe here.
-    const firstRouteEnclosing = findEnclosingStatement(j, routeCalls.get(0))
-    if (firstRouteEnclosing) {
-      const initStmt = buildSettlegridInitStatement(j, ctx.toolSlug)
-      j(firstRouteEnclosing).insertBefore(initStmt)
-      modified = true
-    }
-  }
-
-  if (!modified) return source
-  return root.toSource({ quote: 'single' })
-}

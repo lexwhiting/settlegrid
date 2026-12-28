@@ -168,9 +168,9 @@ app.listen(3000)
     // The handler (last arg) is wrapped, the middleware is not.
     expect(after).toContain("method: 'get:/admin'")
     // authMiddleware is preserved as a plain argument (not wrapped).
-    // Look for the exact substring "authMiddleware, sg.wrap(" that
+    // Look for the exact substring "authMiddleware, billed(" that
     // proves middleware is still the second arg and handler is wrapped.
-    expect(after).toContain('authMiddleware, sg.wrap(')
+    expect(after).toContain('authMiddleware, billed(')
   })
 
   it('add-rest: handles fastify-style register-route calls via the same verb matcher', () => {
@@ -189,7 +189,7 @@ fastify.listen({ port: 3000 })
       toolSlug: 'fastify-sample',
     })
     expect(after).toContain("method: 'get:/ping'")
-    expect(after).toContain('{ schema: {} }, sg.wrap(')
+    expect(after).toContain('{ schema: {} }, billed(')
   })
 })
 
@@ -302,6 +302,38 @@ app.listen(3000)
     // Count `sg.wrap(` occurrences — exactly ONE (the real route).
     const wrapCount = (after.match(/sg\.wrap\(/g) ?? []).length
     expect(wrapCount).toBe(1)
+  })
+
+  it('add-rest: leaves calls on other objects, settings and OPTIONS routes alone', () => {
+    const others = `import axios from 'axios'
+import express from 'express'
+const app = express()
+const cache = new Map()
+axios.post('/upstream', body)
+cache.get('key', fallback)
+app.locals.cache.get('key', fallback)
+app.options('/things', cors)
+app.get('trust proxy')
+`
+    const context = { filename: 'app.ts', toolSlug: 'x' }
+    expect(addRestTransform(others, context)).toBe(others)
+
+    const after = addRestTransform(others + "app.get('/things', handler)\n", context)
+    expect(after.match(/, billed\(/g)).toHaveLength(1)
+    expect(after).toContain("app.get('/things', billed(handler, {")
+  })
+
+  it('add-rest: finds routers by what they are set to', () => {
+    const context = { filename: 'app.js', toolSlug: 'x' }
+    for (const router of ["require('express')()", 'express.Router()', 'new Hono()', 'Fastify().withTypeProvider()']) {
+      const after = addRestTransform(`const v1 = ${router}\nv1.get('/things', handler)\n`, context)
+      expect(after).toContain("v1.get('/things', billed(handler, {")
+    }
+  })
+
+  it('stops instead of declaring a name the file already uses', () => {
+    const before = "const sg = 1\napp.get('/things', handler)\n"
+    expect(() => addRestTransform(before, { filename: 'app.js', toolSlug: 'x' })).toThrow('already uses the name "sg"')
   })
 
   it('add-langchain: AST idempotency ignores comments mentioning "sg.wrap("', () => {

@@ -241,7 +241,7 @@ describe('settlegrid add — P2.4 PR fallback + token-never-logged smoke tests',
 
       const patchContent = await fsp.readFile(patchPath, 'utf-8')
       expect(patchContent).toContain('diff --git a/src/index.ts b/src/index.ts')
-      expect(patchContent).toContain('+import { settlegrid }')
+      expect(patchContent).toContain('+import { SettleGridError, settlegrid }')
     } finally {
       await fsp.rm(tmpParent, { recursive: true, force: true })
     }

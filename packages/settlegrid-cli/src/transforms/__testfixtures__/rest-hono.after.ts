@@ -1,9 +1,7 @@
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
 
-import { settlegrid } from '@settlegrid/mcp';
-
-const app = new Hono()
+import { SettleGridError, settlegrid } from '@settlegrid/mcp'
 
 const sg = settlegrid.init({
   toolSlug: 'rest-hono',
@@ -13,13 +11,27 @@ const sg = settlegrid.init({
   }
 });
 
-app.get('/items', sg.wrap(async (c) => {
+// Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove billed().
+function billed<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H {
+  return (async (c: any, next: any) => {
+    try {
+      return await sg.wrap(() => handler(c, next), options)({}, { headers: c.req.header() })
+    } catch (error) {
+      if (!(error instanceof SettleGridError)) throw error
+      return c.json({ error: error.message }, error.statusCode)
+    }
+  }) as H
+}
+
+const app = new Hono()
+
+app.get('/items', billed(async (c) => {
   return c.json({ items: [] })
 }, {
   method: 'get:/items'
 }))
 
-app.post('/items', sg.wrap(async (c) => {
+app.post('/items', billed(async (c) => {
   return c.json({ created: true }, 201)
 }, {
   method: 'post:/items'
