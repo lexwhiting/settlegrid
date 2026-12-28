@@ -59,6 +59,28 @@ export interface RestMiddlewareOptions {
 }
 
 /**
+ * The pricing method for a request whose route names none: the last part of its
+ * path, spelled as in `methods` when it differs only in case or encoding. Routers
+ * often ignore case and a trailing slash, so the price does too.
+ */
+function methodFromPath(url: string, methods: PricingConfig['methods'] = {}): string {
+  const last = new URL(url).pathname.split('/').filter(Boolean).pop()
+  if (!last) return 'default'
+  let name = last
+  try {
+    name = decodeURIComponent(last)
+  } catch {
+    // Not valid percent-encoding: compare it as it was sent.
+  }
+  const names = Object.keys(methods)
+  return (
+    names.find((key) => key === name) ??
+    names.find((key) => key.toLowerCase() === name.toLowerCase()) ??
+    last
+  )
+}
+
+/**
  * Create a REST middleware function that wraps request handlers with SettleGrid billing.
  *
  * Designed for Next.js App Router, Express, Hono, or any framework using the Web Fetch API.
@@ -116,6 +138,9 @@ export function settlegridMiddleware(options: RestMiddlewareOptions) {
   /**
    * Wrap a request handler with SettleGrid billing.
    * Extracts API key from request headers, validates, checks credits, meters.
+   *
+   * Pass `methodOverride` on each route that has its own price. Without it, the
+   * method is the last part of the request path.
    */
   return async function withBilling(
     request: Request,
@@ -128,7 +153,7 @@ export function settlegridMiddleware(options: RestMiddlewareOptions) {
     })
 
     const method =
-      methodOverride ?? new URL(request.url).pathname.split('/').pop() ?? 'default'
+      methodOverride ?? methodFromPath(request.url, pricing.methods)
 
     const wrappedHandler = sg.wrap(async () => handler(), { method })
 

@@ -35,6 +35,14 @@ That's it. Every call to `billedHandler` validates the consumer's API key, check
 
 Before the first billed call: create an account at [settlegrid.ai](https://settlegrid.ai), register the tool with the same `toolSlug`, and connect Stripe to receive payouts. Callers send their SettleGrid API key in an `x-api-key` header, an `Authorization: Bearer` header, or `settlegrid-api-key` in the MCP request metadata.
 
+To price one function where you wrap it, pass `costCents`. It is used instead of the prices in `pricing`, tiers included. In per-unit and tiered pricing it is the price of one unit. `0` makes the call free:
+
+```typescript
+const billedReport = sg.wrap(buildReport, { method: 'report', costCents: 25 })
+```
+
+Publish the same prices for the tool on SettleGrid. A buyer who pays from general credit (credit packs and grants) is refused when a call costs more than the tool's highest published price.
+
 ## How It Works
 
 1. **Developer** registers a tool on [settlegrid.ai](https://settlegrid.ai) and sets per-method pricing
@@ -71,6 +79,14 @@ export async function GET(request: Request) {
   })
 }
 ```
+
+If your routes have different prices, set them in `pricing.methods` and name the method on each route, as the third argument:
+
+```typescript
+return withBilling(request, handler, 'analyze')
+```
+
+Without it, the method is the last part of the request path.
 
 ## MCP Payment Capability
 

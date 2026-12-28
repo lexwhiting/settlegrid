@@ -398,13 +398,23 @@ export function createMiddleware(
    * to the resolver and is required for anything other than
    * per-invocation; omitting it in a unit-based model defaults the
    * multiplier to 1 (equivalent to a one-unit call).
+   *
+   * `priceCents` (WrapOptions.costCents) takes the place of the method's
+   * price in the pricing config. The resolver reads that price before the
+   * default, the tiers and the outcome prices, so it replaces them all, and
+   * in unit-based models it is multiplied by `units`.
    */
   function checkCredits(
     balanceCents: number,
     method: string,
     units?: number,
+    priceCents?: number,
   ): { sufficient: boolean; costCents: number } {
-    const costCents = resolveOperationCost(pricing, method, units)
+    const priced =
+      priceCents === undefined
+        ? pricing
+        : { ...pricing, methods: { ...pricing.methods, [method]: { costCents: priceCents } } }
+    const costCents = resolveOperationCost(priced, method, units)
     return {
       sufficient: balanceCents >= costCents,
       costCents,
@@ -458,6 +468,7 @@ export function createMiddleware(
     handler: () => Promise<T> | T,
     units?: number,
     metadata?: Record<string, unknown>,
+    priceCents?: number,
   ): Promise<T> {
     const startTime = Date.now()
 
@@ -518,6 +529,7 @@ export function createMiddleware(
       validation.balanceCents,
       method,
       units,
+      priceCents,
     )
     if (!sufficient) {
       throw new InsufficientCreditsError(costCents, validation.balanceCents)
