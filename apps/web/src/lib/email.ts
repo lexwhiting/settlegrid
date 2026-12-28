@@ -1910,7 +1910,10 @@ export function onboardingNudgeToolEmail(devName: string): EmailTemplate {
 </ol>
 ${codeBlock(`import { settlegrid } from '@settlegrid/mcp'
 
-const sg = settlegrid.init({ apiKey: 'sg_live_...' })
+const sg = settlegrid.init({
+  toolSlug: 'my-tool', // the slug of the tool you created
+  pricing: { defaultCostCents: 5 },
+})
 export default sg.wrap(myHandler)`)}
 <p class="sg-text" style="color:#4b5563;line-height:1.6;margin:0 0 16px">That is it. Your tool will be live and discoverable in the directory.</p>
 ${ctaButton('Create Your Tool', 'https://settlegrid.ai/dashboard/tools/new')}

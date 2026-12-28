@@ -148,6 +148,11 @@ async function batchGeocode(args: { addresses: string[] }): Promise<{ locations:
     })
   )
 
+  // A batch without a single result is an error, so it is not charged
+  if (locations.every((location) => location === null)) {
+    throw new Error('None of the addresses could be found')
+  }
+
   return { locations }
 }
 
@@ -167,22 +172,25 @@ export const mcpBatch    = sg.wrap(batchGeocode,     { method: 'batch' })
 
 const restBilling = settlegridMiddleware({ toolSlug: TOOL_SLUG, pricing: PRICING })
 
+// Checks the API key and credits, runs the work, then sends the charge at the
+// price of `method`. If the work throws an error, the call is not charged.
+async function billed(request: NextRequest, method: string, work: () => Promise<unknown>): Promise<Response> {
+  try {
+    return await restBilling(request, async () => NextResponse.json({ data: await work() }), method)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Internal error'
+    return NextResponse.json({ error: message }, { status: 500 })
+  }
+}
+
 export async function GET(request: NextRequest) {
   // GET /api/geocode?address=1600+Pennsylvania+Ave
-  await restBilling(request, 'geocode')
-
   const address = request.nextUrl.searchParams.get('address')
   if (!address) {
     return NextResponse.json({ error: 'Missing ?address= parameter' }, { status: 400 })
   }
 
-  try {
-    const result = await geocodeAddress({ address })
-    return NextResponse.json({ data: result })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal error'
-    return NextResponse.json({ error: message }, { status: 500 })
-  }
+  return billed(request, 'geocode', () => geocodeAddress({ address }))
 }
 
 export async function POST(request: NextRequest) {
@@ -196,37 +204,17 @@ export async function POST(request: NextRequest) {
   const method = body.method ?? 'geocode'
 
   if (method === 'reverse') {
-    await restBilling(request, 'reverse')
-    try {
-      const result = await reverseGeocode({ lat: body.lat!, lng: body.lng! })
-      return NextResponse.json({ data: result })
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Internal error'
-      return NextResponse.json({ error: message }, { status: 500 })
-    }
+    return billed(request, 'reverse', () => reverseGeocode({ lat: body.lat!, lng: body.lng! }))
   }
 
   if (method === 'batch') {
-    await restBilling(request, 'batch')
-    try {
-      const result = await batchGeocode({ addresses: body.addresses! })
-      return NextResponse.json({ data: result })
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Internal error'
-      return NextResponse.json({ error: message }, { status: 500 })
-    }
+    return billed(request, 'batch', () => batchGeocode({ addresses: body.addresses! }))
   }
 
   // Default: geocode
-  await restBilling(request, 'geocode')
-  if (!body.address) {
+  const { address } = body
+  if (!address) {
     return NextResponse.json({ error: 'Missing "address" in request body' }, { status: 400 })
   }
-  try {
-    const result = await geocodeAddress({ address: body.address })
-    return NextResponse.json({ data: result })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal error'
-    return NextResponse.json({ error: message }, { status: 500 })
-  }
+  return billed(request, 'geocode', () => geocodeAddress({ address }))
 }

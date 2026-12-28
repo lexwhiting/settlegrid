@@ -110,27 +110,28 @@ async function enrichCompany(domain: string): Promise<EnrichmentResult> {
   }
 }
 
+// Checks the API key and credits, runs the work, then sends the charge at the
+// price of `method`. If the work throws an error, the call is not charged.
+async function billed(request: NextRequest, method: string, work: () => Promise<unknown>): Promise<Response> {
+  try {
+    return await billing(request, async () => NextResponse.json({ data: await work() }), method)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Internal error'
+    return NextResponse.json({ error: message }, { status: 500 })
+  }
+}
+
 // ── GET: Lightweight lookup (2 cents) ───────────────────────────────────────
 // Usage: GET /api/company?domain=stripe.com
 // Header: x-api-key: sg_live_your_key_here
 
 export async function GET(request: NextRequest) {
-  // Run billing — extracts API key from x-api-key header, validates credits,
-  // and meters the call. Throws on invalid key or insufficient balance.
-  await billing(request, 'lookup')
-
   const domain = request.nextUrl.searchParams.get('domain')
   if (!domain) {
     return NextResponse.json({ error: 'Missing ?domain= parameter' }, { status: 400 })
   }
 
-  try {
-    const company = await lookupCompany(domain)
-    return NextResponse.json({ data: company })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal error'
-    return NextResponse.json({ error: message }, { status: 500 })
-  }
+  return billed(request, 'lookup', () => lookupCompany(domain))
 }
 
 // ── POST: Full enrichment (5 cents) ────────────────────────────────────────
@@ -138,8 +139,6 @@ export async function GET(request: NextRequest) {
 // Header: x-api-key: sg_live_your_key_here
 
 export async function POST(request: NextRequest) {
-  await billing(request, 'enrich')
-
   let body: { domain?: string }
   try {
     body = await request.json()
@@ -147,15 +146,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
   }
 
-  if (!body.domain) {
+  const { domain } = body
+  if (!domain) {
     return NextResponse.json({ error: 'Missing "domain" in request body' }, { status: 400 })
   }
 
-  try {
-    const enriched = await enrichCompany(body.domain)
-    return NextResponse.json({ data: enriched })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal error'
-    return NextResponse.json({ error: message }, { status: 500 })
-  }
+  return billed(request, 'enrich', () => enrichCompany(domain))
 }
