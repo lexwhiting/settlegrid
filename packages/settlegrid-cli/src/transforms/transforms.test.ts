@@ -341,6 +341,15 @@ app.listen(3000)
   it.each([
     // The path is in `.route()`, also when the chain has middleware
     ["const app = express(); app.route('/x').get(auth, handler)", ['get:/x'], ''],
+    ["const app = express(); app['route']('/x').get(auth, handler)", ['get:/x'], ''],
+    ["const app = express(); app.route('/x')!.get(auth, handler)", ['get:/x'], ''],
+    ["const app = express(); const x = app.route('/x'); x.get(auth, handler)", ['get:/x'], ''],
+    ["const app = express(); const x = app.route('/x').all(auth); x.get(handler)", ['all:/x', 'get:/x'], ''],
+    ["const app = express(); app.route('/x').options(cors()).get(auth, handler)", ['get:/x'], ''],
+    ["export default (app) => { app.route('/x').options(cors()).get(handler) }", [], 'get /x'],
+    ["const app = express(); let x; x = app.route('/x'); x.get(auth, handler)", ['get:/x'], ''],
+    ["const app = express(); (app.get as any)('/x', handler)", ['get:/x'], ''],
+    ["const app = express(); (app.route as any)('/x').get(auth, handler)", ['get:/x'], ''],
     ["import { Hono } from 'hono'; const app = new Hono(); app.route('/x', other).get('/y', handler)", ['get:/y'], ''],
     ["const app = express(); app.get('/x', handler as express.RequestHandler)", ['get:/x'], ''],
     ["const app = express(); app?.get('/x', handler)", ['get:/x'], ''],
@@ -349,7 +358,6 @@ app.listen(3000)
     ["const app = express(); app.get('/x', [auth, handler])", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { handler })", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x)", [], 'get /x'],
-    ["const app = express(); const x = app.route('/x'); x.get(handler)", [], 'get (path not found)'],
     // Fastify takes a handler, or options with the handler inside
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { ...base, handler }; app.get('/x', x)", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x as any)", [], 'get /x'],
@@ -361,7 +369,12 @@ app.listen(3000)
     ["import { app } from './app.js'; app.route({ url: '/y' }).get('/x', handler)", [], 'get /x'],
     ["const app = express(); app?.route('/x').get(handler)", ['get:/x'], ''],
     ["import Router from '@koa/router'; new Router().get('user', '/x', handler)", ['get:/x'], ''],
-    ["import Router from '@koa/router'; new Router().get('user', PATH, handler)", ['get:/'], ''],
+    ["import Router from '@koa/router'; new Router().get('/user', '/x', handler)", ['get:/x'], ''],
+    ["import Router from '@koa/router'; new Router().get('/user', `/${x}`, handler)", ['get:/'], ''],
+    ["import Router from '@koa/router'; new Router().get('/user', base + '/x', handler)", ['get:/'], ''],
+    ["import Router from '@koa/router'; const x = '/x'; new Router().get('/user', x, handler)", ['get:/'], ''],
+    ["import Router from '@koa/router'; new Router().get('user', PATH, handler)", [], 'get (path not found)'],
+    ["import Router from '@koa/router'; new Router().get('/x', auth, handler)", ['get:/x'], ''],
     ["const app = express(); app.get('*path', auth, handler)", ['get:*path'], ''],
     ["const app = express(); app['get']('/x', handler)", ['get:/x'], ''],
     // An addition to an imported type doesn't hide it
