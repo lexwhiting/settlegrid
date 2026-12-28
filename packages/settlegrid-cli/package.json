@@ -1,6 +1,6 @@
 {
   "name": "settlegrid",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "SettleGrid CLI — monetize any MCP server, REST API, or AI agent with one command.",
   "keywords": [
     "settlegrid",

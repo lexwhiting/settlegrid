@@ -207,7 +207,7 @@ describe('scaffold', () => {
     expect(pkg.scripts.build).toBe('tsc')
     expect(pkg.scripts.start).toBe('node dist/server.js')
     expect(pkg.type).toBe('module')
-    expect(pkg.dependencies['@settlegrid/mcp']).toBe('^0.4.0')
+    expect(pkg.dependencies['@settlegrid/mcp']).toBe('^0.5.0')
   })
 
   it.each(['blank', 'mcp-server', 'openapi', 'rest-api'] as const)(
@@ -217,7 +217,7 @@ describe('scaffold', () => {
       cleanupDirs.push(config.targetDir)
       await scaffold(config)
       const pkg = await fs.readJson(path.join(config.targetDir, 'package.json'))
-      expect(pkg.dependencies['@settlegrid/mcp']).toBe('^0.4.0')
+      expect(pkg.dependencies['@settlegrid/mcp']).toBe('^0.5.0')
     },
   )
 
