@@ -56,7 +56,7 @@ const glossaryTerms = [
   {
     name: 'Metering',
     definition:
-      'Real-time measurement of AI service usage at the individual call level. SettleGrid meters every invocation with atomic Redis operations on the hot path, tracking call count, token usage, byte transfer, or execution time depending on the pricing model.',
+      'Real-time measurement of AI service usage at the individual call level. The SettleGrid SDK sends the price of a call as it completes, worked out from calls, tokens, bytes, or execution time, depending on the pricing model.',
     link: '/learn/how-to/how-to-create-mcp-tool',
   },
   {
@@ -146,7 +146,7 @@ const glossaryTerms = [
   {
     name: 'Budget Controller',
     definition:
-      'A real-time spending limit system that prevents AI agents or consumers from exceeding predetermined budgets. SettleGrid enforces budgets at the per-call level with atomic balance checks, ensuring agents cannot overspend even under concurrent request load.',
+      'A spending limit for AI agents or other consumers. In SettleGrid, a consumer can set a daily, weekly, or monthly limit for each tool they hold credits for, and a charge that would pass the limit is refused.',
     link: '/use-cases',
   },
   {

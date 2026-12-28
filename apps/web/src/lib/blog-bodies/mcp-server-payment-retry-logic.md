@@ -362,7 +362,7 @@ export async function handleStatusTool(
 }
 ```
 
-Setting `debug: true` in non-production environments forces synchronous metering, which means the meter call completes before the response returns. This makes it easier to verify metering behavior in integration tests because you can assert on the meter result in the same tick. In production, metering is fire-and-forget and does not add to response latency.
+The SDK waits for the charge before the response returns, so billing time is part of your tool's response time. Setting `debug: true` in non-production environments makes a failed charge throw, so an integration test fails when a call isn't charged. Without it, a failed charge is reported as one line on stderr and the response is still returned.
 
 The `timeoutMs: 3000` setting is deliberately shorter than the SDK default of 5000ms. For a status-checking tool where the underlying call is fast, a 5-second billing timeout is longer than the tool response the agent expects. Tune this value to the p99 of your own tool's execution time.
 
@@ -395,7 +395,7 @@ async function runDeepAnalysis(data: unknown): Promise<{ summary: string }> {
 // Local dev config
 const sg = settlegrid.init({
   toolSlug: 'research-tool',
-  debug: true,       // Synchronous metering — easier to test
+  debug: true,       // Throw when a call can't be charged
   timeoutMs: 3000,   // Fail fast in tests
   pricing: {
     defaultCostCents: 2,
@@ -498,7 +498,7 @@ Note: `runVectorSearch` and `runDeepAnalysis` are placeholders for your real too
 
 ### Preflight credit validation before expensive compute
 
-One case the retry harness above does not cover: `InsufficientCreditsError` that surfaces *after* your tool has already done expensive work. If your `analyze` method runs a 10-second embedding pipeline before `sg.wrap()` meters the call, and the consumer's balance is 8 cents when the method costs 10, the work was wasted.
+One case the retry harness above does not cover: `InsufficientCreditsError` that surfaces *after* your tool has already done expensive work. If you call `sg.meter()` yourself after a 10-second embedding pipeline, and the consumer's balance is 8 cents when the method costs 10, the work was wasted.
 
 `sg.validateKey()` lets you check balance before executing:
 
@@ -568,7 +568,7 @@ export async function handleExpensiveAnalyze(
     }
   }
 
-  // Balance confirmed sufficient — proceed with expensive computation
+  // The last known balance is sufficient — proceed with expensive computation
   const result = await runExpensiveCompute(args.input)
 
   // Meter after successful execution
@@ -582,11 +582,13 @@ export async function handleExpensiveAnalyze(
 
 The preflight check adds one round-trip to SettleGrid, but that round-trip is covered by the in-memory LRU cache (default TTL: 5 minutes, configurable via `cacheTtlMs`). If the agent called another method on the same key within the last five minutes, `validateKey()` returns the cached result with no network call. The latency cost in practice is close to zero for active consumers.
 
+The cached balance can be out of date, and overlapping calls can pass the check together, so a preflight check prevents most wasted work but not all of it. SettleGrid checks the stored balance when `sg.meter()` charges the call, so the charge can still fail after the compute has run. The check that `sg.wrap()` makes before your handler has the same limit.
+
 ### Testing each error path with your own key
 
 Use your own consumer key to exercise every branch of your error handler before going live. Use a key with no remaining credit balance to trigger `InsufficientCreditsError`, use malformed strings to trigger `InvalidKeyError`, and use the SettleGrid dashboard to temporarily rate-limit a key to exercise `RateLimitedError`.
 
-With `debug: true`, metering is synchronous — you can write assertions immediately after the handler returns:
+The SDK waits for the charge before it returns, so you can write assertions immediately after the handler returns:
 
 ```typescript
 // Example test sketch (using any test framework)
@@ -611,7 +613,7 @@ The patterns in this guide reduce those failure modes to manageable ones:
 
 - **Structured error payloads** with machine-readable `code` and `retryable` fields let agents branch on failure type rather than treating all errors identically.
 - **Idempotency wrappers** using client-supplied request IDs and `sg.meter()` prevent duplicate charges from agent retry loops.
-- **Preflight `sg.validateKey()` checks** surface `InsufficientCreditsError` before expensive compute runs, not after.
+- **Preflight `sg.validateKey()` checks** catch most insufficient balances before expensive compute runs. The charge itself can still fail afterwards.
 - **Graceful degradation** on `TimeoutError` and `SettleGridUnavailableError` keeps the tool available during billing infrastructure outages, with explicit logging so degraded invocations are visible.
 - **Exponential backoff** on `NetworkError` and transient errors prevents agent retry storms from amplifying infrastructure issues.
 

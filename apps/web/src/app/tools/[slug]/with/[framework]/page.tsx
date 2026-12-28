@@ -199,7 +199,7 @@ export default async function ToolFrameworkPage({
         '@type': 'HowToStep',
         position: 4,
         name: 'Run your agent',
-        text: `Execute your ${fw.name} agent. SettleGrid will meter each call and deduct from your credit balance automatically.`,
+        text: `Execute your ${fw.name} agent. SettleGrid deducts the price of a successful call from your credit balance.`,
       },
     ],
     tool: {
@@ -337,9 +337,8 @@ export default async function ToolFrameworkPage({
                       <h3 className="font-semibold text-gray-100">Run your agent</h3>
                     </div>
                     <p className="text-sm text-gray-400 ml-10">
-                      Execute your {fw.name} agent. SettleGrid automatically meters each call to{' '}
-                      {tool.name} and deducts from your credit balance. No rate limits beyond your
-                      purchased credits.
+                      Execute your {fw.name} agent. SettleGrid deducts the price of a successful call to{' '}
+                      {tool.name} from your credit balance.
                     </p>
                   </div>
                 </div>

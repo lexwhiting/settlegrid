@@ -47,7 +47,7 @@ const sg = settlegrid.init({
 const billedHandler = sg.wrap(myHandler)
 ```
 
-Every call validates the consumer's API key, checks their credit balance, executes your function, and meters usage — all with a single Redis balance check on the hot path.
+Every call validates the consumer's API key, checks their credit balance, executes your function, and waits for the charge before it returns the result.
 
 Or scaffold a complete project instantly:
 
@@ -64,7 +64,7 @@ npx create-settlegrid-tool
 |  | SettleGrid | Stripe Billing | Nevermined | Paid.ai |
 |---|:---:|:---:|:---:|:---:|
 | **Protocol support** | 14 tracked (9 brokered + 2 detection + 3 emerging) | REST only | x402 / DeFi | MCP only |
-| **Real-time metering** | Redis hot path | Batch only | On-chain | Per-call |
+| **Real-time metering** | Per call | Batch only | On-chain | Per-call |
 | **Built-in discovery** | 8+ registries | None | None | None |
 | **Multi-hop settlement** | Yes | No | Yes | No |
 | **Agent identity (KYA)** | Yes | No | No | No |
@@ -132,7 +132,7 @@ ACTP (Alipay's Agentic Commerce Trust Protocol) &middot; EMVCo agent payments &m
 ## Features
 
 **Billing & Metering**
-- A single Redis balance check on the hot path, on every call
+- Credit balance checked before each call, and the charge sent as the call completes
 - Budget enforcement — HTTP 402 when exceeded
 - Multi-hop settlement across agent chains — each hop settled as it completes
 

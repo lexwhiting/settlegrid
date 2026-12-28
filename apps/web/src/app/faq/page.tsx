@@ -76,7 +76,7 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
     faqs: [
       {
         q: 'How fast is the billing middleware?',
-        a: 'The SDK uses an in-memory LRU cache for key validation (5-minute TTL) and fires metering requests asynchronously via Redis DECRBY on the hot path. Typical overhead is under 10ms — well below the threshold users would notice.',
+        a: 'Each call takes at least one request to SettleGrid: after your tool runs, the SDK sends the charge and waits for the answer before it returns the result. Key validation uses an in-memory LRU cache (5-minute TTL), so repeat calls with the same key skip that request. If a charge fails, the result is still returned and the SDK writes one line to stderr.',
       },
       {
         q: 'Can I set different prices for different methods?',
@@ -221,7 +221,7 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
       },
       {
         q: 'How is SettleGrid different from Stripe or Orb?',
-        a: "Stripe is a payment processor. Orb is a usage-based billing platform for SaaS. SettleGrid is an AI-native settlement layer purpose-built for the AI economy. Key differences: (1) Discovery — SettleGrid includes a built-in marketplace, Discovery API, and MCP Discovery Server so AI agents can find and pay for your services automatically. (2) Metering — real-time metering with atomic Redis balance checks on the hot path, not batch billing. (3) Multi-protocol — the Smart Proxy brokers 9 agent payment protocols (MCP, x402, Stripe MPP, AP2, ACP, UCP, Visa TAP, Mastercard Verifiable Intent, Circle Nanopayments) with detection adapters for 2 more (L402, KYAPay) and tracks 3 emerging rails (ACTP, EMVCo agent payments, DRAIN), versus Stripe/Orb's REST-only approach. (4) Progressive pricing — 0% take rate on your first $1K/mo. (5) Agent-native — budget delegation, KYA identity, multi-hop settlement for autonomous agent workflows.",
+        a: "Stripe is a payment processor. Orb is a usage-based billing platform for SaaS. SettleGrid is an AI-native settlement layer purpose-built for the AI economy. Key differences: (1) Discovery — SettleGrid includes a built-in marketplace, Discovery API, and MCP Discovery Server so AI agents can find and pay for your services automatically. (2) Metering — each call is checked against prepaid credit, and its charge is sent as it completes, not in batches later. (3) Multi-protocol — the Smart Proxy brokers 9 agent payment protocols (MCP, x402, Stripe MPP, AP2, ACP, UCP, Visa TAP, Mastercard Verifiable Intent, Circle Nanopayments) with detection adapters for 2 more (L402, KYAPay) and tracks 3 emerging rails (ACTP, EMVCo agent payments, DRAIN), versus Stripe/Orb's REST-only approach. (4) Progressive pricing — 0% take rate on your first $1K/mo. (5) Agent-native — budget delegation, KYA identity, multi-hop settlement for autonomous agent workflows.",
       },
     ],
   },

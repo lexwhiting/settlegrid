@@ -60,7 +60,7 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
   faqs: [
     {
       q: 'How fast is the billing middleware?',
-      a: 'The SDK uses an in-memory LRU cache for key validation (5-minute TTL) and fires metering requests asynchronously via Redis DECRBY on the hot path. Typical overhead is under 10ms — well below the threshold users would notice.',
+      a: 'Each call takes at least one request to SettleGrid: after your tool runs, the SDK sends the charge and waits for the answer before it returns the result. Key validation uses an in-memory LRU cache (5-minute TTL), so repeat calls with the same key skip that request. If a charge fails, the result is still returned and the SDK writes one line to stderr.',
     },
     {
       q: 'What happens if the SettleGrid API is down?',
@@ -80,7 +80,7 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
     },
     {
       q: 'How do I test my integration before going live?',
-      a: 'Initialize the SDK with debug: true for debug logging and synchronous metering, then call your tool with your own consumer API key (prefixed sg_live_) and a small credit balance. Each invocation appears in your dashboard, so you can verify metering end-to-end before sharing the tool.',
+      a: 'Initialize the SDK with debug: true so that a call that can\'t be charged throws an error, then call your tool with your own consumer API key (prefixed sg_live_) and a small credit balance. Each invocation appears in your dashboard, so you can verify metering end-to-end before sharing the tool.',
     },
     {
       q: 'Can I attach custom metadata to invocations?',
@@ -1077,7 +1077,7 @@ server.tool('get-forecast', getForecast)`} />
       displayName?: string    // Optional display name
     }>
   }
-  debug?: boolean           // Enable debug logging
+  debug?: boolean           // Throw when a call can't be charged
   cacheTtlMs?: number       // Key validation cache TTL (default: 5min)
   timeoutMs?: number        // API timeout (default: 5000ms)
 }`} />
@@ -1944,7 +1944,7 @@ curl -X POST https://settlegrid.ai/api/proxy/your-tool \\
 
           <Section title="Edge Caching" id="edge-caching">
             <p className="text-sm text-gray-600 dark:text-gray-400 mb-4">
-              SettleGrid&apos;s Smart Proxy includes an edge caching layer that reduces latency for frequently accessed tool responses. When a tool response is cacheable, subsequent identical requests are served from the edge, resulting in sub-10ms response times.
+              SettleGrid&apos;s Smart Proxy includes an edge caching layer that reduces latency for frequently accessed tool responses. When a tool response is cacheable, subsequent identical requests are served from the cache.
             </p>
             <h3 className="text-lg font-semibold text-indigo dark:text-gray-100 mb-3">Cache Behavior</h3>
             <ul className="space-y-2 text-sm text-gray-600 dark:text-gray-400 mb-4 list-disc list-inside">

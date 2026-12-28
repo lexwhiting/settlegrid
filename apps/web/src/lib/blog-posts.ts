@@ -160,13 +160,13 @@ export const BLOG_POSTS: BlogPost[] = [
         id: 'step-3-wrap',
         heading: 'Step 3: Wrap Your Handler',
         content:
-          'The core integration is two lines of code. Import `settlegrid` from `@settlegrid/mcp`, initialize it with your tool slug and price, and wrap your existing handler:\n\n`const sg = settlegrid.init({ toolSlug: "my-tool", pricing: { defaultCostCents: 5 } })`\n`const billed = sg.wrap(yourHandler)`\n\nThat is it. The `wrap` function intercepts every tool call, verifies the caller has sufficient credits, meters the usage, and settles the payment after your handler returns a successful response. Failed calls are not charged. Rate-limited calls return structured errors that agents can retry.\n\nYour handler code does not change at all. The `wrap` function is transparent: it passes the same input to your handler and returns the same output to the caller. The only difference is that each call is now metered and billed.',
+          'The core integration is two lines of code. Import `settlegrid` from `@settlegrid/mcp`, initialize it with your tool slug and price, and wrap your existing handler:\n\n`const sg = settlegrid.init({ toolSlug: "my-tool", pricing: { defaultCostCents: 5 } })`\n`const billed = sg.wrap(yourHandler)`\n\nThat is it. The `wrap` function checks the caller\'s credit before each call, runs your handler, and sends the charge after a successful response. Failed calls are not charged. Rate-limited calls return structured errors that agents can retry.\n\nYour handler code does not change at all. The `wrap` function is transparent: it passes the same input to your handler and returns the same output to the caller. The only difference is that calls now go through billing.',
       },
       {
         id: 'step-4-deploy',
         heading: 'Step 4: Deploy and Publish',
         content:
-          'Deploy your MCP server to any hosting provider. The SDK is runtime-agnostic and works in Node.js, Deno, and Bun. For serverless deployments, the SDK batches metering events and flushes them asynchronously to avoid adding latency.\n\nPublish your tool to the SettleGrid marketplace from your dashboard (Dashboard → Tools → New Tool) — or programmatically with `PUT /api/tools/publish` using your API key. Your listing appears in the explore page, category pages, search results, and the Discovery API that AI agents use to find tools. Listings go live within minutes.\n\nConnect Stripe for payouts in the SettleGrid dashboard under Settings. SettleGrid uses Stripe Connect to pay tool publishers. Earnings transfer to your Stripe balance automatically on a daily payout run, and Stripe deposits to your bank on its standard schedule. Progressive take rate: 0% on your first $1K/mo of revenue.',
+          'Deploy your MCP server to any hosting provider. The SDK is runtime-agnostic and works in Node.js, Deno, and Bun. The SDK waits for each charge before it returns the result, so a serverless host that stops the process after the reply cannot interrupt it.\n\nPublish your tool to the SettleGrid marketplace from your dashboard (Dashboard → Tools → New Tool) — or programmatically with `PUT /api/tools/publish` using your API key. Your listing appears in the explore page, category pages, search results, and the Discovery API that AI agents use to find tools. Listings go live within minutes.\n\nConnect Stripe for payouts in the SettleGrid dashboard under Settings. SettleGrid uses Stripe Connect to pay tool publishers. Earnings transfer to your Stripe balance automatically on a daily payout run, and Stripe deposits to your bank on its standard schedule. Progressive take rate: 0% on your first $1K/mo of revenue.',
       },
       {
         id: 'step-5-profit',
@@ -498,11 +498,11 @@ export const BLOG_POSTS: BlogPost[] = [
       },
       {
         question: 'How do I test free tier behavior locally?',
-        answer: 'Initialize a separate test instance with debug: true (synchronous metering) and cacheTtlMs: 0 (disabled cache). Call sg.clearCache() between test cases that change key state, and test with your own sg_live_ consumer key and a small credit balance.',
+        answer: 'Initialize a separate test instance with debug: true (a call that can\'t be charged throws) and cacheTtlMs: 0 (disabled cache). Call sg.clearCache() between test cases that change key state, and test with your own sg_live_ consumer key and a small credit balance.',
       },
       {
         question: 'What happens when a caller exceeds the free tier and tries a paid method?',
-        answer: 'The SDK throws InsufficientCreditsError before your handler runs, so you incur no compute cost for blocked calls. Catch the error in your dispatcher and return a 402 response with an upgrade prompt linking to settlegrid.ai/pricing.',
+        answer: 'If the balance the SDK has for the caller is too low, it throws InsufficientCreditsError and your handler does not run. That balance is cached (5 minutes by default), so if the credit ran out in the meantime, your handler runs and the charge after it fails. Catch the error in your dispatcher and return a 402 response with an upgrade prompt linking to settlegrid.ai/pricing.',
       },
     ],
     relatedSlugs: [

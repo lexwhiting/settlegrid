@@ -106,7 +106,7 @@ const jsonLdFaq = {
       name: 'How does per-call billing work for MCP tools?',
       acceptedAnswer: {
         '@type': 'Answer',
-        text: 'When an AI agent calls a billed MCP tool, the billing layer checks the caller\'s balance, executes the tool, records the usage event, deducts the per-call price from the caller\'s credits, and returns the result. Failed calls are not charged. The entire flow adds a single Redis balance check on the hot path, with metering batched asynchronously.',
+        text: 'When an AI agent calls a billed MCP tool, the billing layer checks the caller\'s balance, executes the tool, records the usage event, deducts the per-call price from the caller\'s credits, and returns the result. Failed calls are not charged. The SettleGrid SDK waits for the charge before it returns the result.',
       },
     },
     {
@@ -122,7 +122,7 @@ const jsonLdFaq = {
       name: 'How do MCP tool developers get paid?',
       acceptedAnswer: {
         '@type': 'Answer',
-        text: 'SettleGrid pays tool developers through Stripe Connect. Earnings transfer to the developer\'s Stripe balance on a rolling 7-day schedule. The free tier offers 0% take rate on the first $1K/mo of revenue, meaning developers keep 100% of their earnings up to that threshold.',
+        text: 'SettleGrid pays tool developers through Stripe Connect. Earnings transfer to the developer\'s Stripe balance on a daily payout run, and Stripe deposits to the bank on its standard schedule. The free tier offers 0% take rate on the first $1K/mo of revenue, meaning developers keep 100% of their earnings up to that threshold.',
       },
     },
     {
@@ -130,7 +130,7 @@ const jsonLdFaq = {
       name: 'How much latency does MCP billing add?',
       acceptedAnswer: {
         '@type': 'Answer',
-        text: 'SettleGrid keeps per-call billing overhead minimal. The billing layer performs a single Redis lookup for balance verification on the hot path, executes the tool handler, and batches metering events asynchronously. For serverless deployments, events are flushed at the end of the invocation.',
+        text: 'SettleGrid keeps per-call billing overhead minimal. The SDK caches key validation in memory for five minutes, checks the credit balance, executes the tool handler, and waits for the charge before it returns the result. A serverless host that stops the process after the reply cannot interrupt the charge.',
       },
     },
   ],
@@ -146,7 +146,7 @@ const SECTIONS = [
     heading: 'What Is MCP Billing?',
     paragraphs: [
       'MCP billing is per-call payment infrastructure for AI tools built on the Model Context Protocol. It enables developers to charge a fixed amount for every successful invocation of their tool, turning free MCP servers into revenue-generating products. Over 12,770 MCP servers exist on PulseMCP alone, yet less than 5% generate any revenue. MCP billing solves this by making monetization as simple as adding two lines of code.',
-      'The billing layer sits between the AI agent (the caller) and the MCP tool handler (the developer\'s code). When an agent calls a billed tool, the billing layer verifies the caller has sufficient credits, executes the tool, records the usage, and settles the payment. Failed calls are not charged. The entire flow adds a single Redis balance check on the hot path, with metering batched asynchronously.',
+      'The billing layer sits between the AI agent (the caller) and the MCP tool handler (the developer\'s code). When an agent calls a billed tool, the billing layer verifies the caller has sufficient credits, executes the tool, records the usage, and settles the payment. Failed calls are not charged. The SettleGrid SDK waits for the charge before it returns the result.',
       'SettleGrid is the leading MCP billing platform. Its hosted Smart Proxy brokers payments across 9 agent payment protocols (MCP, x402, Stripe MPP, AP2, ACP, UCP, Visa TAP, Mastercard Verifiable Intent, Circle Nanopayments), has detection adapters for 2 more (L402, KYAPay), and tracks 3 emerging rails (ACTP, EMVCo agent payments, DRAIN) through a single SDK integration. According to Anthropic, the MCP SDK has been downloaded over 97 million times, making MCP the dominant standard for AI tool calling.',
     ],
   },
@@ -155,7 +155,7 @@ const SECTIONS = [
     heading: 'How Does the Payment Flow Work?',
     paragraphs: [
       'The MCP billing payment flow has six steps that execute in sequence on every tool call. Step 1: The AI agent discovers the tool through a registry, directory, or Discovery API and reads the pricing metadata. Step 2: The agent sends a tool call request to the MCP server. Step 3: The billing layer intercepts the request and checks the caller\'s credit balance against the tool\'s per-call price.',
-      'Step 4: If the caller has sufficient credits, the billing layer passes the request to the tool handler and starts a metering event. Step 5: The tool handler executes and returns a result. Step 6: The billing layer records the completed event, deducts the price from the caller\'s balance, and returns the result to the agent. If the tool fails (throws an error or returns an error response), no charge is applied.',
+      'Step 4: If the caller has sufficient credits, the billing layer passes the request to the tool handler. Step 5: The tool handler executes and returns a result. Step 6: The billing layer records the completed event, deducts the price from the caller\'s balance, and returns the result to the agent. If the tool handler throws an error, no charge is applied.',
       'This pay-on-success model ensures agents only pay for value received. It also incentivizes tool developers to build reliable, fast, and accurate tools, because unreliable tools generate fewer successful calls and therefore less revenue.',
     ],
   },
@@ -173,7 +173,7 @@ const SECTIONS = [
     heading: 'How Do Settlement and Payouts Work?',
     paragraphs: [
       'Settlement is the process of transferring money from the consumer (the AI agent operator who pays for tool calls) to the developer (the person who built and hosts the tool). SettleGrid handles settlement automatically through Stripe Connect, the same infrastructure used by Shopify, Lyft, and other marketplaces.',
-      'Consumers prepay credits into their SettleGrid balance. Each successful tool call deducts credits from the consumer\'s balance in real time. Developer earnings accumulate in their SettleGrid account and transfer to their Stripe balance on a rolling 7-day schedule. The free tier includes a 0% take rate on the first $1,000 per month of revenue.',
+      'Consumers prepay credits into their SettleGrid balance. The price of a successful tool call is deducted from the consumer\'s balance when its charge is recorded. Developer earnings accumulate in their SettleGrid account and transfer to their Stripe balance on a daily payout run. The free tier includes a 0% take rate on the first $1,000 per month of revenue.',
       'SettleGrid supports multiple consumer-side payment protocols: MCP (native SDK billing), x402 (Coinbase / Linux Foundation crypto), Stripe MPP (Stripe fiat, pending GA), Visa TAP (card networks), plus AP2, ACP, UCP, Mastercard Verifiable Intent, and Circle Nanopayments — a total of 9 brokered by the Smart Proxy. Detection adapters are in place for L402 and KYAPay; emerging rails (ACTP, EMVCo agent payments, DRAIN) are tracked as upstream specs mature. Regardless of which protocol the consumer uses to pay, the developer always receives payouts through Stripe Connect in their local currency.',
     ],
   },
@@ -182,7 +182,7 @@ const SECTIONS = [
     heading: 'How Do I Add Billing to My MCP Tool?',
     paragraphs: [
       'Adding SettleGrid billing to an existing MCP tool requires two lines of code. First, install the SDK: npm install @settlegrid/mcp. Then wrap your handler with the billing layer. The SDK exports a settlegrid.init() function that creates a billing context, and a sg.wrap() function that wraps your handler with metering and payment settlement.',
-      'The wrap function is transparent: it passes the same input to your handler and returns the same output to the caller. Your tool code does not change at all. The only difference is that each successful call is now metered and billed. Rate-limited calls return structured error responses that agents can interpret and retry.',
+      'The wrap function is transparent: it passes the same input to your handler and returns the same output to the caller. Your tool code does not change at all. The only difference is that calls now go through billing. Rate-limited calls return structured error responses that agents can interpret and retry.',
       'After wrapping your handler, deploy your MCP server to any hosting provider (Vercel, Railway, Fly.io, or your own infrastructure) and publish to the SettleGrid marketplace from your dashboard (Dashboard → Tools → New Tool — or programmatically via PUT /api/tools/publish with your API key). Your tool listing goes live within minutes and becomes discoverable by AI agents through the Discovery API, the MCP Discovery Server, and the explore marketplace.',
     ],
   },

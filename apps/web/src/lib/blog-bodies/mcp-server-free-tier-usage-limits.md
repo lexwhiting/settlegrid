@@ -1,4 +1,4 @@
-If you are shipping an MCP tool server and want to let users try it for free before asking them to pay, you need two things: a way to track how many calls an API key has made, and a hard gate that stops free-tier callers when they hit the limit. This tutorial walks through exactly that — configuring **MCP server free tier usage limits** using the `@settlegrid/mcp` SDK, with TypeScript code you can copy directly into a project.
+If you are shipping an MCP tool server and want to let users try it for free before asking them to pay, you need two things: a way to track how many calls an API key has made, and a credit check in front of your paid methods. This tutorial walks through exactly that — configuring **MCP server free tier usage limits** using the `@settlegrid/mcp` SDK, with TypeScript code you can copy directly into a project.
 
 By the end you will have:
 
@@ -16,9 +16,11 @@ SettleGrid does not have a separate "free tier" concept as a first-class configu
 
 **1. Zero-cost methods.** When you set `costCents: 0` for a method (or set `defaultCostCents: 0` for the entire tool), calls to that method are still validated — the API key must be present and valid — but the consumer's credit balance is not decremented. This gives you authenticated, metered, free access.
 
-**2. Credit balance exhaustion.** Paid methods (those with a positive `costCents`) will fail with `InsufficientCreditsError` when the caller's balance hits zero. Since SettleGrid enforces this at the metering layer using a real-time Redis `DECRBY` on the hot path, you do not need to track balances yourself. The SDK surfaces the error, and your handler never runs.
+**2. Credit balance exhaustion.** Before a paid method (one with a positive `costCents`) runs, the SDK compares its price with the balance it has for the caller. If that balance is too low, it throws `InsufficientCreditsError` and your handler does not run.
 
-Put together: you can define a set of methods that are always free, and a set of methods that require credits. A caller with zero balance can still use the free methods. The moment they attempt a paid method without credits, the call is blocked and you return a 402 with an upgrade prompt.
+That balance comes from the key check, and the SDK caches it (5 minutes by default), so it can be out of date. SettleGrid checks the stored balance again when it charges the call, after your handler has run. If the caller's credit ran out in between, or overlapping calls used it up, the charge fails and the work is already done. By default the SDK then writes one line to stderr and still returns the result. With `debug: true` the call throws instead, but your handler has run in that case too.
+
+Put together: you can define a set of methods that are always free, and a set of methods that require credits. A caller with zero balance can still use the free methods. When they attempt a paid method and the SDK sees that their balance is too low, it throws before your handler runs, and you return a 402 with an upgrade prompt.
 
 There is also a third mechanism — `sg.validateKey()` — that lets you read a caller's current balance *before* running any handler, without consuming credits. This is useful for routing: you can check whether the caller has credits and serve them a personalized response (for example, a prompt explaining the paid tier) before they hit a 402 wall.
 
@@ -91,11 +93,7 @@ Here is a free-tier handler — `search` costs zero cents, so it runs for any va
 ```typescript
 import { InvalidKeyError, InsufficientCreditsError } from '@settlegrid/mcp';
 
-// Free handler: costCentsOverride: 0 makes this explicit,
-// overriding whatever the pricing map says for the 'search' method.
-// Using costCentsOverride here is redundant given our pricing config,
-// but it documents intent clearly and protects against accidental
-// future pricing map changes.
+// Free handler: the pricing map sets the price of 'search' to 0 cents.
 const billedSearch = sg.wrap(
   async (args: { query: string; limit?: number }) => {
     const results = await runVectorSearch(args.query, args.limit ?? 10);
@@ -105,10 +103,7 @@ const billedSearch = sg.wrap(
       note: 'Upgrade to access deep analysis on these results.',
     };
   },
-  {
-    method: 'search',
-    costCentsOverride: 0,
-  }
+  { method: 'search' }
 );
 ```
 
@@ -125,12 +120,12 @@ const billedAnalyze = sg.wrap(
   },
   {
     method: 'analyze',
-    // No costCentsOverride here — the pricing map's costCents: 10 applies
+    // The pricing map's costCents: 10 applies
   }
 );
 ```
 
-When `billedAnalyze` is called by a consumer with insufficient credits, the SDK throws `InsufficientCreditsError` before your handler function body ever executes. The credit check happens inside `sg.wrap()`'s prologue, backed by the same Redis balance check that powers the metering layer. Your `runDeepAnalysis` function is not called, so you do not incur any compute cost for blocked calls.
+When `billedAnalyze` is called and the balance the SDK has for the consumer is too low, it throws `InsufficientCreditsError`. `runDeepAnalysis` is not called, so that call costs you no compute. The balance can be as old as the key cache allows (`cacheTtlMs`, 5 minutes by default). If the credit ran out in that time, `runDeepAnalysis` does run, and the charge after it fails. For a tool that is expensive to run, a shorter `cacheTtlMs` makes this less likely at the cost of more key checks. It can't rule it out, because overlapping calls can pass the check together.
 
 Both wrapped handlers expect the caller's API key to arrive in the MCP context object under `headers['x-api-key']` or as a Bearer token in `headers['authorization']`. The SDK's `settlegrid.extractApiKey()` helper handles both formats automatically.
 
@@ -245,7 +240,7 @@ async function handleSearchTool(
     };
   }
 
-  // Route based on balance: both paths use billedSearch (costCentsOverride: 0),
+  // Route based on balance: both paths use billedSearch, which costs 0 cents,
   // so no credits are consumed regardless of which branch runs.
   // The balance check here is purely for personalizing the response.
   if (keyInfo.balanceCents > 0) {
@@ -287,7 +282,7 @@ The default cache TTL of 5 minutes makes local testing awkward: if you call `sg.
 
 Two configuration options fix this:
 
-- `debug: true` switches metering from fire-and-forget to synchronous. By default, the SDK meters asynchronously — it does not wait for the metering call to complete before returning. In debug mode, it waits. This means your test can assert that a call was metered (and that the balance was decremented) before inspecting state.
+- `debug: true` makes a failed charge throw. The SDK always waits for the charge before it returns. By default, a charge that fails is reported as one line on stderr and your handler's result is still returned. In debug mode the call throws the error instead, so a test fails when a call isn't charged.
 - `cacheTtlMs: 0` disables the in-memory LRU cache entirely. Every `validateKey()` or `wrap()` call goes to the network. This is slower, but it means each test run sees the true current state of the key.
 
 Initialize a separate test instance:
@@ -390,7 +385,7 @@ A few additional testing practices worth noting:
 - SettleGrid does not issue separate test keys: every consumer key uses the `sg_live_*` format. During local development, use your own consumer key with a small credit balance.
 - The `cacheTtlMs: 0` setting is only appropriate in test environments. In production, the default 5-minute TTL prevents a key validation round-trip on every single call, which keeps the SDK's per-call latency overhead minimal.
 - If you use a test runner like Vitest or Jest, call `sgTest.clearCache()` in `beforeEach` rather than manually between tests. This ensures each test starts with a clean cache regardless of test ordering.
-- `debug: true` also emits verbose logs to `console.debug`. In a test environment this is useful; suppress it in production by omitting the flag or setting it explicitly to `false`.
+- Leave `debug` off in production. With `debug: true`, a failed charge throws an error after your handler has already run, so the caller does not get the result.
 
 ## Putting It All Together
 
@@ -433,7 +428,7 @@ const billedSearch = sg.wrap(
   async (args: { query: string }) => {
     return { results: await runVectorSearch(args.query) };
   },
-  { method: 'search', costCentsOverride: 0 }
+  { method: 'search' }
 );
 
 // Paid handler

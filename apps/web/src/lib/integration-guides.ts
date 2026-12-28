@@ -501,7 +501,7 @@ Connect the SettleGrid node to other nodes in your workflow to build AI-powered 
 - **Tool invocation pipelines**: Use the Get Tool node to fetch tool details, then an HTTP Request node to call the tool via SettleGrid's proxy endpoint.
 - **Cost monitoring**: Query your SettleGrid usage data and send alerts when spending exceeds thresholds.
 
-All tool invocations through the SettleGrid proxy are metered and billed automatically. View your usage in the SettleGrid dashboard at settlegrid.ai/dashboard.`,
+The SettleGrid proxy deducts the price of a successful call from your credit balance. View your usage in the SettleGrid dashboard at settlegrid.ai/dashboard.`,
       },
     ],
     codeExamples: [

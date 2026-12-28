@@ -87,7 +87,7 @@ const useCases = [
     title: 'AI Startup',
     headline: 'Usage-based billing for your AI product',
     description:
-      'Your AI product charges per token, per inference, or per generation. SettleGrid gives you 6 pricing models out of the box: per-call, per-token, per-byte, per-second, tiered, and outcome-based. Redis balance checks on the hot path mean your users see real-time balance updates. Budget enforcement prevents runaway costs.',
+      'Your AI product charges per token, per inference, or per generation. SettleGrid gives you 6 pricing models out of the box: per-call, per-token, per-byte, per-second, tiered, and outcome-based. The charge for each call is sent as it completes, not in batches later. Buyers can set a spending limit for each tool.',
     example: 'An LLM inference API, an image generation service, a code analysis tool.',
     keyBenefit: '6 pricing models, real-time metering, budget enforcement',
     cta: 'See pricing models →',

@@ -68,7 +68,7 @@ const billedCompletion = sg.wrap(async (args: { prompt: string }) => {
     ],
     billingModel: 'per-token',
     billingModelExplanation:
-      'LLM inference costs scale with token usage. Per-token billing lets you pass through exact costs to end users, set per-user budget caps, and automatically track input vs output token spend across multiple providers. SettleGrid meters tokens from the response metadata and settles in real time, so you never eat costs from runaway prompts.',
+      'LLM inference costs scale with token usage. Per-token billing lets you set a price per token, so what a user pays follows what the call used. The SDK checks the user\'s credit before the call and sends the charge when the call completes. Users can set a spending limit for each tool they hold credits for.',
     tam: '$106B inference market (2025)',
     keywords: [
       'LLM API billing', 'AI inference metering', 'OpenAI billing wrapper',

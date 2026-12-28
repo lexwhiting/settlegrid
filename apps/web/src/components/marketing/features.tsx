@@ -43,8 +43,9 @@ export function Features() {
               <div className="flex flex-col gap-3">
                 <h3 className="text-xl font-medium text-foreground">Meter</h3>
                 <p className="text-sm text-muted-foreground leading-relaxed">
-                  Every call is metered, billed, and budget-enforced with a
-                  single Redis balance check on the hot path.
+                  Each call is checked against the buyer&apos;s credit, and the
+                  charge is sent as the call completes. Buyers can set a
+                  spending limit for each tool.
                 </p>
               </div>
             </div>
