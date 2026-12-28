@@ -1,4 +1,5 @@
 import jscodeshift from 'jscodeshift'
+import type { ASTPath } from 'jscodeshift'
 import {
   buildSettlegridInitStatement,
   buildSgWrapCall,
@@ -12,7 +13,8 @@ import type { Codemod } from './runner.js'
 
 // Method names on express / hono / koa / fastify app instances that
 // register HTTP route handlers. `use` is excluded — it's for middleware,
-// not a billable endpoint.
+// not a billable endpoint. So is `options`: browsers send those requests
+// before a cross-origin call, and never with a key.
 const REST_METHODS = new Set([
   'get',
   'post',
@@ -20,9 +22,60 @@ const REST_METHODS = new Set([
   'delete',
   'patch',
   'head',
-  'options',
   'all',
 ])
+
+export type RestFramework = 'express' | 'fastify' | 'hono' | 'koa'
+
+/** The frameworks that packages belong to: `koa` for `@koa/router`, for example. */
+export function restFrameworksOf(packageNames: string[]): RestFramework[] {
+  return (['express', 'fastify', 'hono', 'koa'] as const).filter((framework) =>
+    packageNames.some((name) => new RegExp(`^@?${framework}(?:$|[/-])`).test(name)),
+  )
+}
+
+/** The import, or the variable and its value, that declares `name` where `path` is. */
+function declarationOf(path: ASTPath, name: string): ASTPath | undefined {
+  let declared = path.scope?.lookup(name)?.getBindings()[name]?.[0]
+  while (declared && !/^(ImportDeclaration|VariableDeclarator)$|Function|Program/.test(declared.node.type)) {
+    declared = declared.parent
+  }
+  return declared
+}
+
+const ROUTER_NAME = /express|fastify|hono|koa|router|server|^app$|App$|^instance$/i
+
+/** Calls that return the router they are made on, or part of it. */
+const CHAINABLE = new Set([...REST_METHODS, 'options', 'route', 'use', 'basePath', 'withTypeProvider'])
+
+/**
+ * Whether routes are registered on `node`: `app`, `this.app`, `app.route('/x')`.
+ * A variable is recognised by what it is set to (`express()`, `new Hono()`) or
+ * by its name, and a parameter or an import by its name. So `axios.post(url, body)`
+ * and `cache.get(key, fallback)` are not routes.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isRouter(path: ASTPath, node: any): boolean {
+  if (node?.type === 'CallExpression' || node?.type === 'NewExpression') {
+    const { callee } = node
+    if (callee.type === 'Identifier' && callee.name === 'require') {
+      return restFrameworksOf([String(node.arguments[0]?.value)]).length > 0
+    }
+    if (callee.type === 'MemberExpression' && CHAINABLE.has(callee.property.name)) {
+      return isRouter(path, callee.object)
+    }
+    return callee.type === 'Identifier' ? ROUTER_NAME.test(callee.name) : isRouter(path, callee)
+  }
+  if (node?.type === 'MemberExpression') return ROUTER_NAME.test(node.property.name ?? '')
+  if (node?.type !== 'Identifier') return false
+  if (ROUTER_NAME.test(node.name)) return true
+  const declared = declarationOf(path, node.name)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const init = (declared?.node as any)?.init
+  return (
+    (init?.type === 'CallExpression' || init?.type === 'NewExpression') && isRouter(declared!, init)
+  )
+}
 
 /**
  * Extract the literal path string from a path argument node.
@@ -80,9 +133,10 @@ function findRouteCallInChain(calleeObject: any): any {
  *   - Chain:  `app.route('/x').get(handler)` (one arg, path walked
  *             up from the enclosing `.route()` call)
  *
- * Only wraps when the handler position holds something that plausibly
- * evaluates to a function, so `someMap.get(key)` / `list.get(idx)` /
- * `app.get('/health')` (no handler) are NOT misidentified as routes.
+ * Only wraps when the call is made on a router and the handler position holds
+ * something that plausibly evaluates to a function, so `someMap.get(key)` /
+ * `list.get(idx)` / `app.get('/health')` (no handler) are NOT misidentified as
+ * routes.
  *
  * Adds the settlegrid import at top and `settlegrid.init(...)` before
  * the first route registration — functional invariant: `const sg = …`
@@ -108,7 +162,7 @@ export const addRestTransform: Codemod = (source, ctx) => {
     if (!callee.property || callee.property.type !== 'Identifier') return false
     if (!REST_METHODS.has(callee.property.name)) return false
     const args = p.node.arguments
-    return Array.isArray(args) && args.length >= 1
+    return Array.isArray(args) && args.length >= 1 && isRouter(p, callee.object)
   })
 
   if (routeCalls.length === 0) return source

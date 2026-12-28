@@ -170,7 +170,7 @@ for any script that wants to drive `settlegrid add` programmatically.
 |---|---|---|
 | `mcp-server` | `@modelcontextprotocol/sdk` in `package.json.dependencies` OR an `import` of it in source | Wraps `server.setRequestHandler(schema, handler)` with `sg.wrap(handler, { method })`, adds `settlegrid.init({ toolSlug, pricing })` before the first `new Server(...)` |
 | `langchain-tool` | `@langchain/core` / `langchain` dep AND a class extending `StructuredTool` / `DynamicStructuredTool` / `Tool` | Wraps each class's `_call` / `invoke` method body with `return await sg.wrap(async () => {...}, { method: this.name })()` |
-| `rest-api` | `express` / `fastify` / `hono` / `koa` / `@hono/node-server` in deps | Wraps every `app.<verb>(path, …, handler)` (including `app.route(path).<verb>(handler)` chains) |
+| `rest-api` | `express` / `fastify` / `hono` / `koa` / `@hono/node-server` in deps | Wraps every `app.<verb>(path, …, handler)` (including `app.route(path).<verb>(handler)` chains) except `options`. A router is recognised by how it is created (`express()`, `new Hono()`) or by its name (`app`, `router`, `server`, …) |
 | `unknown` | No match on the above | Exits 1 unless `--force` is passed |
 
 Detection is bounded (500 files, 5 MB per file, 10 s total) and never

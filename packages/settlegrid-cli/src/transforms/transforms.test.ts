@@ -304,6 +304,33 @@ app.listen(3000)
     expect(wrapCount).toBe(1)
   })
 
+  it('add-rest: leaves calls on other objects, settings and OPTIONS routes alone', () => {
+    const others = `import axios from 'axios'
+import express from 'express'
+const app = express()
+const cache = new Map()
+axios.post('/upstream', body)
+cache.get('key', fallback)
+app.locals.cache.get('key', fallback)
+app.options('/things', cors)
+app.get('trust proxy')
+`
+    const context = { filename: 'app.ts', toolSlug: 'x' }
+    expect(addRestTransform(others, context)).toBe(others)
+
+    const after = addRestTransform(others + "app.get('/things', handler)\n", context)
+    expect(after.match(/, sg\.wrap\(/g)).toHaveLength(1)
+    expect(after).toContain("app.get('/things', sg.wrap(handler, {")
+  })
+
+  it('add-rest: finds routers by what they are set to', () => {
+    const context = { filename: 'app.js', toolSlug: 'x' }
+    for (const router of ["require('express')()", 'express.Router()', 'new Hono()', 'Fastify().withTypeProvider()']) {
+      const after = addRestTransform(`const v1 = ${router}\nv1.get('/things', handler)\n`, context)
+      expect(after).toContain("v1.get('/things', sg.wrap(handler, {")
+    }
+  })
+
   it('add-langchain: AST idempotency ignores comments mentioning "sg.wrap("', () => {
     // Repro for Finding 8 ("textual idempotency false-positive on comments").
     // A method body whose ONLY occurrence of "sg.wrap(" is inside a
