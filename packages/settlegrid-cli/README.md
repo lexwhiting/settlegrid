@@ -5,7 +5,7 @@
 `settlegrid add` detects the repo shape, wraps its handlers with
 [SettleGrid](https://settlegrid.ai) per-call billing, and optionally opens a
 pull request with the changes. Supports local paths and GitHub repos, runs
-in dry-run mode by default, and degrades gracefully to a patch file when no
+without writing files if you pass `--dry-run`, and degrades gracefully to a patch file when no
 GitHub token is available.
 
 ---
@@ -98,21 +98,15 @@ $ settlegrid add --path ./fixtures/mcp-sample --dry-run
 │                   - src/index.ts
 │  skipped files:  (none)
 │  deps to add:   @settlegrid/mcp@^0.4.0
-│  env required:  SETTLEGRID_API_KEY
+│  env required:  (none)
 │
 ◇  preview: src/index.ts
 │
 │  import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-│  import { settlegrid } from '@settlegrid/mcp';
+│  import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 │
-│  const sg = settlegrid.init({
-│    toolSlug: 'mcp-sample',
-│    pricing: { defaultCostCents: 1 }
-│  });
-│
-│  const server = new Server({ name: 'mcp-sample', version: '0.0.0' })
-│
-│  export { server }
+│  import { settlegrid } from '@settlegrid/mcp'
+│  …
 │
 └  dry-run complete — re-run without --dry-run to write changes and update package.json.
 ```
@@ -121,7 +115,7 @@ With `--json`, the same run emits a single line to stdout for scripting:
 
 ```
 $ settlegrid add --path ./fixtures/mcp-sample --dry-run --json
-{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.4.0"},"envVarsRequired":["SETTLEGRID_API_KEY"]},"pr":null,"patchFile":null,"error":null}
+{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.4.0"},"envVarsRequired":[]},"pr":null,"patchFile":null,"error":null}
 ```
 
 `detect` and `transform` match the shapes returned by `detectRepoType()`
@@ -139,7 +133,7 @@ settlegrid add https://github.com/acme/mcp-server --out-branch monetize/v1
 
 Runs the codemod on a freshly-cloned copy, pushes the changes to the
 branch, and opens a PR against `main` with a summary body (changed
-files, added dep, required env vars, how-to-remove instructions). Forks
+files, added dep, how billing works, how-to-remove instructions). Forks
 the upstream automatically if the token lacks push access.
 
 ### Example — local repo, no token
@@ -168,8 +162,8 @@ for any script that wants to drive `settlegrid add` programmatically.
 
 | Detected type | Pattern | Transformation |
 |---|---|---|
-| `mcp-server` | `@modelcontextprotocol/sdk` in `package.json.dependencies` OR an `import` of it in source | Wraps `server.setRequestHandler(schema, handler)` with `sg.wrap(handler, { method })`, adds `settlegrid.init({ toolSlug, pricing })` before the first `new Server(...)` |
-| `langchain-tool` | `@langchain/core` / `langchain` dep AND a class extending `StructuredTool` / `DynamicStructuredTool` / `Tool` | Wraps each class's `_call` / `invoke` method body with `return await sg.wrap(async () => {...}, { method: this.name })()` |
+| `mcp-server` | `@modelcontextprotocol/sdk` in `package.json.dependencies` OR an `import` of it in source | Bills each tool call: the `CallToolRequestSchema` handler, and callbacks of `server.tool()` and `server.registerTool()`. Clients send their SettleGrid API key as `settlegrid-api-key` in `_meta`, or in the `x-api-key` header over HTTP. Listing tools stays free. Tools registered in another way, such as `registerToolTask()`, are left as they are |
+| `langchain-tool` | `@langchain/core` / `langchain` dep AND a class extending `StructuredTool` / `DynamicStructuredTool` / `Tool` | Bills each class's `_call` method, or `invoke` if it has no `_call`. Callers pass their SettleGrid API key with the call: `tool.invoke(input, { configurable: { settlegridKey } })`. LangChain also copies `configurable` values into a run's tracing metadata, so keep traces private |
 | `rest-api` | `express` / `fastify` / `hono` / `koa` / `@hono/node-server` in deps | Bills every `app.<verb>(path, …, handler)` (including `app.route(path).<verb>(handler)` chains) except `options`. Callers send their SettleGrid API key in the `x-api-key` header; a call without a valid key gets a 401, one without enough credit a 402. Remove `billed()` from routes that should stay free, such as a health check. A router is recognised by how it is created (`express()`, `new Hono()`) or by its name (`app`, `router`, `server`, …) |
 | `unknown` | No match on the above | Exits 1 unless `--force` is passed |
 

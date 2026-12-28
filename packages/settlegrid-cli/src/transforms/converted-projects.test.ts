@@ -4,6 +4,7 @@ import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import type { RepoType } from '../detect/index.js'
 import { runTransform } from './runner.js'
 
 // Converts small projects with `runTransform`, then runs each one in its own process and calls it.
@@ -38,6 +39,7 @@ afterEach(async () => {
 
 /** Convert `source`, run `calls` against it and return what was printed, line by line. */
 async function convertAndRun(project: {
+  type?: RepoType
   file: string
   source: string
   calls: string
@@ -55,7 +57,7 @@ async function convertAndRun(project: {
   await fsp.writeFile(path.join(dir, project.file), project.source)
   const { changedFiles } = await runTransform({
     rootDir: dir,
-    detect: { type: 'rest-api', confidence: 1, language: 'ts', entryPoints: [], reasons: [] },
+    detect: { type: project.type ?? 'rest-api', confidence: 1, language: 'ts', entryPoints: [], reasons: [] },
     dryRun: false,
   })
   expect(changedFiles.map((file) => file.path)).toEqual([project.file])
@@ -193,5 +195,116 @@ for (const route of ['/items/7', '/throws']) await call(route, 'good')
 ${REFUSALS}`,
     })
     expect(output).toEqual(['charged get:/items/:id 1', '{"id":"7"}', 'broken', ...REFUSED])
+  }, 30_000)
+})
+
+describe('converted MCP servers', () => {
+  const SERVER = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+const server = new Server({ name: 'x', version: '1.0.0' }, { capabilities: { tools: {} } })
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: 'echo', inputSchema: { type: 'object' } }] }))
+server.setRequestHandler(CallToolRequestSchema, async (request) => ({ content: [{ type: 'text', text: 'echo ' + request.params.arguments.text }] }))
+export default server
+`
+  const calls = `
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import server from './server.js'
+const [near, far] = InMemoryTransport.createLinkedPair()
+const client = new Client({ name: 'test', version: '1.0.0' })
+await Promise.all([server.connect(far), client.connect(near)])
+console.log((await client.listTools()).tools.map((tool) => tool.name).join())
+for (const { name } of (await client.listTools()).tools) {
+  for (const key of ['good', undefined, 'wrong', 'no-credit']) {
+    const _meta = key ? { 'settlegrid-api-key': key } : undefined
+    const result = await client.callTool({ name, arguments: { text: 'hi' }, _meta }).catch(() => ({ isError: true }))
+    console.log(result.isError ? 'refused' : result.content[0].text)
+  }
+}
+process.exit()
+`
+
+  it('Server: bills tools/call and leaves tools/list free', async () => {
+    const output = await convertAndRun({
+      type: 'mcp-server',
+      file: 'server.ts',
+      source: SERVER,
+      calls,
+    })
+    expect(output).toEqual(['echo', 'charged call-tool 1', 'echo hi', 'refused', 'refused', 'refused'])
+  }, 30_000)
+
+  it('Server over HTTP: takes the key from the x-api-key header', async () => {
+    const output = await convertAndRun({
+      type: 'mcp-server',
+      file: 'server.ts',
+      source: SERVER,
+      calls: `
+import { createServer } from 'node:http'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import server from './server.js'
+const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
+await server.connect(transport)
+const http = createServer((req, res) => transport.handleRequest(req, res)).listen(0, '127.0.0.1', async () => {
+  const response = await fetch('http://127.0.0.1:' + http.address().port, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'x-api-key': 'good' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: 'hi' } } }),
+  })
+  console.log((await response.json()).result.content[0].text)
+  process.exit()
+})
+`,
+    })
+    expect(output).toEqual(['charged call-tool 1', 'echo hi'])
+  }, 30_000)
+
+  it('McpServer: bills registerTool() and tool() callbacks under the name of the tool', async () => {
+    const output = await convertAndRun({
+      type: 'mcp-server',
+      file: 'server.ts',
+      source: `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { z } from 'zod'
+const app = new McpServer({ name: 'x', version: '1.0.0' })
+app.registerTool('echo', { inputSchema: { text: z.string() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }] }))
+app.tool('ping', async () => ({ content: [{ type: 'text', text: 'pong' }] }))
+export default app
+`,
+      calls,
+    })
+    expect(output).toEqual([
+      'echo,ping',
+      'charged echo 1', 'echo hi', 'refused', 'refused', 'refused',
+      'charged ping 1', 'pong', 'refused', 'refused', 'refused',
+    ])
+  }, 30_000)
+})
+
+describe('converted LangChain tools', () => {
+  it.each([
+    ['_call', 'StructuredTool', 'schema = z.object({ text: z.string() })'],
+    ['invoke', 'Tool', ''],
+  ])('%s: charges the key in configurable.settlegridKey, refuses the rest', async (method, base, schema) => {
+    const output = await convertAndRun({
+      type: 'langchain-tool',
+      file: 'tool.ts',
+      source: `import { ${base} } from '@langchain/core/tools'
+import { z } from 'zod'
+export class EchoTool extends ${base} {
+  name = 'echo'
+  description = 'd'
+  ${schema}
+  async ${method}(input) { return 'echo ' + input.text }
+}
+`,
+      calls: `
+import { EchoTool } from './tool.js'
+const tool = new EchoTool()
+for (const settlegridKey of ['good', undefined, 'wrong', 'no-credit']) {
+  console.log(await tool.invoke({ text: 'hi' }, { configurable: { settlegridKey } }).catch(() => 'refused'))
+}
+`,
+    })
+    expect(output).toEqual(['charged echo 1', 'echo hi', 'refused', 'refused', 'refused'])
   }, 30_000)
 })

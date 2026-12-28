@@ -1,126 +1,64 @@
-import jscodeshift from 'jscodeshift'
-import {
-  buildSettlegridInitStatement,
-  buildSgWrapCall,
-  ensureSettlegridImport,
-  extractMcpMethodName,
-  findEnclosingStatement,
-  hasSettlegridInit,
-  isAlreadySgWrap,
-  looksLikeFunction,
-} from './shared.js'
+import type { Collection, JSCodeshift } from 'jscodeshift'
+import { billedHelper, buildBilledCall, monetize } from './billing.js'
+import { extractMcpMethodName, looksLikeFunction } from './shared.js'
 import type { Codemod } from './runner.js'
 
 /**
- * Match MCP server constructor callees — both bare identifier form
- * (`new Server()`, `new McpServer()`) and namespace form
- * (`new sdk.Server()`, `new mcp.McpServer()`). Without the member
- * form we'd miss repos that import the SDK as a namespace.
+ * The server passes a handler `(request, extra)`, and a tool's callback
+ * `(args, extra)` or, for a tool without parameters, `(extra)`.
  */
+const HELPER_BODY = `    const extra = args[args.length - 1]
+    return sg.wrap(() => handler(...args), options)({}, {
+      metadata: extra?._meta ?? args[0]?.params?._meta,
+      headers: extra?.requestInfo?.headers,
+    })`
+
+/** Whether tools are registered on `node`: `server`, `this.mcp`, or a variable set to `new McpServer()`. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isMcpServerCallee(callee: any): boolean {
-  if (!callee) return false
-  if (callee.type === 'Identifier') {
-    return callee.name === 'Server' || callee.name === 'McpServer'
-  }
-  if (
-    callee.type === 'MemberExpression' &&
-    callee.property &&
-    callee.property.type === 'Identifier'
-  ) {
-    return (
-      callee.property.name === 'Server' ||
-      callee.property.name === 'McpServer'
-    )
-  }
-  return false
+function isServer(j: JSCodeshift, root: Collection, node: any): boolean {
+  if (node?.type === 'MemberExpression') return /server|mcp/i.test(node.property.name ?? '')
+  if (node?.type !== 'Identifier') return false
+  if (/server|mcp/i.test(node.name)) return true
+  const declared = root.find(j.VariableDeclarator, { id: { name: node.name } })
+  return declared.find(j.NewExpression, { callee: { name: 'McpServer' } }).length > 0
 }
 
 /**
- * Transform a file that uses `new Server(...)` +
- * `server.setRequestHandler(schema, handler)` so it:
- *   1. Imports `settlegrid` from '@settlegrid/mcp'.
- *   2. Calls `settlegrid.init({ toolSlug, pricing })` before the
- *      first anchor point (Server construction if visible, else the
- *      first setRequestHandler call — handlers inline `sg.wrap(…)`
- *      so `const sg = …` MUST be hoisted above them, and files that
- *      import their `server` from elsewhere still need the init).
- *   3. Wraps each setRequestHandler's handler argument with
- *      `sg.wrap(handler, { method: <schema-derived-name> })`, skipping
- *      handlers that don't look like functions (defensive against
- *      false positives on similarly-named methods in unrelated code).
+ * Bill the tool calls of an MCP server:
+ *   - `server.setRequestHandler(CallToolRequestSchema, handler)`
+ *   - `server.tool(name, …, handler)` and `server.registerTool(name, config, handler)`
  *
- * Files that don't look like an MCP server (no Server/McpServer
- * construction and no `setRequestHandler` calls) are returned
- * unchanged.
+ * Each handler becomes `billed(handler, { method })`. Other requests, such as
+ * `tools/list`, stay free: clients send them before any call, without a key.
+ *
+ * Files without a tool-call handler are returned unchanged.
  */
-export const addMcpTransform: Codemod = (source, ctx) => {
-  const j = jscodeshift.withParser('tsx')
-  let root
-  try {
-    root = j(source)
-  } catch {
-    // Unparseable TS/JS — don't break the run; the runner will surface it.
-    return source
-  }
+export const addMcpTransform: Codemod = (source, ctx) =>
+  monetize(source, ctx, (j, root) => {
+    let changed = false
+    root.find(j.CallExpression).forEach((p) => {
+      const { callee, arguments: args } = p.node
+      if (callee.type !== 'MemberExpression' || callee.property.type !== 'Identifier') return
+      if (args.length < 2) return
 
-  const serverNews = root
-    .find(j.NewExpression)
-    .filter((p) => isMcpServerCallee(p.node.callee))
+      const isTool = ['tool', 'registerTool'].includes(callee.property.name) && isServer(j, root, callee.object)
+      const method = isTool ? args[0] : extractMcpMethodName(args[0])
+      const isCallHandler = callee.property.name === 'setRequestHandler' && ['call-tool', 'tools/call'].includes(String(method))
+      if (!isTool && !isCallHandler) return
 
-  const setHandlerCalls = root.find(j.CallExpression).filter((p) => {
-    const callee = p.node.callee
-    return (
-      !!callee &&
-      callee.type === 'MemberExpression' &&
-      !!callee.property &&
-      callee.property.type === 'Identifier' &&
-      callee.property.name === 'setRequestHandler'
-    )
-  })
+      const index = isTool ? args.length - 1 : 1
+      if (!looksLikeFunction(args[index])) return
+      args[index] = buildBilledCall(j, args[index], method)
+      changed = true
+    })
 
-  if (serverNews.length === 0 && setHandlerCalls.length === 0) {
-    return source
-  }
-
-  let modified = false
-
-  if (ensureSettlegridImport(j, root)) {
-    modified = true
-  }
-
-  if (!hasSettlegridInit(j, root)) {
-    // Anchor init before the first Server construction if visible;
-    // otherwise before the first setRequestHandler (for repos that
-    // import `server` from elsewhere and only register handlers here).
-    // Either way, init lands above every `sg.wrap(…)` usage so there's
-    // no TDZ ReferenceError at module load.
-    const anchorSource =
-      serverNews.length > 0 ? serverNews.get(0) : setHandlerCalls.get(0)
-    const anchor = findEnclosingStatement(j, anchorSource)
-    if (anchor) {
-      const initStmt = buildSettlegridInitStatement(j, ctx.toolSlug)
-      j(anchor).insertBefore(initStmt)
-      modified = true
+    return {
+      changed,
+      helper: billedHelper(
+        ctx.filename,
+        "Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.",
+        ['...args'],
+        HELPER_BODY,
+      ),
     }
-  }
-
-  setHandlerCalls.forEach((p) => {
-    const args = p.node.arguments
-    if (!Array.isArray(args) || args.length < 2) return
-    const handler = args[1]
-    if (isAlreadySgWrap(handler)) return
-    // Don't wrap obviously-non-function args (defensive against future
-    // refactors or accidental matches on unrelated code that happens to
-    // call a `.setRequestHandler` lookalike).
-    if (!looksLikeFunction(handler)) return
-
-    const methodName = extractMcpMethodName(args[0])
-    const wrapped = buildSgWrapCall(j, handler, methodName)
-    args[1] = wrapped
-    modified = true
   })
-
-  if (!modified) return source
-  return root.toSource({ quote: 'single' })
-}

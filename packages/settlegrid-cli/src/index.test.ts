@@ -123,7 +123,7 @@ describe('settlegrid add — detection + source resolution smoke tests', () => {
     // P2.3: transform summary + dry-run outro.
     expect(result.stdout).toContain('transform summary')
     expect(result.stdout).toContain('@settlegrid/mcp@^0.4.0')
-    expect(result.stdout).toContain('SETTLEGRID_API_KEY')
+    expect(result.stdout).toContain('env required:  (none)')
     expect(result.stdout).toContain('dry-run complete')
   })
 
@@ -370,7 +370,7 @@ describe('settlegrid add — P2.4 PR fallback + token-never-logged smoke tests',
     }
     expect(transform.changedFiles.length).toBeGreaterThan(0)
     expect(transform.addedDependencies['@settlegrid/mcp']).toBeDefined()
-    expect(transform.envVarsRequired).toContain('SETTLEGRID_API_KEY')
+    expect(transform.envVarsRequired).toEqual([])
     // First changed file must contain the wrapped import — the
     // exact assertion the smoke runner's regression guard uses.
     expect(transform.changedFiles[0].after).toContain(

@@ -189,7 +189,7 @@ export async function runTransform(
       changedFiles,
       skipped,
       addedDependencies: {},
-      envVarsRequired: ['SETTLEGRID_API_KEY'],
+      envVarsRequired: [],
     }
   }
 
@@ -278,6 +278,6 @@ export async function runTransform(
     changedFiles: input.dryRun ? changedFiles : actuallyChanged,
     skipped,
     addedDependencies: { '@settlegrid/mcp': SETTLEGRID_MCP_RANGE },
-    envVarsRequired: ['SETTLEGRID_API_KEY'],
+    envVarsRequired: [],
   }
 }

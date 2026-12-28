@@ -73,6 +73,8 @@
     "zod": "^3.23.8"
   },
   "devDependencies": {
+    "@langchain/core": "^0.3.0",
+    "@modelcontextprotocol/sdk": "^1.0.0",
     "@settlegrid/mcp": "*",
     "@types/jscodeshift": "^17.3.0",
     "@types/node": "^22.0.0",

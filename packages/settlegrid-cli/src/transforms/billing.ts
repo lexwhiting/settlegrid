@@ -27,16 +27,19 @@ export function isAlreadyWrapped(source: string): boolean {
   )
 }
 
-/** Build `billed(handler, { method })`. */
+/** Build `billed(handler, { method })`. `method` is a name or an expression. */
 export function buildBilledCall(
   j: JSCodeshift,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   handler: any,
-  method: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  method: any,
 ): ReturnType<JSCodeshift['callExpression']> {
   return j.callExpression(j.identifier('billed'), [
     handler,
-    j.objectExpression([j.property('init', j.identifier('method'), j.literal(method))]),
+    j.objectExpression([
+      j.property('init', j.identifier('method'), typeof method === 'string' ? j.literal(method) : method),
+    ]),
   ])
 }
 
@@ -66,19 +69,20 @@ function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean
 /**
  * Parse `source`, let `billHandlers` change its handlers, and add the billing
  * code they need. `billHandlers` returns whether it changed one, and the source
- * of the `billed()` helper. A file that is already monetized,
+ * of the `billed()` helper if it used that. A file that is already monetized,
  * can't be parsed or has no handler to bill is returned as it is.
  */
 export function monetize(
   source: string,
   ctx: CodemodContext,
-  billHandlers: (j: JSCodeshift, root: Collection) => { changed: boolean; helper: string },
+  billHandlers: (j: JSCodeshift, root: Collection) => { changed: boolean; helper?: string },
 ): string {
   if (isAlreadyWrapped(source)) return source
   // The printer would join a `#!` line and the line after it.
   const shebang = /^#!.*\r?\n/.exec(source)?.[0] ?? ''
   const code = source.slice(shebang.length)
-  const j = jscodeshift.withParser('tsx')
+  // `<string>value` is a cast in a .ts file, and JSX in every other kind of file.
+  const j = jscodeshift.withParser(/\.[mc]?ts$/.test(ctx.filename) ? 'ts' : 'tsx')
   let root: Collection
   try {
     root = j(code)
@@ -102,17 +106,18 @@ function addBilling(
   root: Collection,
   code: string,
   ctx: CodemodContext,
-  helper: string,
+  helper = '',
 ): void {
   const original = j(code)
-  for (const name of ['SettleGridError', 'settlegrid', 'sg', 'billed']) {
+  const imported = ['SettleGridError', 'settlegrid'].filter((name) => name === 'settlegrid' || helper.includes(name))
+  for (const name of [...imported, 'sg', ...(helper ? ['billed'] : [])]) {
     // Declaring it a second time would stop the file from loading.
     if (usesName(j, original, name)) throw new Error(`the file already uses the name "${name}"`)
   }
   const commonJs = isCommonJs(j, root, ctx.filename)
   const sdkImport = commonJs
-    ? `const { SettleGridError, settlegrid } = require('${SETTLEGRID_MCP_IMPORT}')`
-    : `import { SettleGridError, settlegrid } from '${SETTLEGRID_MCP_IMPORT}'`
+    ? `const { ${imported.join(', ')} } = require('${SETTLEGRID_MCP_IMPORT}')`
+    : `import { ${imported.join(', ')} } from '${SETTLEGRID_MCP_IMPORT}'`
   const parse = (statements: string) => j(statements).get().node.program.body
   const added = [...parse(sdkImport), buildSettlegridInitStatement(j, ctx.toolSlug), ...parse(helper)]
 
