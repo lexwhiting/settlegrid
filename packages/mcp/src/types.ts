@@ -188,7 +188,12 @@ export interface InvocationContext {
 export interface WrapOptions {
   /** Override the method name (defaults to 'default'). Must match a key in your pricing config for method-specific pricing. */
   method?: string
-  /** Override pricing for this specific wrapped function (in cents) */
+  /**
+   * Price of this wrapped function, in whole cents. Used in place of the price
+   * that `method` has in your pricing config, with the same unit rules; 0 makes
+   * the call free. Publish the same price for the tool on SettleGrid: a buyer
+   * who pays from general credit is refused above the tool's published price.
+   */
   costCents?: number
   /**
    * Number of units consumed by this invocation for non-per-invocation

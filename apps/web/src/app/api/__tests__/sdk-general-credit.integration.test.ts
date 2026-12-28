@@ -604,3 +604,52 @@ describe('the SDK, for a buyer at their spending limit', () => {
     expect(await period()).toMatchObject({ spent: 101 })
   })
 })
+
+describe('the price of one SDK call', () => {
+  const key = { 'x-api-key': KEY }
+  /** Sends the SDK's requests to the real routes, for a tool that publishes PRICE (5 cents). */
+  async function start(credit: { tool?: number; general?: number }) {
+    await setup(credit)
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
+      if (url.endsWith('/validate-key')) return validateKey(req)
+      return url.endsWith('/meter') ? meter(req) : new Response('{}')
+    })
+  }
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it.each([
+    ['above the default', 50, { tool: 50, general: 0, developer: 50, revenue: 50, calls: 1 }],
+    ['free', 0, { tool: 100, general: 0, developer: 0, revenue: 0, calls: 1 }],
+  ])('sg.wrap() costCents moves that amount: %s', async (_name, costCents, after) => {
+    await start({ tool: 100 })
+    const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: { defaultCostCents: 5 } })
+    expect(await sg.wrap(async () => 'result', { costCents })({}, { headers: key })).toBe('result')
+    expect(await money()).toEqual(after)
+  })
+
+  it('general credit does not pay a wrapped price above the published one, and the tool does not run', async () => {
+    await start({ general: 100 })
+    const before = await money()
+    const tool = vi.fn(async () => 'result')
+    const sg = settlegrid.init({ toolSlug: 'my-tool', debug: true, pricing: { defaultCostCents: 5 } })
+    await expect(sg.wrap(tool, { costCents: 6 })({}, { headers: key })).rejects.toBeInstanceOf(InsufficientCreditsError)
+    expect(tool).not.toHaveBeenCalled()
+    expect(await money()).toEqual(before)
+  })
+
+  it.each(['/api/analyze', '/api/ANALYZE', '/api/analyze/'])(
+    'settlegridMiddleware() charges the price of analyze for %s',
+    async (path) => {
+      await start({ tool: 100 })
+      const pricing = { defaultCostCents: 1, methods: { analyze: { costCents: 20 } } }
+      const run = settlegridMiddleware({ toolSlug: 'my-tool', debug: true, pricing })
+      const reply = await run(new Request(`https://tool.example${path}`, { headers: key }), () => new Response('result'))
+      expect(await reply.text()).toBe('result')
+      expect(await money()).toEqual({ tool: 80, general: 0, developer: 20, revenue: 20, calls: 1 })
+      expect((await pg.query('SELECT method FROM invocations')).rows).toEqual([{ method: 'analyze' }])
+    },
+  )
+})

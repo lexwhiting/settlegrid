@@ -53,7 +53,7 @@ import type {
  * console.log(`SettleGrid SDK v${SDK_VERSION}`)
  * ```
  */
-export const SDK_VERSION = '0.4.0' as const
+export const SDK_VERSION = '0.5.0' as const
 
 // ─── Error re-exports ────────────────────────────────────────────────────────
 
@@ -438,6 +438,13 @@ export const settlegrid = {
 
         const method = wrapOptions?.method ?? 'default'
         const units = wrapOptions?.units
+        const priceCents = wrapOptions?.costCents
+        if (priceCents !== undefined && (!Number.isSafeInteger(priceCents) || priceCents < 0)) {
+          throw new Error(
+            'sg.wrap() requires costCents to be a whole number of cents, 0 or more. ' +
+            `Received: ${String(priceCents)}`
+          )
+        }
 
         return async (
           args: TArgs,
@@ -470,6 +477,7 @@ export const settlegrid = {
             () => handler(args),
             units,
             context?.metadata,
+            priceCents,
           )
         }
       },
