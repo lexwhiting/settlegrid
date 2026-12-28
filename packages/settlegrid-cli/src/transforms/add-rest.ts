@@ -1,18 +1,20 @@
 import jscodeshift from 'jscodeshift'
+import type { MemberExpression } from 'jscodeshift'
 import {
   buildSettlegridInitStatement,
   buildSgWrapCall,
   ensureSettlegridImport,
-  findEnclosingStatement,
   hasSettlegridInit,
   isAlreadySgWrap,
   looksLikeFunction,
 } from './shared.js'
+import { findMethodCalls } from './routers.js'
 import type { Codemod } from './runner.js'
 
 // Method names on express / hono / koa / fastify app instances that
 // register HTTP route handlers. `use` is excluded — it's for middleware,
-// not a billable endpoint.
+// not a billable endpoint. So is `options`: browsers send those requests
+// before a cross-origin call, and never with a key.
 const REST_METHODS = new Set([
   'get',
   'post',
@@ -20,14 +22,14 @@ const REST_METHODS = new Set([
   'delete',
   'patch',
   'head',
-  'options',
   'all',
 ])
 
 /**
  * Extract the literal path string from a path argument node.
  * Returns null if the argument isn't a string literal (dynamic paths
- * like template strings or identifiers fall back to '/' in the caller).
+ * like template strings or identifiers fall back to '/' in the caller,
+ * except where it can't tell a path from something else).
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function extractLiteralPath(arg: any): string | null {
@@ -38,37 +40,16 @@ function extractLiteralPath(arg: any): string | null {
   return null
 }
 
-/**
- * For chain-form calls like `app.route('/users').get(handler)`, walk
- * up the callee chain looking for a `.route()` call. Returns the
- * CallExpression node of the route call itself (or null if the chain
- * doesn't contain one). Callers can then extract the path and — more
- * importantly — confirm a chain's `.get(handler)` actually belongs to
- * a route chain, not to an unrelated object like an Immutable.List
- * that also has a `.get(index)` method.
- */
+/** `get` in `app.get(…)` or `app['get'](…)`. */
+function methodName({ property, computed }: MemberExpression): string | undefined {
+  if (property.type === 'StringLiteral') return property.value
+  return property.type === 'Identifier' && !computed ? property.name : undefined
+}
+
+/** `handler` in `handler as RequestHandler`. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function findRouteCallInChain(calleeObject: any): any {
-  let node = calleeObject
-  while (node && node.type === 'CallExpression') {
-    const cal = node.callee
-    if (
-      cal &&
-      cal.type === 'MemberExpression' &&
-      cal.property &&
-      cal.property.type === 'Identifier' &&
-      cal.property.name === 'route'
-    ) {
-      return node
-    }
-    // Keep walking up the chain.
-    if (cal && cal.type === 'MemberExpression') {
-      node = cal.object
-    } else {
-      break
-    }
-  }
-  return null
+function withoutCast(node: any): any {
+  return /^TS.*(Expression|Assertion)$/.test(node?.type) ? withoutCast(node.expression) : node
 }
 
 /**
@@ -77,17 +58,21 @@ function findRouteCallInChain(calleeObject: any): any {
  *
  * Supports both route-registration forms:
  *   - Direct: `app.get('/x', handler)` (two+ args, path first)
- *   - Chain:  `app.route('/x').get(handler)` (one arg, path walked
- *             up from the enclosing `.route()` call)
+ *   - Chain:  `app.route('/x').get(handler)` (Express: path walked up
+ *             from the enclosing `.route()` call)
  *
- * Only wraps when the handler position holds something that plausibly
- * evaluates to a function, so `someMap.get(key)` / `list.get(idx)` /
- * `app.get('/health')` (no handler) are NOT misidentified as routes.
+ * Only wraps when the file shows that the call is made on a web router (see
+ * `findMethodCalls`) and the handler position holds something that plausibly
+ * evaluates to a function, so `cache.get(key, fallback)` / `list.get(idx)` /
+ * `app.get('/health')` (no handler) are NOT misidentified as routes. A call that
+ * looks like a route on something the file doesn't show is reported, not wrapped,
+ * and so is a route whose handler can't be told.
  *
  * Adds the settlegrid import at top and `settlegrid.init(...)` before
  * the first route registration — functional invariant: `const sg = …`
  * must precede every inline `sg.wrap(…)` or module load hits a TDZ
- * ReferenceError. Files with no route registrations are returned
+ * ReferenceError. If a function registers one, it goes right after the imports at
+ * the top instead, before anything that could call the function. Files with no route registrations are returned
  * unchanged.
  */
 export const addRestTransform: Codemod = (source, ctx) => {
@@ -102,84 +87,97 @@ export const addRestTransform: Codemod = (source, ctx) => {
   // Candidate calls: anything matching `<expr>.<verb>(...)` with at least
   // one arg. Handler/arity-splitting happens below so we can distinguish
   // chain form from direct form and reject non-function handler args.
+  // `app?.get(…)` is an OptionalCallExpression, which is a kind of CallExpression here.
   const routeCalls = root.find(j.CallExpression).filter((p) => {
-    const callee = p.node.callee
-    if (!callee || callee.type !== 'MemberExpression') return false
-    if (!callee.property || callee.property.type !== 'Identifier') return false
-    if (!REST_METHODS.has(callee.property.name)) return false
+    const callee = withoutCast(p.node.callee)
+    if (!/^(Optional)?MemberExpression$/.test(callee?.type)) return false
+    if (!REST_METHODS.has(methodName(callee as MemberExpression) ?? '')) return false
     const args = p.node.arguments
     return Array.isArray(args) && args.length >= 1
   })
 
   if (routeCalls.length === 0) return source
 
+  const calls = findMethodCalls(root.get().node)
+  const notConverted: string[] = []
+
   let modified = false
-  let wrappedAny = false
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const wrapped: any[] = []
 
   if (ensureSettlegridImport(j, root)) modified = true
 
   routeCalls.forEach((p) => {
     const args = p.node.arguments
-    if (!Array.isArray(args) || args.length < 1) return
-    const callee = p.node.callee
-    if (!callee || callee.type !== 'MemberExpression') return
-    const property = callee.property
-    if (!property || property.type !== 'Identifier') return
+    const callee = withoutCast(p.node.callee) as MemberExpression
+    const verb = methodName(callee)
+    const { router, routePath, functions = [] } = calls.get(p.node) ?? {}
+    const handler = args[args.length - 1]
+    if (isAlreadySgWrap(withoutCast(handler))) return
 
-    let pathStr: string
-    let handlerIndex: number
+    // Chain form: `app.route('/x').get(..., handler)`, Express only. Direct
+    // form: `app.<verb>('/x', ..., handler)`. In both, the handler is the last
+    // arg, and anything between it and the path is middleware or options.
+    const isChain = Boolean(routePath) && (!router || router === 'express') && extractLiteralPath(args[0]) === null
+    // Koa: `router.get('name', '/x', handler)`. The name can look like a path,
+    // but nothing else takes a string or pattern second. A second arg from
+    // another file is taken for middleware if the first looks like a path.
+    const second = extractLiteralPath(args[1])
+    const isNamed = !isChain && args.length > 2 && (second !== null || (router === 'koa' && functions[1] === false))
+    const literalPath = isChain ? extractLiteralPath(routePath) : isNamed ? second : extractLiteralPath(args[0])
+    const isUnclear = router === 'koa' && !isNamed && args.length > 2 && !functions[1] && !literalPath?.startsWith('/')
 
-    if (args.length === 1) {
-      // Chain form — must have a `.route(…)` ancestor, otherwise this
-      // call is almost certainly not a route registration (could be
-      // Immutable.List.get(idx), Map.get(key), a custom DSL, etc.).
-      // Skipping is strictly safer than speculatively wrapping a
-      // non-function single arg.
-      const routeCall = findRouteCallInChain(callee.object)
-      if (!routeCall) return
-      const pathArg = Array.isArray(routeCall.arguments)
-        ? routeCall.arguments[0]
-        : null
-      pathStr = extractLiteralPath(pathArg) ?? '/'
-      handlerIndex = 0
-    } else {
-      // Direct form: `app.<verb>('/x', ..., handler)`. Path is arg[0],
-      // handler is the last arg (anything in between is middleware).
-      pathStr = extractLiteralPath(args[0]) ?? '/'
-      handlerIndex = args.length - 1
+    // An object or a string in the handler's place is not a handler. Fastify's
+    // `app.get('/x', options)` has the handler inside `options`, so there a
+    // second arg from elsewhere, which can be either, is not enough.
+    const canBeOptions = router === 'fastify' && args.length === 2
+    const isHandler = functions[args.length - 1] ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
+
+    if (!router || !isHandler || isUnclear || (args.length === 1 && !isChain)) {
+      // On a router, `app.get('setting')` is no route, any other call can be one.
+      // On something the file doesn't show, only a path with a function is
+      // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
+      const looksLikeRoute = router
+        ? args.length > 1 || isChain || isHandler
+        : router === undefined && isHandler && literalPath?.startsWith('/') && (args.length > 1 || isChain)
+      if (looksLikeRoute) notConverted.push(`${verb} ${(!isUnclear && literalPath) || '(path not found)'} (line ${p.node.loc?.start.line})`)
+      return
     }
 
-    const handler = args[handlerIndex]
-    if (isAlreadySgWrap(handler)) return
-    // Don't wrap literal / object / primitive args that happen to land
-    // in the handler slot (defensive against the method-name collisions
-    // noted above).
-    if (!looksLikeFunction(handler)) return
+    const methodKey = `${verb}:${literalPath ?? '/'}`
 
-    const methodKey = `${property.name}:${pathStr}`
-
-    args[handlerIndex] = buildSgWrapCall(j, handler, methodKey)
-    wrappedAny = true
+    args[args.length - 1] = buildSgWrapCall(j, handler, methodKey)
+    wrapped.push(p)
     modified = true
   })
+
+  if (notConverted.length > 0) {
+    ctx.onSkip?.(`these look like routes but are not converted: ${notConverted.join(', ')}`)
+  }
 
   // If we only inserted the import but didn't actually wrap any handler
   // (e.g. every route's handler was non-function), bail out so the
   // file isn't touched at all — a bare import with no init or wrap
   // would be dead weight in the target repo.
-  if (!wrappedAny) return source
+  if (wrapped.length === 0) return source
 
   if (!hasSettlegridInit(j, root)) {
-    // Insert init IMMEDIATELY BEFORE the first route registration so
-    // `const sg = …` precedes every inline `sg.wrap(…)`. See the
-    // P2.3 spec-diff commit for why the spec's literal "before
+    // `const sg = …` must precede every inline `sg.wrap(…)`, at the top level.
+    // See the P2.3 spec-diff commit for why the spec's literal "before
     // app.listen" placement is unsafe here.
-    const firstRouteEnclosing = findEnclosingStatement(j, routeCalls.get(0))
-    if (firstRouteEnclosing) {
-      const initStmt = buildSettlegridInitStatement(j, ctx.toolSlug)
-      j(firstRouteEnclosing).insertBefore(initStmt)
-      modified = true
-    }
+    const { body } = root.get().node.program
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const afterImports = body.findIndex((statement: any) => statement.type !== 'ImportDeclaration')
+    const positions = wrapped.map((path) => {
+      let top = path
+      for (; top.parent.node.type !== 'Program' || /Function/.test(top.node.type); top = top.parent) {
+        // A function can be called before the statement it is in.
+        if (/Function|Method/.test(top.node.type)) return afterImports
+      }
+      return body.indexOf(top.node)
+    })
+    body.splice(Math.min(...positions), 0, buildSettlegridInitStatement(j, ctx.toolSlug))
+    modified = true
   }
 
   if (!modified) return source

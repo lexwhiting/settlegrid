@@ -44,6 +44,8 @@ export interface TransformOutput {
 export interface CodemodContext {
   filename: string
   toolSlug: string
+  /** Called with what the codemod left alone in this file, and why. */
+  onSkip?: (reason: string) => void
 }
 
 export type Codemod = (source: string, ctx: CodemodContext) => string
@@ -228,7 +230,7 @@ export async function runTransform(
     }
 
     try {
-      const after = codemod(before, { filename: rel, toolSlug })
+      const after = codemod(before, { filename: rel, toolSlug, onSkip: (reason) => skipped.push({ path: rel, reason }) })
       if (after === before) continue
       changedFiles.push({ path: rel, before, after })
     } catch (err) {

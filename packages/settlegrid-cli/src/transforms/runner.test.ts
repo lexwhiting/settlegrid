@@ -384,11 +384,16 @@ const app = express()
 app.get('/x', async (_req, res) => { res.json({}) })
 app.listen(3000)
 `
+      const plugin = `export default (app) => {
+  app.get('/y', async (_req, res) => { res.json({}) })
+}
+`
       await fsp.writeFile(
         path.join(dir, 'package.json'),
         JSON.stringify({ name: 'rest-dispatch', dependencies: {} }) + '\n',
       )
       await fsp.writeFile(path.join(dir, 'server.ts'), src)
+      await fsp.writeFile(path.join(dir, 'plugin.js'), plugin)
       const result = await runTransform({
         rootDir: dir,
         detect: detect('rest-api'),
@@ -396,6 +401,11 @@ app.listen(3000)
       })
       expect(result.changedFiles.length).toBeGreaterThan(0)
       expect(result.changedFiles[0].after).toContain("method: 'get:/x'")
+      // The file doesn't show what `app` is.
+      expect(result.changedFiles.map((file) => file.path)).toEqual(['server.ts'])
+      expect(result.skipped).toEqual([
+        { path: 'plugin.js', reason: 'these look like routes but are not converted: get /y (line 2)' },
+      ])
     })
   })
 
