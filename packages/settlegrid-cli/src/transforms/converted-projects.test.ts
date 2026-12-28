@@ -65,10 +65,9 @@ const callAll = (paths: string[], alsoRefused: string[]) => `
 import { request } from './app.js'
 const call = async (path, key) => {
   // The app's own token must not be taken for the caller's key
-  const response = await request(path, { headers: { authorization: 'Bearer app', ...(key && { 'x-api-key': key }) } })
+  const response = await request(path, { headers: { authorization: 'Bearer app', connection: 'close', ...(key && { 'x-api-key': key }) } })
   console.log(path + ' ' + (response.ok ? await response.text().catch(() => 'cut off') : response.status))
-  // Leave time for a charge that should not be made
-  await new Promise((done) => setTimeout(done, 50))
+  await new Promise((done) => setTimeout(done, 50)) // time for a charge that should not be made
 }
 for (const path of ${JSON.stringify(paths)}) await call(path, 'good')
 for (const path of ['/items/7', ...${JSON.stringify(alsoRefused)}]) for (const key of [undefined, 'wrong', 'no-credit']) await call(path, key)
@@ -99,16 +98,18 @@ app.get('/not-found', (req, res) => { res.status(404).end() })
 app.get('/no-file', (req, res) => { res.sendFile('/no/such/file') })
 app.all('/then-next', (req, res) => {})
 app.use(['/flushed', '/cut-off'], (req, res, next) => { res.flushHeaders(); next() })
+app.use('/headed', (req, res, next) => { res.writeHead(200); next() })
+app.get('/headed', (req, res, next) => { next() })
 app.get('/cut-off', (req, res) => { res.write('paid'); setTimeout(() => res.destroy(), 5) })
 app.get('/flushed', (req, res, next) => { next() })
 app.get('/flushed', (req, res) => { res.end('paid') })
-app.use(['/falls-through', '/later-on'], (req, res) => { res.send('fell through') })
+app.use(['/falls-through', '/later-on', '/headed'], (req, res) => { res.end('fell through') })
 app.use('/then-next', () => {})
 app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(500).end() })
 `
 const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/not-found': '404', '/no-file': '500' }
+const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/not-found': '404', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
