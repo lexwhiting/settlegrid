@@ -15,9 +15,9 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
   return (async (req: any, res: any, next: any) => {
     // Another billed route answered this request, and then passed it on: don't charge again.
     const charged = Symbol.for('settlegrid.charged')
-    if (req[charged]) return handler(req, res, next)
-    const early = res.headersSent // by middleware
-    const answered = () => res.writableEnded || (res.headersSent && !early)
+    if (req[charged]) return (async () => handler(req, res, next))().catch(next)
+    const early = res.headersSent && req.socket.bytesWritten // sent by middleware
+    const answered = () => res.writableEnded || (early ? req.socket.bytesWritten > early : res.headersSent)
     let served: boolean | undefined
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
