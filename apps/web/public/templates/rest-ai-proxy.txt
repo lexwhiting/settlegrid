@@ -154,6 +154,17 @@ async function callEmbedding(
   return { embeddings, dimensions }
 }
 
+// Checks the API key and credits, runs the work, then sends the charge at the
+// price of `method`. If the work throws an error, the call is not charged.
+async function billed(request: NextRequest, method: string, work: () => Promise<unknown>): Promise<Response> {
+  try {
+    return await billing(request, async () => NextResponse.json({ data: await work() }), method)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Internal error'
+    return NextResponse.json({ error: message }, { status: 502 })
+  }
+}
+
 // ── POST /api/ai/chat — Chat Completion ────────────────────────────────────
 // Usage: POST /api/ai/chat { "messages": [...], "model": "gpt-4o" }
 // Header: x-api-key: sg_live_your_key_here
@@ -168,7 +179,7 @@ export async function POST(request: NextRequest) {
   return handleChat(request)
 }
 
-async function handleChat(request: NextRequest): Promise<NextResponse> {
+async function handleChat(request: NextRequest): Promise<Response> {
   let body: ChatRequest
   try {
     body = await request.json()
@@ -204,9 +215,7 @@ async function handleChat(request: NextRequest): Promise<NextResponse> {
   const config = MODEL_MAP[modelKey]
 
   // Bill the request — cost depends on the model tier
-  await billing(request, config.billingMethod)
-
-  try {
+  return billed(request, config.billingMethod, async () => {
     const temperature = Math.min(Math.max(body.temperature ?? 0.7, 0), 2)
     const maxTokens = Math.min(body.maxTokens ?? 4096, 16384)
 
@@ -223,20 +232,15 @@ async function handleChat(request: NextRequest): Promise<NextResponse> {
       costCents: config.costCents,
     }
 
-    return NextResponse.json({ data: response })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal error'
-    return NextResponse.json({ error: message }, { status: 502 })
-  }
+    return response
+  })
 }
 
 // ── POST /api/ai/embed — Embeddings ───────────────────────────────────────
 // Usage: POST /api/ai/embed { "input": "text to embed" }
 // Header: x-api-key: sg_live_your_key_here
 
-async function handleEmbed(request: NextRequest): Promise<NextResponse> {
-  await billing(request, 'embed')
-
+async function handleEmbed(request: NextRequest): Promise<Response> {
   let body: EmbedRequest
   try {
     body = await request.json()
@@ -258,7 +262,7 @@ async function handleEmbed(request: NextRequest): Promise<NextResponse> {
     }
   }
 
-  try {
+  return billed(request, 'embed', async () => {
     const model = body.model ?? 'text-embedding-3-small'
     const result = await callEmbedding(inputs, model)
 
@@ -269,9 +273,6 @@ async function handleEmbed(request: NextRequest): Promise<NextResponse> {
       costCents: 1,
     }
 
-    return NextResponse.json({ data: response })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal error'
-    return NextResponse.json({ error: message }, { status: 502 })
-  }
+    return response
+  })
 }

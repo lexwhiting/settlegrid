@@ -24,7 +24,7 @@
  * Revenue: You keep 95-100% (100% on Free tier, 95% on paid tiers)
  */
 
-import express, { Request, Response, NextFunction } from 'express'
+import express, { Request, Response } from 'express'
 import { settlegridMiddleware } from '@settlegrid/mcp/rest'
 
 const app = express()
@@ -143,46 +143,49 @@ async function analyzeContent(text: string): Promise<AnalysisResult> {
   }
 }
 
+// ── Billing for Express ─────────────────────────────────────────────────────
+
+// The middleware takes a Web Request and a function that returns a Web Response,
+// so this creates both. It checks the API key and credits, runs the work, then
+// sends the charge at the price of `method`. Name the method here, because Express
+// accepts a path in any case. If the work throws an error, the call is not charged.
+async function sendBilled(
+  req: Request,
+  res: Response,
+  billing: ReturnType<typeof settlegridMiddleware>,
+  method: string,
+  work: () => Promise<object>
+): Promise<void> {
+  try {
+    const request = new globalThis.Request(new URL(req.originalUrl, 'http://localhost'), {
+      headers: req.headers as Record<string, string>,
+    })
+    const response = await billing(request, async () => globalThis.Response.json(await work()), method)
+    res.status(response.status).json(await response.json())
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Internal error'
+    res.status(500).json({ error: message })
+  }
+}
+
 // ── Routes ──────────────────────────────────────────────────────────────────
 
 // POST /api/search — 3 cents per query
-app.post('/api/search', async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    await searchBilling(req, 'search')
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Billing error'
-    res.status(402).json({ error: message })
-    return
-  }
-
-  try {
+app.post('/api/search', async (req: Request, res: Response) => {
+  await sendBilled(req, res, searchBilling, 'search', async () => {
     const { query, limit = 10 } = req.body as { query: string; limit?: number }
     const results = await searchKnowledgeBase(query, limit)
-    res.json({ results, count: results.length })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal error'
-    res.status(500).json({ error: message })
-  }
+    return { results, count: results.length }
+  })
 })
 
 // POST /api/analyze — 10 cents per analysis
-app.post('/api/analyze', async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    await analyzeBilling(req, 'analyze')
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Billing error'
-    res.status(402).json({ error: message })
-    return
-  }
-
-  try {
+app.post('/api/analyze', async (req: Request, res: Response) => {
+  await sendBilled(req, res, analyzeBilling, 'analyze', async () => {
     const { text } = req.body as { text: string }
     const analysis = await analyzeContent(text)
-    res.json({ analysis })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal error'
-    res.status(500).json({ error: message })
-  }
+    return { analysis }
+  })
 })
 
 // ── Health check (no billing) ───────────────────────────────────────────────

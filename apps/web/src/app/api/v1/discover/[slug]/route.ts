@@ -8,6 +8,22 @@ import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 
 export const maxDuration = 60
 
+/** How a buyer calls the tool: a web request with their API key, through the proxy if the tool uses it. */
+function quickStartFor(slug: string, hasProxyEndpoint: boolean) {
+  const url = hasProxyEndpoint ? `https://settlegrid.ai/api/proxy/${slug}` : `https://tool-server.example/${slug}`
+  return {
+    // A call needs no package. The SDK is for the developer of a tool.
+    install: null,
+    usage: `// Buy credits at https://settlegrid.ai/tools/${slug}, then create an API key in your dashboard.
+${hasProxyEndpoint ? '' : "// Replace the URL with the address of the developer's own server.\n"}const response = await fetch('${url}', {
+  method: 'POST',
+  headers: { 'x-api-key': 'YOUR_KEY', 'Content-Type': 'application/json' },
+  body: JSON.stringify({ query: 'your input here' }),
+})
+const result = await response.text()`,
+  }
+}
+
 /**
  * GET /api/v1/discover/:slug — Get full details for a specific tool
  *
@@ -35,6 +51,7 @@ export async function GET(
         tags: tools.tags,
         version: tools.currentVersion,
         pricing: tools.pricingConfig,
+        proxyEndpoint: tools.proxyEndpoint,
         invocations: tools.totalInvocations,
         developer: developers.name,
         developerSlug: developers.slug,
@@ -94,10 +111,7 @@ export async function GET(
         developerUrl: tool.developerSlug ? `https://settlegrid.ai/dev/${tool.developerSlug}` : null,
         reviews,
         changelog,
-        quickStart: {
-          install: 'npm install @settlegrid/mcp',
-          usage: `import SettleGrid from '@settlegrid/mcp'\nconst sg = SettleGrid.init({ apiKey: 'YOUR_KEY' })\nconst result = await sg.call('${tool.slug}', 'method_name', { ...params })`,
-        },
+        quickStart: quickStartFor(tool.slug, !!tool.proxyEndpoint),
         createdAt: tool.createdAt,
       },
     })

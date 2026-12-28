@@ -1335,39 +1335,42 @@ console.log(\`Found \${total} tools, showing \${tools.length}\`)`} />
                   <ApiEndpointRow method="GET" path="/api/v1/discover/{slug}" desc="Get full tool details" />
                 </div>
                 <div className="ml-0 text-sm text-gray-400 space-y-2">
-                  <p>Returns tool info, reviews, changelog, and a ready-to-use quickStart code snippet.</p>
+                  <p>Returns tool info, reviews, changelog, and a quickStart code snippet for calling the tool.</p>
                   <CopyableCodeBlock code={`{
   "tool": {
-    "slug": "web-search-pro",
     "name": "Web Search Pro",
+    "slug": "web-search-pro",
     "description": "...",
-    "category": "finance",
-    "priceCents": 5,
-    "methods": {
-      "screen": { "costCents": 5 },
-      "batch-screen": { "costCents": 25 }
+    "category": "search",
+    "tags": ["web"],
+    "version": "2.1.0",
+    "pricing": { "defaultCostCents": 5 },
+    "invocations": 1200,
+    "developer": "Fieldbrief",
+    "developerSlug": "fieldbrief",
+    "developerBio": "...",
+    "url": "https://settlegrid.ai/tools/web-search-pro",
+    "developerUrl": "https://settlegrid.ai/dev/fieldbrief",
+    "reviews": [
+      { "rating": 5, "comment": "Fast and accurate", "createdAt": "2026-03-10T00:00:00.000Z" }
+    ],
+    "changelog": [
+      { "version": "2.1.0", "changeType": "minor", "summary": "Added image search", "createdAt": "2026-03-01T00:00:00.000Z" }
+    ],
+    "quickStart": {
+      "install": null,
+      "usage": "const response = await fetch('https://settlegrid.ai/api/proxy/web-search-pro', { ... })"
     },
-    "developer": { "slug": "fieldbrief", "name": "Fieldbrief", "reputation": 92 },
-    "rating": 4.8,
-    "reviewCount": 42,
-    "currentVersion": "2.1.0",
-    "status": "active",
-    "createdAt": "2026-01-15T00:00:00Z"
-  },
-  "reviews": [
-    { "rating": 5, "comment": "Fast and accurate", "createdAt": "2026-03-10T00:00:00Z" }
-  ],
-  "changelog": [
-    { "version": "2.1.0", "type": "minor", "notes": "Added image search support", "date": "2026-03-01" }
-  ],
-  "quickStart": "import { settlegrid } from '@settlegrid/mcp'\\n\\nconst sg = settlegrid.init({\\n  toolSlug: 'web-search-pro',\\n  pricing: { defaultCostCents: 5 },\\n})\\n\\nconst screen = sg.wrap(async (args) => {\\n  // Your search logic\\n})"
+    "createdAt": "2026-01-15T00:00:00.000Z"
+  }
 }`} />
 
                   <CopyableCodeBlock title="cURL" code={`curl "https://settlegrid.ai/api/v1/discover/web-search-pro"`} />
 
                   <CopyableCodeBlock title="JavaScript" language="TypeScript" code={`const res = await fetch('https://settlegrid.ai/api/v1/discover/web-search-pro')
-const { tool, reviews, changelog, quickStart } = await res.json()
-console.log(tool.name, '—', tool.rating, 'stars')`} />
+const { tool } = await res.json()
+console.log(tool.name, '—', tool.reviews.length, 'recent reviews')
+console.log(tool.quickStart.usage)`} />
                 </div>
               </div>
 
