@@ -7,7 +7,7 @@
  * ever given is one; which of them it has at the call is not worked out. What
  * they don't cover is "not shown", which `add-rest` reports to the developer.
  */
-import babelTraverse, { type NodePath } from '@babel/traverse'
+import babelTraverse, { type Binding, type NodePath } from '@babel/traverse'
 
 // The package is CommonJS: Node's ES modules see the function as `default.default`.
 const traverse = (babelTraverse as unknown as { default?: typeof babelTraverse }).default ?? babelTraverse
@@ -113,10 +113,13 @@ function exportOf(path: Path, depth = 0): Export | undefined {
   return undefined
 }
 
+/** Types that the file declares itself. Babel doesn't track them, so one can hide an import. */
+let localTypes = new Set<string>()
+
 /** What a type annotation says: `Express`, `express.Router`, `FastifyInstance`. */
 function typeStatus(path: Path): RouterStatus {
   const type = path.node?.typeAnnotation?.typeAnnotation ?? path.node?.typeAnnotation
-  if (type?.type !== 'TSTypeReference') return undefined
+  if (type?.type !== 'TSTypeReference' || localTypes.has(type.typeName.left?.name ?? type.typeName.name)) return undefined
   const at = (path.node.typeAnnotation === type ? 'typeAnnotation' : 'typeAnnotation.typeAnnotation') + '.typeName'
   const found = exportOf(path.get(at) as Path)
   const known = found && Object.hasOwn(PACKAGES, found.source) ? PACKAGES[found.source] : undefined
@@ -138,19 +141,21 @@ function createdBy(callee: Path): RouterStatus {
 function isFastifyInstance(parameter: Path): boolean {
   const plugin = parameter.parentPath as Path
   const call = plugin.parentPath as Path
+  // `({ redis }) => …` takes something out of the instance.
+  if (parameter.node.type !== 'Identifier') return false
   if (parameter.listKey !== 'params' || parameter.key !== 0 || plugin.listKey !== 'arguments' || plugin.key !== 0) return false
   const callee = call.get('callee') as Path
   return callee.isMemberExpression() && keyName(callee.node) === 'register' && routerOf(callee.get('object') as Path) === 'fastify'
 }
 
 /** A variable or parameter: what all the values it is ever given agree on. */
-function variableStatus(path: Path): RouterStatus {
-  const binding = path.scope.getBinding(path.node.name)
-  if (!binding) return undefined
+function variableStatus(path: Path, binding: Binding): RouterStatus {
   const found = exportOf(path)
   if (found) return HTTP_CLIENTS.has(found.source) ? null : undefined
   const declared = binding.path as Path
-  const typed = typeStatus(declared.isVariableDeclarator() ? (declared.get('id') as Path) : declared)
+  const name = declared.isVariableDeclarator() ? (declared.get('id') as Path) : declared
+  // In `{ redis }: FastifyInstance`, the type is not that of `redis`.
+  const typed = name.isIdentifier() ? typeStatus(name) : undefined
   const writes = [declared, ...(binding.constantViolations as Path[])].flatMap((write): RouterStatus[] => {
     const { node } = write
     if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier') {
@@ -171,28 +176,31 @@ function fieldStatus(path: Path): RouterStatus {
   const name = keyName(path.node)
   const method = path.findParent((p) => (p.isFunction() && !p.isArrowFunctionExpression()) || p.isClassBody())
   const body = (method?.isClassBody() ? method : method?.parentPath) as Path | undefined
-  if (!name || !body?.isClassBody()) return undefined
+  if (!name || !body?.isClassBody() || (method?.node as { static?: boolean }).static) return undefined
   const members = body.get('body') as Path[]
   const constructor = members.find((member) => member.isClassMethod({ kind: 'constructor' }))
   // `constructor(private app: Express)` declares a field too.
   const parameters = ((constructor?.get('params') ?? []) as Path[]).filter((p) => p.node.type === 'TSParameterProperty')
-  const field = members.find((member) => member.isClassProperty() && keyName(member.node) === name)
+  const field = members.find((member) => member.isClassProperty() && !member.node.static && keyName(member.node) === name)
   const parameter = parameters.map((p) => p.get('parameter') as Path).find((p) => p.node.name === name)
   return typeStatus((field ?? parameter ?? path) as Path)
 }
 
-/** What `routerOf` found for an expression, or `undefined` while it is looking. */
+/** What was found for an expression or variable, or `undefined` while it is looked up. */
 const answers = new WeakMap<object, RouterStatus>()
 
-/** Whether `path`, an expression, is a router. */
-export function routerOf(path: Path): RouterStatus {
-  const { node } = path
-  // Variables can be set from each other, so the same question can come back.
-  if (!answers.has(node)) {
-    answers.set(node, undefined)
-    answers.set(node, resolve(path))
+/** `find()`, once for each `subject`. Variables can be set from each other, so a question can come back. */
+function answerFor(subject: object, find: () => RouterStatus): RouterStatus {
+  if (!answers.has(subject)) {
+    answers.set(subject, undefined)
+    answers.set(subject, find())
   }
-  return answers.get(node)
+  return answers.get(subject)
+}
+
+/** Whether `path`, an expression, is a router. */
+function routerOf(path: Path): RouterStatus {
+  return answerFor(path.node, () => resolve(path))
 }
 
 function resolve(path: Path): RouterStatus {
@@ -224,10 +232,14 @@ function resolve(path: Path): RouterStatus {
     }
     case 'MemberExpression':
       return node.object.type === 'ThisExpression' ? fieldStatus(path) : undefined
-    case 'Identifier':
-      return variableStatus(path)
-    case 'ArrayExpression':
+    case 'Identifier': {
+      const binding = path.scope.getBinding(node.name)
+      return binding && answerFor(binding, () => variableStatus(path, binding))
+    }
     case 'ObjectExpression':
+      // `{ ...app }` has the methods of `app`.
+      return node.properties.some((property: { type: string }) => property.type === 'SpreadElement') ? undefined : null
+    case 'ArrayExpression':
     case 'StringLiteral':
     case 'TemplateLiteral':
       return null
@@ -242,14 +254,30 @@ function isRouteChain(node: any): boolean {
   return keyName(node.callee) === 'route' || isRouteChain(node.callee.object)
 }
 
-/** For every `object.method(…)` call in a parsed file, whether `object` is a router. */
-export function findRouters(file: unknown): Map<unknown, RouterStatus> {
-  const found = new Map<unknown, RouterStatus>()
+export interface CallsInFile {
+  /** For every `object.method(…)` call, whether `object` is a router. */
+  routers: Map<unknown, RouterStatus>
+  /** The arguments that are variables but certainly not functions: `app.get('/x', options)`. */
+  notFunctions: Set<unknown>
+}
+
+export function findRouters(file: unknown): CallsInFile {
+  const routers: CallsInFile['routers'] = new Map()
+  const notFunctions: CallsInFile['notFunctions'] = new Set()
+  localTypes = new Set()
   traverse(file as never, {
-    CallExpression(path) {
-      const callee = path.get('callee')
-      if (callee.isMemberExpression()) found.set(path.node, routerOf(callee.get('object') as Path))
+    'TSTypeAliasDeclaration|TSInterfaceDeclaration|TSTypeParameter'(path: Path) {
+      localTypes.add(path.node.id?.name ?? path.node.name?.name ?? path.node.name)
     },
-  })
-  return found
+  } as never)
+  traverse(file as never, {
+    'CallExpression|OptionalCallExpression'(path: Path) {
+      const callee = path.get('callee') as Path
+      if (!callee.isMemberExpression() && !callee.isOptionalMemberExpression()) return
+      routers.set(path.node, routerOf(callee.get('object') as Path))
+      const last = (path.get('arguments') as Path[]).at(-1)
+      if (last?.isIdentifier() && routerOf(last) === null) notFunctions.add(last.node)
+    },
+  } as never)
+  return { routers, notFunctions }
 }

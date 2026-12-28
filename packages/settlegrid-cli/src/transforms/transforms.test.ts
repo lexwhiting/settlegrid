@@ -338,6 +338,24 @@ app.listen(3000)
     expect(routesIn(source)).toEqual({ wrapped: ['get:/things', 'get:/certain'], reports: '' })
   })
 
+  it.each([
+    // The path is in `.route()`, also when the chain has middleware
+    ["const app = express(); app.route('/x').get(auth, handler)", ['get:/x'], ''],
+    ["import { Hono } from 'hono'; const app = new Hono(); app.route('/x', other).get('/y', handler)", ['get:/y'], ''],
+    ["const app = express(); app.get('/x', handler as express.RequestHandler)", ['get:/x'], ''],
+    ["const app = express(); app?.get('/x', handler)", ['get:/x'], ''],
+    ["export default (app) => { app.route('/x').get(auth, handler) }", [], 'get /x'],
+    // Calls on a router whose handler or path isn't clear
+    ["const app = express(); app.get('/x', [auth, handler])", [], 'get /x'],
+    ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { handler })", [], 'get /x'],
+    ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x)", [], 'get /x'],
+    ["const app = express(); const x = app.route('/x'); x.get(handler)", [], 'get (path not found)'],
+  ])('add-rest: converts the route in %j, or reports it', (source, keys, report) => {
+    const { wrapped, reports } = routesIn(source)
+    expect(wrapped).toEqual([...keys, 'get:/certain'])
+    expect(reports).toBe(report && `these look like routes but are not converted: ${report} (line 2)`)
+  })
+
   it('add-rest: converts every route of a chain', () => {
     expect(routesIn("const v1 = express().get('/a', first, last); v1.ROUTE").wrapped).toEqual(['get:/a', 'get:/things', 'get:/certain'])
     const chain = "const app = express(); const v1 = app.route('/x'); app.route('/y').get(handler).post(handler); v1.ROUTE"
@@ -372,8 +390,16 @@ app.listen(3000)
     'const app = express(); app.locals.server.ROUTE',
     'const services = { app: { get: (key, fallback) => fallback() } }; services.app.ROUTE',
     "const app = 'cache'; const services = { cache: new Map() }; services[app].ROUTE",
+    // Something taken out of a router
+    "import type { FastifyInstance } from 'fastify'; export default ({ redis }: FastifyInstance) => { redis.ROUTE }",
+    "import type { FastifyInstance } from 'fastify'; const { redis }: FastifyInstance = server; redis.ROUTE",
+    "import Fastify from 'fastify'; Fastify().register(async ({ redis }) => { redis.ROUTE })",
+    'const api = { ...express() }; api.ROUTE',
+    // A type that hides an import
+    "import type { Router } from 'express'; { type Router = Map<string, unknown>; const api: Router = make(); api.ROUTE }",
     // A field without a type can be set from anywhere
     'class Server { app = express(); start() { this.app.ROUTE } }',
+    'class Server { static app: express.Express; app = new Map(); start() { this.app.ROUTE } }',
     'class Server { app = express(); reset() { ({ app: this.app } = { app: new Map() }) } start() { this.app.ROUTE } }',
     // A variable that is given different values, in any order
     'let api = new Map(); api = express(); api.ROUTE',
@@ -389,7 +415,7 @@ app.listen(3000)
   ])('add-rest: reports the call in %j and leaves it alone', (source) => {
     const { wrapped, reports } = routesIn(source)
     expect(wrapped).toEqual(['get:/certain'])
-    expect(reports).toBe("can't confirm that these are routes, so they are not converted: get /things (line 2)")
+    expect(reports).toBe('these look like routes but are not converted: get /things (line 2)')
   })
 
   it.each([
