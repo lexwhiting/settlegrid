@@ -18,30 +18,37 @@ const REST_METHODS = new Set([
   'all',
 ])
 
+/** Koa sends the answer after its handlers are done. `billed()` can't follow that, so Koa routes are reported. */
+type Converted = Exclude<RestFramework, 'koa'>
+
 /**
  * How each framework calls a handler, and how a refused call is answered. A call
  * is charged if the handler answers it without an error status (400 or above).
  * Only `x-api-key` is passed on: `authorization` can hold the app's own token.
  */
-const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
+const HELPERS: Record<Converted, { params: string[]; body: string }> = {
   express: {
     params: ['req', 'res', 'next'],
-    body: `    // Another route answered already: there is nothing to charge for.
-    if (res.headersSent) return handler(req, res, next)
+    body: `    // Another billed route answered this request, and then passed it on: don't charge again.
+    const charged = Symbol.for('settlegrid.charged')
+    if (req[charged]) return handler(req, res, next)
+    const early = res.headersSent // by middleware
+    const answered = () => res.writableEnded || (res.headersSent && !early)
     let served/*: boolean | undefined*/
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
       await sg.wrap(() => new Promise/*:: <void>*/((resolve, reject) => {
         const end = (ok/*: boolean*/) => {
           served = served ?? (ok && res.statusCode < 400)
+          req[charged] = req[charged] || served
           return served ? resolve() : reject(new Error('not served'))
         }
+        // The handler failed, or left the request to another route: don't charge.
         const passOn = (...args/*: unknown[]*/) => {
-          // The handler failed, or left the request to another route: don't charge.
-          end(!args[0] && res.headersSent)
+          end(!args[0] && answered())
           next(...args)
         }
-        res.on('finish', () => end(true)).on('close', () => end(res.headersSent))
+        res.on('finish', () => end(true)).on('close', () => end(answered()))
         new Promise((done) => done(handler(req, res, passOn)))
           .catch((error) => passOn(error || new Error('Rejected promise')))
       }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
@@ -87,35 +94,14 @@ const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
           return next()
         })
         // An error, or the request was left to another route: don't charge.
-        if (passedOn || !(response ? response.status < 400 : c.finalized)) throw notServed
+        const answer = response ?? (c.finalized && c.res)
+        if (passedOn || !(answer?.status < 400)) throw notServed
         return response
       }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
     } catch (error) {
       if (error === notServed) return response
       if (!(error instanceof SettleGridError)) throw error
       return c.json({ error: error.message }, error.statusCode)
-    }`,
-  },
-  koa: {
-    params: ['ctx', 'next'],
-    body: `    const notServed = new Error('not served')
-    try {
-      await sg.wrap(async () => {
-        let passedOn = false
-        let other/*: unknown*/
-        await handler(ctx, async () => {
-          passedOn = ctx.body == null
-          await next()
-          other = ctx.body
-        })
-        // An error, or the answer came from another route: don't charge.
-        if ((passedOn && ctx.body === other) || ctx.status >= 400) throw notServed
-      }, options)({}, { headers: { 'x-api-key': ctx.headers['x-api-key'] } })
-    } catch (error) {
-      if (error === notServed) return
-      if (!(error instanceof SettleGridError)) throw error
-      ctx.status = error.statusCode
-      ctx.body = { error: error.message }
     }`,
   },
 }
@@ -147,6 +133,13 @@ function withoutCast(node: any): any {
   return /^TS.*(Expression|Assertion)$/.test(node?.type) ? withoutCast(node.expression) : node
 }
 
+/** Whether `node` is an object that shows all its keys, and none is `websocket`. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function hasOnlyHttpOptions(node: any): boolean {
+  const properties: Array<{ key?: { name?: string; value?: unknown }; computed?: boolean }> | undefined = node.properties
+  return Boolean(properties?.every(({ key, computed }) => key && !computed && (key.name ?? key.value) !== 'websocket'))
+}
+
 /**
  * Transform a REST-framework file (express/hono/fastify/koa) by replacing
  * every route handler with `billed(handler, { method: '<verb>:<path>' })`.
@@ -168,7 +161,7 @@ export const addRestTransform: Codemod = (source, ctx) =>
   monetize(source, ctx, (j, root) => {
     const calls = findMethodCalls(root.get().node)
     const notConverted: string[] = []
-    const routes: Array<{ framework: RestFramework; bill: (helper: string) => void }> = []
+    const routes: Array<{ framework: Converted; bill: (helper: string) => void }> = []
     root.find(j.CallExpression).forEach((p) => {
       const args = p.node.arguments
       const callee = withoutCast(p.node.callee) as MemberExpression
@@ -195,11 +188,11 @@ export const addRestTransform: Codemod = (source, ctx) =>
       // `app.get('/x', options)` has the handler inside `options`, so there a
       // second arg from elsewhere, which can be either, is not enough.
       const canBeOptions = router === 'fastify' && args.length === 2
-      // `@fastify/websocket` calls the handler with a socket, not with a reply.
-      const isSocket = router === 'fastify' && args.length > 2 && j(args[1]).find(j.Identifier, { name: 'websocket' }).length > 0
+      // `@fastify/websocket` calls the handler with a socket, not with a reply. So the call itself has to show every option.
+      const isSocket = router === 'fastify' && args.length > 2 && !hasOnlyHttpOptions(args[1])
       const isHandler = functions[args.length - 1] ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
 
-      if (!router || router === 'mcp' || !isHandler || isUnclear || isSocket || (args.length === 1 && !isChain)) {
+      if (!router || router === 'mcp' || router === 'koa' || !isHandler || isUnclear || isSocket || (args.length === 1 && !isChain)) {
         // On a router, `app.get('setting')` is no route, any other call can be one.
         // On something the file doesn't show, only a path with a function is
         // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
