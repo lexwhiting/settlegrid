@@ -39,40 +39,6 @@ function extractLiteralPath(arg: any): string | null {
   return null
 }
 
-/**
- * For chain-form calls like `app.route('/users').get(handler)`, walk
- * up the callee chain looking for a `.route()` call. Returns the
- * CallExpression node of the route call itself (or null if the chain
- * doesn't contain one). Callers can then extract the path and — more
- * importantly — confirm a chain's `.get(handler)` actually belongs to
- * a route chain, not to an unrelated object like an Immutable.List
- * that also has a `.get(index)` method.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function findRouteCallInChain(calleeObject: any): any {
-  let node = calleeObject
-  const isMember = (callee: { type: string }) => /^(Optional)?MemberExpression$/.test(callee.type)
-  while (node && /^(Optional)?CallExpression$/.test(node.type)) {
-    const cal = node.callee
-    if (
-      cal &&
-      isMember(cal) &&
-      cal.property &&
-      cal.property.type === 'Identifier' &&
-      cal.property.name === 'route'
-    ) {
-      return node
-    }
-    // Keep walking up the chain.
-    if (cal && isMember(cal)) {
-      node = cal.object
-    } else {
-      break
-    }
-  }
-  return null
-}
-
 /** `get` in `app.get(…)` or `app['get'](…)`. */
 function methodName({ property, computed }: MemberExpression): string | undefined {
   if (property.type === 'StringLiteral') return property.value
@@ -144,37 +110,36 @@ export const addRestTransform: Codemod = (source, ctx) => {
     const args = p.node.arguments
     const callee = p.node.callee as MemberExpression
     const verb = methodName(callee)
-    const { router, handler: isFunction } = calls.get(p.node) ?? {}
+    const { router, routePath, functions = [] } = calls.get(p.node) ?? {}
     const handler = args[args.length - 1]
     if (isAlreadySgWrap(withoutCast(handler))) return
 
-    // Chain form: `app.route('/x').get(..., handler)`, as in Express. Direct
+    // Chain form: `app.route('/x').get(..., handler)`, Express only. Direct
     // form: `app.<verb>('/x', ..., handler)`. In both, the handler is the last
     // arg, and anything between it and the path is middleware or options.
-    const inChain = !router || router === 'express' ? findRouteCallInChain(callee.object) : null
-    // Hono's `app.route('/x', other)` and Fastify's `app.route({ … })` return the app.
-    const isChain = inChain?.arguments.length === 1 && inChain.arguments[0].type !== 'ObjectExpression'
-    let literalPath = extractLiteralPath(isChain ? inChain.arguments[0] : args[0])
-    if (!isChain && args.length > 2 && !literalPath?.startsWith('/')) {
-      // Koa: `router.get('name', '/x', handler)`
-      const second = extractLiteralPath(args[1])
-      if (router === 'koa' || second?.startsWith('/')) literalPath = second
-    }
+    const isChain = Boolean(routePath) && (!router || router === 'express') && extractLiteralPath(args[0]) === null
+    // Koa: `router.get('name', '/x', handler)`. The name can look like a path,
+    // but nothing else takes a string or pattern second. A second arg from
+    // another file is taken for middleware if the first looks like a path.
+    const second = extractLiteralPath(args[1])
+    const isNamed = !isChain && args.length > 2 && (second !== null || (router === 'koa' && functions[1] === false))
+    const literalPath = isChain ? extractLiteralPath(routePath) : isNamed ? second : extractLiteralPath(args[0])
+    const isUnclear = router === 'koa' && !isNamed && args.length > 2 && !functions[1] && !literalPath?.startsWith('/')
 
     // An object or a string in the handler's place is not a handler. Fastify's
     // `app.get('/x', options)` has the handler inside `options`, so there a
     // second arg from elsewhere, which can be either, is not enough.
     const canBeOptions = router === 'fastify' && args.length === 2
-    const isHandler = isFunction ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
+    const isHandler = functions[args.length - 1] ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
 
-    if (!router || !isHandler || (args.length === 1 && !isChain)) {
+    if (!router || !isHandler || isUnclear || (args.length === 1 && !isChain)) {
       // On a router, `app.get('setting')` is no route, any other call can be one.
       // On something the file doesn't show, only a path with a function is
       // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
       const looksLikeRoute = router
         ? args.length > 1 || isChain || isHandler
         : router === undefined && isHandler && literalPath?.startsWith('/') && (args.length > 1 || isChain)
-      if (looksLikeRoute) notConverted.push(`${verb} ${literalPath ?? '(path not found)'} (line ${p.node.loc?.start.line})`)
+      if (looksLikeRoute) notConverted.push(`${verb} ${(!isUnclear && literalPath) || '(path not found)'} (line ${p.node.loc?.start.line})`)
       return
     }
 

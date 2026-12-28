@@ -234,7 +234,7 @@ function resolve(path: Path): RouterStatus {
       if (created !== undefined || !isMember(callee.node)) return created
       const method = keyName(callee.node) ?? ''
       // `app.route('/x').get(handler)` has one argument too.
-      const isRoute = ROUTE_OR_SETTING.has(method) && (node.arguments.length > 1 || isRouteChain(callee.node.object))
+      const isRoute = ROUTE_OR_SETTING.has(method) && (node.arguments.length > 1 || routePathOf(callee.get('object') as Path))
       return isRoute || RETURNS_ROUTER.has(method) ? routerOf(callee.get('object') as Path) || undefined : undefined
     }
     case 'MemberExpression':
@@ -254,11 +254,25 @@ function resolve(path: Path): RouterStatus {
   return undefined
 }
 
-/** Whether `node` is `….route('/x')`, with or without handlers added to it. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isRouteChain(node: any): boolean {
-  if (!/^(Optional)?CallExpression$/.test(node.type) || !isMember(node.callee)) return false
-  return keyName(node.callee) === 'route' || isRouteChain(node.callee.object)
+/**
+ * The path argument of the `.route('/x')` that `path`, an expression, comes
+ * from: `app.route('/x')` itself, with handlers added to it, or in a variable.
+ */
+function routePathOf(path: Path, depth = 0): Path | undefined {
+  const { node, scope } = path
+  if (depth > 100) return undefined
+  if (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(node.type)) return routePathOf(path.get('expression') as Path, depth + 1)
+  if (node.type === 'Identifier') {
+    const binding = scope.getBinding(node.name)
+    const isVariable = binding?.constant && binding.path.isVariableDeclarator() && binding.path.node.id.type === 'Identifier' && binding.path.node.init
+    return isVariable ? routePathOf(binding.path.get('init') as Path, depth + 1) : undefined
+  }
+  if (!/^(Optional)?CallExpression$/.test(node.type) || !isMember(node.callee)) return undefined
+  const method = keyName(node.callee) ?? ''
+  if (ROUTE_OR_SETTING.has(method)) return routePathOf(path.get('callee.object') as Path, depth + 1)
+  // Hono's `app.route('/x', other)` and Fastify's `app.route({ … })` return the app.
+  const isRoute = method === 'route' && node.arguments.length === 1 && node.arguments[0].type !== 'ObjectExpression'
+  return isRoute ? (path.get('arguments.0') as Path) : undefined
 }
 
 /** Whether `path`, an expression, is a function. `undefined` if the file doesn't show it. */
@@ -279,8 +293,10 @@ function isFunction(path: Path, depth = 0): boolean | undefined {
 export interface MethodCall {
   /** Whether the object that the method is called on is a router. */
   router: RouterStatus
-  /** Whether the last argument is a function. */
-  handler: boolean | undefined
+  /** The path argument, if the object comes from `app.route('/x')`. */
+  routePath: unknown
+  /** For each argument, whether it is a function. */
+  functions: Array<boolean | undefined>
 }
 
 /** Every `object.method(argument)` call in a parsed file. */
@@ -298,9 +314,10 @@ export function findMethodCalls(file: unknown): Map<unknown, MethodCall> {
   } as never)
   traverse(file as never, {
     'CallExpression|OptionalCallExpression'(path: Path) {
-      const last = (path.get('arguments') as Path[]).at(-1)
-      if (!last || !isMember(path.node.callee)) return
-      calls.set(path.node, { router: routerOf(path.get('callee.object') as Path), handler: isFunction(last) })
+      if (!isMember(path.node.callee)) return
+      const object = path.get('callee.object') as Path
+      const functions = (path.get('arguments') as Path[]).map((argument) => isFunction(argument))
+      calls.set(path.node, { router: routerOf(object), routePath: routePathOf(object)?.node, functions })
     },
   } as never)
   return calls
