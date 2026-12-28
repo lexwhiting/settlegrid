@@ -214,6 +214,17 @@ const server = new Server({ name: 'x', version: '0.0.0' })
     })
   })
 
+  it('leaves package.json alone when it converts nothing', async () => {
+    await withTmp(async (dir) => {
+      const manifest = JSON.stringify({ name: 'tgt', dependencies: { koa: '^3.0.0' } })
+      await fsp.writeFile(path.join(dir, 'package.json'), manifest)
+      await fsp.writeFile(path.join(dir, 'app.ts'), "import Router from '@koa/router'\nnew Router().get('/x', (ctx) => {})\n")
+      const result = await runTransform({ rootDir: dir, detect: detect('rest-api'), dryRun: false })
+      expect(result).toMatchObject({ changedFiles: [], addedDependencies: {}, skipped: [{ path: 'app.ts' }] })
+      expect(await fsp.readFile(path.join(dir, 'package.json'), 'utf-8')).toBe(manifest)
+    })
+  })
+
   it('does NOT write to disk when dryRun is true (mtime unchanged)', async () => {
     await withTmp(async (dir) => {
       const src = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
