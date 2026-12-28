@@ -19,6 +19,6 @@ async function handleQuery(args: { query: string }) {
 // Wrap with SettleGrid billing
 export const query = sg.wrap(handleQuery, { method: 'query' })
 
-// Example usage:
-// const result = await query({ query: 'hello world' })
+// Example usage. The second argument carries the caller's API key, which pays for the call:
+// const result = await query({ query: 'hello world' }, { headers: request.headers })
 // console.log(result)

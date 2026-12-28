@@ -27,13 +27,19 @@ const myEndpoint = sg.wrap(
 )
 ```
 
+Then call it from a route, and pass the request's headers: they carry the caller's API key, which pays for the call. `POST /query` in `src/server.ts` is a complete example, with error handling.
+
+```typescript
+const result = await myEndpoint({ id: req.params.id }, { headers: req.headers })
+```
+
 ## Pricing
 
 | Method | Cost |
 | --- | --- |
 | Default | {{PRICE_CENTS}} cents per call |
 
-Billing is handled automatically by [SettleGrid](https://settlegrid.ai).
+Billing is handled automatically by [SettleGrid](https://settlegrid.ai). Callers send their SettleGrid API key in the `x-api-key` header; a call without one gets a 401.
 
 ## Development
 
