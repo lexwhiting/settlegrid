@@ -131,7 +131,7 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
     faqs: [
       {
         q: 'How do payouts work?',
-        a: "Revenue from your tools accumulates in your SettleGrid developer balance. Payouts are disbursed via Stripe Connect Express to your linked bank account. You can choose weekly or monthly payout schedules, or trigger a manual payout from the dashboard at any time.",
+        a: "Revenue from your tools accumulates in your SettleGrid developer balance. Payouts are disbursed via Stripe Connect Express to your linked bank account. You can choose a daily, weekly, or monthly payout schedule, or trigger a manual payout from the dashboard once your balance reaches the minimum.",
       },
       {
         q: 'What is the revenue split?',

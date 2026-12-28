@@ -14,9 +14,19 @@ const sg = settlegrid.init({
 // Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove billed().
 function billed<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H {
   return (async (c: any, next: any) => {
+    let passedOn: Error | undefined
     try {
-      return await sg.wrap(() => handler(c, next), options)({}, { headers: c.req.header() })
+      return await sg.wrap(async () => {
+        const response = await handler(c, () => {
+          passedOn = new Error('passed on')
+          return next()
+        })
+        // The request was left to another route: don't charge.
+        if (passedOn) throw passedOn
+        return response
+      }, options)({}, { headers: c.req.header() })
     } catch (error) {
+      if (passedOn && error === passedOn) return
       if (!(error instanceof SettleGridError)) throw error
       return c.json({ error: error.message }, error.statusCode)
     }

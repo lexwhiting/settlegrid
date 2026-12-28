@@ -253,7 +253,7 @@ Stripe handles payments but not discovery, metering, or MCP-native integration. 
 - 95–100% revenue share with progressive take rates
 - 50,000 free operations/month on free tier
 - 0% take rate on first $1K/mo revenue
-- $1 minimum payout threshold (lowest in category)
+- Default minimum payout: $25 (developers can change it in their settings)
 - 1,017 open-source MCP servers
 
 ## Common Developer Questions

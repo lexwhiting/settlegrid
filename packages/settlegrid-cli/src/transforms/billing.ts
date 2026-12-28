@@ -11,21 +11,8 @@
  */
 import jscodeshift from 'jscodeshift'
 import type { Collection, JSCodeshift } from 'jscodeshift'
-import type { CodemodContext } from './runner.js'
+import { isAlreadyWrapped, type CodemodContext } from './runner.js'
 import { buildSettlegridInitStatement, SETTLEGRID_MCP_IMPORT } from './shared.js'
-
-/**
- * Detect whether a file has already been monetized so subsequent runs
- * are no-ops. Treats ANY import or require of `@settlegrid/mcp` or a subpath
- * (`@settlegrid/mcp/kernel`, `@settlegrid/mcp/rest`, …) OR any
- * `settlegrid.init(…)` call as sufficient evidence.
- */
-export function isAlreadyWrapped(source: string): boolean {
-  return (
-    /(?:from\s+|require\(\s*)['"]@settlegrid\/mcp(?:\/[^'"]*)?['"]/.test(source) ||
-    /settlegrid\s*\.\s*init\s*\(/.test(source)
-  )
-}
 
 /** Build `billed(handler, { method })`. */
 export function buildBilledCall(
@@ -33,8 +20,9 @@ export function buildBilledCall(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   handler: any,
   method: string,
+  helper = 'billed',
 ): ReturnType<JSCodeshift['callExpression']> {
-  return j.callExpression(j.identifier('billed'), [
+  return j.callExpression(j.identifier(helper), [
     handler,
     j.objectExpression([j.property('init', j.identifier('method'), j.literal(method))]),
   ])
@@ -65,14 +53,14 @@ function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean
 
 /**
  * Parse `source`, let `billHandlers` change its handlers, and add the billing
- * code they need. `billHandlers` returns whether it changed one, and the source
- * of the `billed()` helper. A file that is already monetized,
- * can't be parsed or has no handler to bill is returned as it is.
+ * code they need. `billHandlers` returns the helpers that the billed handlers use.
+ * A file that is already monetized, can't be parsed or has no handler to bill is
+ * returned as it is.
  */
 export function monetize(
   source: string,
   ctx: CodemodContext,
-  billHandlers: (j: JSCodeshift, root: Collection) => { changed: boolean; helper: string },
+  billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[],
 ): string {
   if (isAlreadyWrapped(source)) return source
   // The printer would join a `#!` line and the line after it.
@@ -86,14 +74,14 @@ export function monetize(
     // Unparseable TS/JS — don't break the run because of one file.
     return source
   }
-  const { changed, helper } = billHandlers(j, root)
-  if (!changed) return source
-  addBilling(j, root, code, ctx, helper)
+  const helpers = billHandlers(j, root)
+  if (helpers.length === 0) return source
+  addBilling(j, root, code, ctx, helpers)
   return shebang + root.toSource({ quote: 'single' })
 }
 
 /**
- * Add the SDK import, `const sg = settlegrid.init(…)` and the helper to the top
+ * Add the SDK import, `const sg = settlegrid.init(…)` and the helpers to the top
  * level of the file, right after its imports. There they are in reach of every
  * handler, including one registered inside a function.
  */
@@ -102,10 +90,10 @@ function addBilling(
   root: Collection,
   code: string,
   ctx: CodemodContext,
-  helper: string,
+  helpers: BilledHelper[],
 ): void {
   const original = j(code)
-  for (const name of ['SettleGridError', 'settlegrid', 'sg', 'billed']) {
+  for (const name of ['SettleGridError', 'settlegrid', 'sg', ...helpers.map((helper) => helper.name)]) {
     // Declaring it a second time would stop the file from loading.
     if (usesName(j, original, name)) throw new Error(`the file already uses the name "${name}"`)
   }
@@ -114,7 +102,7 @@ function addBilling(
     ? `const { SettleGridError, settlegrid } = require('${SETTLEGRID_MCP_IMPORT}')`
     : `import { SettleGridError, settlegrid } from '${SETTLEGRID_MCP_IMPORT}'`
   const parse = (statements: string) => j(statements).get().node.program.body
-  const added = [...parse(sdkImport), buildSettlegridInitStatement(j, ctx.toolSlug), ...parse(helper)]
+  const added = [...parse(sdkImport), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
 
   const body = root.get().node.program.body
   let index = 0
@@ -135,24 +123,31 @@ function addBilling(
   body.splice(index, 0, ...added)
 }
 
-/**
- * Source of the `billed()` helper. `params` are the handler's parameters and
- * `body` what the returned function does with them. TypeScript files get the
- * types that keep the handler's own type, so its parameters stay inferred.
- */
-export function billedHelper(filename: string, comment: string, params: string[], body: string): string {
+/** A `billed()` helper: the handler's parameters, and what the returned function does with them. */
+export interface BilledHelper {
+  name: string
+  comment: string
+  /** Starts with `this` when the framework sets it for handlers. */
+  params: string[]
+  body: string
+}
+
+/** TypeScript files get the types that keep the handler's own type, so its parameters stay inferred. */
+function helperSource(filename: string, { name, comment, params, body }: BilledHelper): string {
   const typescript = /\.[mc]?tsx?$/.test(filename)
-  const typed = params
+  const list = params
+    .filter((param) => typescript || param !== 'this')
     .map((param) => (typescript ? `${param}: any${param.startsWith('...') ? '[]' : ''}` : param))
     .join(', ')
-  const code = body.replace(/\/\*: (.*?)\*\//g, typescript ? ': $1' : '')
+  const code = body.replace(/\/\*:(:?) (.*?)\*\//g, (_match, generic, type) => (typescript ? (generic ? type : `: ${type}`) : ''))
   const signature = typescript
-    ? 'billed<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H'
-    : 'billed(handler, options)'
+    ? `${name}<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H`
+    : `${name}(handler, options)`
   const [open, close] = typescript ? ['(', ') as H'] : ['', '']
+  const start = params[0] === 'this' ? `async function (${list}) {` : `async (${list}) => {`
   return `// ${comment}
 function ${signature} {
-  return ${open}async (${typed}) => {
+  return ${open}${start}
 ${code}
   }${close}
 }`

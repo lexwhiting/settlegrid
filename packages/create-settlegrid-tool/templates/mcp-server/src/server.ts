@@ -36,8 +36,9 @@ server.tool(
   {
     query: z.string().describe('The query to run'),
   },
-  async ({ query: queryText }) => {
-    const result = await query({ query: queryText })
+  async ({ query: queryText }, extra) => {
+    // _meta carries the caller's API key (settlegrid-api-key), which pays for the call
+    const result = await query({ query: queryText }, { metadata: extra._meta })
     return {
       content: [
         {

@@ -36,13 +36,10 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) await fsp.rm(dir, { recursive: true, force: true })
 })
 
+type Project = { file: string; source: string; dependencies?: Record<string, string> }
+
 /** Convert `source`, run `calls` against it and return what was printed, line by line. */
-async function convertAndRun(project: {
-  file: string
-  source: string
-  calls: string
-  dependencies?: Record<string, string>
-}): Promise<string[]> {
+async function convertAndRun(project: Project, calls: string): Promise<string[]> {
   // Inside the package, so that the project finds the workspace's own dependencies
   const dir = await fsp.mkdtemp(path.join(packageDir, '.tmp-converted-'))
   dirs.push(dir)
@@ -61,137 +58,139 @@ async function convertAndRun(project: {
   expect(changedFiles.map((file) => file.path)).toEqual([project.file])
 
   await fsp.writeFile(path.join(dir, 'stand-in.mjs'), STAND_IN)
-  await fsp.writeFile(path.join(dir, 'calls.mts'), project.calls)
+  await fsp.writeFile(path.join(dir, 'calls.mts'), calls)
   const args = ['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts']
   const { stdout } = await promisify(execFile)(process.execPath, args, { cwd: dir, timeout: 20_000 })
   return stdout.trim().split('\n')
 }
 
-/** Calls a route with a good key, no key, a wrong key and a key without credit. */
-const REFUSALS = "for (const key of [undefined, 'wrong', 'no-credit']) await call('/items/7', key)\n"
-const REFUSED = ['401', '401', '402']
-
-const EXPRESS_CALLS = `
-import app from './app.js'
-const server = app.listen(0, '127.0.0.1', async () => {
-  const call = async (path, key) => {
-    const response = await fetch('http://127.0.0.1:' + server.address().port + path, { headers: key ? { 'x-api-key': key } : {} })
-    console.log(response.ok ? await response.text() : response.status)
-  }
-  for (const path of ['/items/7', '/named', '/chained', '/throws', '/next-error', '/falls-through']) await call(path, 'good')
-  ${REFUSALS}
-  process.exit()
-})
+/**
+ * Requests every path with a good key, then `/items/7` without one, with a wrong one and with one
+ * that has no credit. `request` is a function that the converted file exports.
+ */
+const callAll = (paths: string[]) => `
+import { request } from './app.js'
+const call = async (path, key) => {
+  const response = await request(path, { headers: key ? { 'x-api-key': key } : {} })
+  console.log(path + ' ' + (response.ok ? await response.text() : response.status))
+  // Leave time for a charge that should not be made
+  await new Promise((done) => setTimeout(done, 50))
+}
+for (const path of ${JSON.stringify(paths)}) await call(path, 'good')
+for (const key of [undefined, 'wrong', 'no-credit']) await call('/items/7', key)
+process.exit()
 `
+const REFUSED = ['/items/7 401', '/items/7 401', '/items/7 402']
+const listen = (exported: string) => `const server = app.listen(0, '127.0.0.1')
+${exported} async (path, init) => {
+  if (!server.listening) await new Promise((done) => server.on('listening', done))
+  return fetch('http://127.0.0.1:' + server.address().port + path, init)
+}
+`
+
 const EXPRESS_ROUTES = `
 app.get('/items/:id', async (req, res) => { res.json({ id: req.params.id }) })
 const allow = (req, res, next) => next()
 function named(req, res) { res.send('named') }
 app.get('/named', allow, named)
 app.route('/chained').get((req, res) => { res.send('chained') })
+app.get('/later', (req, res) => { setTimeout(() => res.send('later'), 5) })
+app.get('/then-next', (req, res, next) => { res.send('sent'); next() })
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/next-error', (req, res, next) => { next(new Error('broken')) })
+app.get('/later-error', (req, res, next) => { setTimeout(() => next(new Error('broken')), 5) })
+app.get('/later-on', (req, res, next) => { setImmediate(next) })
 app.get('/falls-through', (req, res, next) => { next() })
-app.use('/falls-through', (req, res) => { res.send('fell through') })
+app.use(['/falls-through', '/later-on'], (req, res) => { res.send('fell through') })
+app.use('/then-next', () => {})
 app.use((error, req, res, next) => { res.status(500).end() })
 `
-const EXPRESS_OUTPUT = [
-  'charged get:/items/:id 1', '{"id":"7"}',
-  'charged get:/named 1', 'named',
-  'charged get:/chained 1', 'chained',
-  // A handler that fails or passes the request on is not charged
-  '500', '500', 'fell through',
+const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent' }
+// A handler that fails or passes the request on, at once or later, is not charged
+const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through' }
+
+/** What `callAll` prints when only the routes in `charged` are charged. */
+const printed = (charged: Record<string, string>, free: Record<string, string>) => [
+  ...Object.keys(charged).map((route) => `charged get:${route.replace('7', ':id')} 1`),
+  ...Object.entries({ ...charged, ...free }).map((answer) => answer.join(' ')),
   ...REFUSED,
 ]
 
 describe('converted REST projects', () => {
-  // The reply is sent before the charge is made, so the two lines can come in either order
+  // The reply can be sent before the charge is made, so the lines are compared in sorted order
+  const check = async (project: Project, charged: Record<string, string>, free: Record<string, string>) => {
+    const calls = callAll(Object.keys({ ...charged, ...free }))
+    expect((await convertAndRun(project, calls)).sort()).toEqual(printed(charged, free).sort())
+  }
+
   it.each([
-    ['TypeScript, ES modules', 'app.ts', "import express from 'express'\n", 'export default app\n'],
-    ['JavaScript, CommonJS', 'app.js', "#!/usr/bin/env node\n'use strict'\nconst express = require('express')\n", 'module.exports = app\n'],
-  ])('express (%s): answers and charges a call with a key, refuses the rest', async (_name, file, start, end) => {
-    const source = `${start}const app = express()\n${EXPRESS_ROUTES}${end}`
-    const output = await convertAndRun({ file, source, calls: EXPRESS_CALLS })
-    expect([...output].sort()).toEqual([...EXPRESS_OUTPUT].sort())
+    ['TypeScript, ES modules', 'app.ts', "import express from 'express'\n", 'export const request ='],
+    ['JavaScript, CommonJS', 'app.js', "#!/usr/bin/env node\n'use strict'\nconst express = require('express')\n", 'exports.request ='],
+  ])('express (%s): charges an answered call, refuses one without a valid key', async (_name, file, start, exported) => {
+    const source = `${start}const app = express()\n${EXPRESS_ROUTES}${listen(exported)}`
+    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE)
   }, 30_000)
 
-  it('hono: answers and charges a call with a key, refuses the rest', async () => {
-    const output = await convertAndRun({
-      file: 'app.ts',
-      source: `import { Hono } from 'hono'
+  it('fastify: charges an answered call, refuses one without a valid key', async () => {
+    const source = `import Fastify from 'fastify'
+const app = Fastify()
+app.decorate('greeting', 'hello')
+app.get('/items/:id', { schema: {} }, async (request) => ({ id: request.params.id }))
+app.get('/instance', async function () { return this.greeting })
+app.get('/later', function (request, reply) { setTimeout(() => reply.send(this.greeting), 5) })
+app.get('/empty', async () => {})
+app.get('/throws', async () => { throw new Error('broken') })
+app.get('/sends-error', (request, reply) => { reply.send(new Error('broken')) })
+app.get('/later-error', (request, reply) => { setTimeout(() => reply.send(new Error('broken')), 5) })
+const url = await app.listen({ port: 0, host: '127.0.0.1' })
+export const request = (path, init) => fetch(url + path, init)
+`
+    await check(
+      { file: 'app.ts', source },
+      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/empty': '' },
+      { '/throws': '500', '/sends-error': '500', '/later-error': '500' },
+    )
+  }, 30_000)
+
+  it('hono: charges an answered call, refuses one without a valid key', async () => {
+    const source = `import { Hono } from 'hono'
 const app = new Hono()
 app.get('/items/:id', async (c) => c.json({ id: c.req.param('id') }))
 app.get('/throws', async () => { throw new Error('broken') })
+app.get('/passed-on', (c, next) => next())
+app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
 app.onError((error, c) => c.text('failed', 500))
-export default app
-`,
-      calls: `
-import app from './app.js'
-const call = async (path, key) => {
-  const response = await app.request(path, { headers: key ? { 'x-api-key': key } : {} })
-  console.log(response.ok ? await response.text() : response.status)
-}
-await call('/items/7', 'good')
-await call('/throws', 'good')
-${REFUSALS}`,
-    })
-    expect(output).toEqual(['charged get:/items/:id 1', '{"id":"7"}', '500', ...REFUSED])
+export const request = (path, init) => app.request(path, init)
+`
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/passed-on': 'passed on' })
   }, 30_000)
 
-  // Fastify and Koa are not installed in this repo: these call the handler the way each framework does.
-  it('fastify: answers and charges a call with a key, refuses the rest', async () => {
-    const output = await convertAndRun({
-      file: 'app.ts',
-      dependencies: { fastify: '^5.0.0' },
-      source: `export default (fastify) => {
-  fastify.get('/items/:id', { schema: {} }, async (request) => ({ id: request.params.id }))
-  fastify.get('/reply', (request, reply) => { reply.send('sent') })
-  fastify.get('/throws', async () => { throw new Error('broken') })
+  // Koa is not installed in this repo: this calls the handler the way @koa/router does.
+  it('koa: charges an answered call, refuses one without a valid key', async () => {
+    const source = `const routes = {}
+const router = { get: (path, handler) => { routes[path.replace(':id', '7')] = handler } }
+router.get('/items/:id', async (ctx) => { ctx.body = { id: ctx.params.id } })
+router.get('/throws', async () => { throw new Error('broken') })
+router.get('/passed-on', (ctx, next) => next())
+export const request = async (path, { headers }) => {
+  const ctx = { status: 200, params: { id: '7' }, headers }
+  await routes[path](ctx, async () => { ctx.body = 'passed on' }).catch(() => { ctx.status = 500 })
+  return new Response(JSON.stringify(ctx.body), { status: ctx.status })
 }
-`,
-      calls: `
-import register from './app.js'
-const routes = {}
-register({ get: (path, ...rest) => { routes[path.replace(':id', '7')] = rest.at(-1) } })
-const call = async (route, key) => {
-  let status = 200
-  const reply = { code: (code) => { status = code; return reply }, send: (body) => { reply.body = body; return reply } }
-  try {
-    const result = await routes[route]({ params: { id: '7' }, headers: key ? { 'x-api-key': key } : {} }, reply)
-    console.log(status === 200 ? JSON.stringify(result === reply ? reply.body : result) : status)
-  } catch (error) { console.log(error.message) }
-}
-for (const route of ['/items/7', '/reply', '/throws']) await call(route, 'good')
-${REFUSALS}`,
-    })
-    expect(output).toEqual([
-      'charged get:/items/:id 1', '{"id":"7"}', 'charged get:/reply 1', '"sent"', 'broken', ...REFUSED,
-    ])
+`
+    await check({ file: 'app.ts', source, dependencies: { '@koa/router': '^14.0.0' } }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/passed-on': '"passed on"' })
   }, 30_000)
 
-  it('koa: answers and charges a call with a key, refuses the rest', async () => {
-    const output = await convertAndRun({
-      file: 'app.ts',
-      dependencies: { koa: '^3.0.0', '@koa/router': '^14.0.0' },
-      source: `export default (router) => {
-  router.get('/items/:id', async (ctx) => { ctx.body = { id: ctx.params.id } })
-  router.get('/throws', async () => { throw new Error('broken') })
-}
-`,
-      calls: `
-import register from './app.js'
-const routes = {}
-register({ get: (path, handler) => { routes[path.replace(':id', '7')] = handler } })
-const call = async (route, key) => {
-  const ctx = { status: 200, params: { id: '7' }, headers: key ? { 'x-api-key': key } : {} }
-  try {
-    await routes[route](ctx, async () => {})
-    console.log(ctx.status === 200 ? JSON.stringify(ctx.body) : ctx.status)
-  } catch (error) { console.log(error.message) }
-}
-for (const route of ['/items/7', '/throws']) await call(route, 'good')
-${REFUSALS}`,
-    })
-    expect(output).toEqual(['charged get:/items/:id 1', '{"id":"7"}', 'broken', ...REFUSED])
+  it('two frameworks in one file: each route gets the code for its own framework', async () => {
+    const source = `import express from 'express'
+import { Hono } from 'hono'
+const app = express()
+const pages = new Hono()
+app.get('/items/:id', (req, res) => { res.json({ id: req.params.id }) })
+pages.get('/hono', (c) => c.text('hono'))
+${listen('const viaExpress =')}
+export const request = (path, init) => path === '/hono' ? pages.request(path, init) : viaExpress(path, init)
+`
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/hono': 'hono' }, {})
   }, 30_000)
 })

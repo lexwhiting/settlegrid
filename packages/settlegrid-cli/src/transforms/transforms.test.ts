@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { addMcpTransform } from './add-mcp.js'
 import { addLangchainTransform } from './add-langchain.js'
 import { addRestTransform } from './add-rest.js'
-import type { Codemod } from './runner.js'
+import type { Codemod, CodemodContext } from './runner.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const fixtures = path.join(here, '__testfixtures__')
@@ -324,7 +324,7 @@ app.get('trust proxy')
   })
 
   it('add-rest: finds routers by what they are set to', () => {
-    const context = { filename: 'app.js', toolSlug: 'x' }
+    const context: CodemodContext = { filename: 'app.js', toolSlug: 'x', frameworks: ['express'] }
     for (const router of ["require('express')()", 'express.Router()', 'new Hono()', 'Fastify().withTypeProvider()']) {
       const after = addRestTransform(`const v1 = ${router}\nv1.get('/things', handler)\n`, context)
       expect(after).toContain("v1.get('/things', billed(handler, {")
@@ -333,7 +333,17 @@ app.get('trust proxy')
 
   it('stops instead of declaring a name the file already uses', () => {
     const before = "const sg = 1\napp.get('/things', handler)\n"
-    expect(() => addRestTransform(before, { filename: 'app.js', toolSlug: 'x' })).toThrow('already uses the name "sg"')
+    expect(() => addRestTransform(before, { filename: 'app.js', toolSlug: 'x', frameworks: ['koa'] })).toThrow('already uses the name "sg"')
+  })
+
+  it('add-rest: leaves a file alone when it cannot tell which framework a route belongs to', () => {
+    const route = "export default (app) => app.get('/things', handler)\n"
+    const context: CodemodContext = { filename: 'app.js', toolSlug: 'x', frameworks: ['express', 'hono'] }
+    const unknown = "can't tell which framework the route get:/things belongs to"
+    expect(() => addRestTransform(route, context)).toThrow(unknown)
+    expect(() => addRestTransform("import { Hono } from 'hono'\n" + route, context)).toThrow(unknown)
+    expect(addRestTransform(route, { ...context, frameworks: ['hono'] })).toContain('c.req.header()')
+    expect(addRestTransform(`import { Hono } from 'hono'\nconst v1 = new Hono()\n${route.replace('(app) => app', 'v1')}`, context)).toContain('c.req.header()')
   })
 
   it('add-langchain: AST idempotency ignores comments mentioning "sg.wrap("', () => {

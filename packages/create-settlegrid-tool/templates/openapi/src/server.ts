@@ -1,5 +1,5 @@
 import express from 'express'
-import { settlegrid } from '@settlegrid/mcp'
+import { SettleGridError, settlegrid } from '@settlegrid/mcp'
 
 const app = express()
 app.use(express.json())
@@ -37,11 +37,12 @@ const sg = settlegrid.init({
 //
 //   app.get('/resources/:id', async (req, res) => {
 //     try {
-//       const result = await getResource({ id: req.params.id })
+//       const result = await getResource({ id: req.params.id }, { headers: req.headers })
 //       res.json(result)
 //     } catch (error) {
 //       const message = error instanceof Error ? error.message : 'Internal server error'
-//       res.status(500).json({ error: message })
+//       const status = error instanceof SettleGridError ? error.statusCode : 500
+//       res.status(status).json({ error: message })
 //     }
 //   })
 // ------------------------------------------------------------------
@@ -59,11 +60,13 @@ const query = sg.wrap(
 
 app.post('/query', async (req, res) => {
   try {
-    const result = await query(req.body)
+    // The headers carry the caller's API key (x-api-key), which pays for the call
+    const result = await query(req.body, { headers: req.headers })
     res.json(result)
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Internal server error'
-    res.status(500).json({ error: message })
+    const status = error instanceof SettleGridError ? error.statusCode : 500
+    res.status(status).json({ error: message })
   }
 })
 

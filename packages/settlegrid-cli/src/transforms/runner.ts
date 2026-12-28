@@ -4,17 +4,14 @@ import fg from 'fast-glob'
 import type { DetectResult, RepoType } from '../detect/index.js'
 import { addMcpTransform } from './add-mcp.js'
 import { addLangchainTransform } from './add-langchain.js'
-import { addRestTransform, restFrameworkOf, type RestFramework } from './add-rest.js'
-import { isAlreadyWrapped } from './billing.js'
-
-export { isAlreadyWrapped }
+import { addRestTransform, restFrameworksOf, type RestFramework } from './add-rest.js'
 
 /**
  * Caret range matching the currently-published @settlegrid/mcp. P2.3
  * mutates the target repo's package.json to add this dep (without
  * running npm install).
  */
-export const SETTLEGRID_MCP_RANGE = '^0.4.0'
+export const SETTLEGRID_MCP_RANGE = '^0.5.0'
 
 // Cap for how many source files the runner will consider — bounded so
 // pathologically large repos can't stall the add command. Mirrors the
@@ -47,11 +44,27 @@ export interface TransformOutput {
 export interface CodemodContext {
   filename: string
   toolSlug: string
-  /** The REST framework in package.json, for files that don't import it. */
-  framework?: RestFramework
+  /** The REST frameworks in package.json, for files that don't import one. */
+  frameworks?: RestFramework[]
 }
 
 export type Codemod = (source: string, ctx: CodemodContext) => string
+
+/**
+ * Detect whether a file has already been monetized so subsequent runs
+ * are no-ops. Treats ANY import from `@settlegrid/mcp` or a subpath
+ * (`@settlegrid/mcp/kernel`, `@settlegrid/mcp/rest`, …) OR any
+ * `settlegrid.init(…)` call as sufficient evidence. String-level check
+ * is intentionally cheap — the per-codemod sg.wrap idempotency guards
+ * still protect against partial re-wraps within a file that uses the
+ * import but hasn't been fully transformed.
+ */
+export function isAlreadyWrapped(source: string): boolean {
+  return (
+    /(?:from\s+|require\s*\(\s*)['"]@settlegrid\/mcp(?:\/[^'"]*)?['"]/.test(source) ||
+    /settlegrid\s*\.\s*init\s*\(/.test(source)
+  )
+}
 
 function selectCodemod(type: RepoType): Codemod | null {
   switch (type) {
@@ -66,14 +79,14 @@ function selectCodemod(type: RepoType): Codemod | null {
   }
 }
 
-/** The REST framework that the repo's package.json depends on, if any. */
-async function deriveFramework(rootDir: string): Promise<RestFramework | undefined> {
+/** The REST frameworks that the repo's package.json depends on. */
+async function deriveFrameworks(rootDir: string): Promise<RestFramework[]> {
   try {
     const pkg = JSON.parse(await fsp.readFile(path.join(rootDir, 'package.json'), 'utf-8'))
-    const names = Object.keys({ ...pkg?.dependencies, ...pkg?.devDependencies })
-    return names.map(restFrameworkOf).find(Boolean)
+    const used = restFrameworksOf(Object.keys({ ...pkg?.dependencies }))
+    return used.length > 0 ? used : restFrameworksOf(Object.keys({ ...pkg?.devDependencies }))
   } catch {
-    return undefined
+    return []
   }
 }
 
@@ -194,7 +207,7 @@ export async function runTransform(
   }
 
   const toolSlug = await deriveToolSlug(absRoot)
-  const framework = await deriveFramework(absRoot)
+  const frameworks = await deriveFrameworks(absRoot)
 
   // Enumerate + cap source files. Entry points from detect are implicitly
   // included because the glob covers all JS/TS family files.
@@ -229,7 +242,7 @@ export async function runTransform(
     }
 
     try {
-      const after = codemod(before, { filename: rel, toolSlug, framework })
+      const after = codemod(before, { filename: rel, toolSlug, frameworks })
       if (after === before) continue
       changedFiles.push({ path: rel, before, after })
     } catch (err) {

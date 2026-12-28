@@ -13,18 +13,26 @@ const sg = settlegrid.init({
 // Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove billed().
 function billed<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H {
   return (async (req: any, res: any, next: any) => {
-    let passedOn = false
+    let served: boolean | undefined
     try {
-      await sg.wrap(async () => {
-        await handler(req, res, (...args: unknown[]) => {
-          passedOn = true
+      // The call is over when the response is, not when the handler returns: it may still wait for a callback.
+      await sg.wrap(() => new Promise<void>((resolve, reject) => {
+        const end = (ok: boolean) => {
+          served = served ?? ok
+          if (served) resolve()
+          else reject(new Error('not served'))
+        }
+        const passOn = (...args: unknown[]) => {
+          // The handler failed, or left the request to another route: don't charge.
+          end(!args[0] && res.headersSent)
           next(...args)
-        })
-        // The handler failed, or left the request to another route: don't charge.
-        if (passedOn) throw new Error('passed on')
-      }, options)({}, { headers: req.headers })
+        }
+        res.on('finish', () => end(true)).on('close', () => end(res.headersSent))
+        new Promise((done) => done(handler(req, res, passOn)))
+          .catch((error) => passOn(error || new Error('Rejected promise')))
+      }), options)({}, { headers: req.headers })
     } catch (error) {
-      if (passedOn) return
+      if (served === false) return
       if (res.headersSent || !(error instanceof SettleGridError)) next(error)
       else res.status(error.statusCode).json({ error: error.message })
     }

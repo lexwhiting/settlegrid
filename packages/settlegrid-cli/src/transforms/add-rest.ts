@@ -1,5 +1,5 @@
-import type { Collection, JSCodeshift } from 'jscodeshift'
-import { billedHelper, buildBilledCall, monetize } from './billing.js'
+import type { ASTPath, Collection, JSCodeshift } from 'jscodeshift'
+import { buildBilledCall, monetize } from './billing.js'
 import { looksLikeFunction } from './shared.js'
 import type { Codemod } from './runner.js'
 
@@ -19,10 +19,10 @@ const REST_METHODS = new Set([
 
 export type RestFramework = 'express' | 'fastify' | 'hono' | 'koa'
 
-/** The framework a package belongs to: `koa` for `@koa/router`, for example. */
-export function restFrameworkOf(packageName: string): RestFramework | undefined {
-  return (['fastify', 'hono', 'koa', 'express'] as const).find((framework) =>
-    new RegExp(`^@?${framework}(?:$|[/-])`).test(packageName),
+/** The frameworks that packages belong to: `koa` for `@koa/router`, for example. */
+export function restFrameworksOf(packageNames: string[]): RestFramework[] {
+  return (['express', 'fastify', 'hono', 'koa'] as const).filter((framework) =>
+    packageNames.some((name) => new RegExp(`^@?${framework}(?:$|[/-])`).test(name)),
   )
 }
 
@@ -30,46 +30,91 @@ export function restFrameworkOf(packageName: string): RestFramework | undefined 
 const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
   express: {
     params: ['req', 'res', 'next'],
-    body: `    let passedOn = false
+    body: `    let served/*: boolean | undefined*/
     try {
-      await sg.wrap(async () => {
-        await handler(req, res, (...args/*: unknown[]*/) => {
-          passedOn = true
+      // The call is over when the response is, not when the handler returns: it may still wait for a callback.
+      await sg.wrap(() => new Promise/*:: <void>*/((resolve, reject) => {
+        const end = (ok/*: boolean*/) => {
+          served = served ?? ok
+          if (served) resolve()
+          else reject(new Error('not served'))
+        }
+        const passOn = (...args/*: unknown[]*/) => {
+          // The handler failed, or left the request to another route: don't charge.
+          end(!args[0] && res.headersSent)
           next(...args)
-        })
-        // The handler failed, or left the request to another route: don't charge.
-        if (passedOn) throw new Error('passed on')
-      }, options)({}, { headers: req.headers })
+        }
+        res.on('finish', () => end(true)).on('close', () => end(res.headersSent))
+        new Promise((done) => done(handler(req, res, passOn)))
+          .catch((error) => passOn(error || new Error('Rejected promise')))
+      }), options)({}, { headers: req.headers })
     } catch (error) {
-      if (passedOn) return
+      if (served === false) return
       if (res.headersSent || !(error instanceof SettleGridError)) next(error)
       else res.status(error.statusCode).json({ error: error.message })
     }`,
   },
   fastify: {
-    params: ['request', 'reply'],
-    body: `    try {
-      const result = await sg.wrap(() => handler(request, reply), options)({}, { headers: request.headers })
-      return result === undefined ? reply : result
+    params: ['this', 'request', 'reply'],
+    body: `    let failed = false
+    const send = reply.send
+    reply.send = (payload/*: unknown*/) => {
+      failed = failed || payload instanceof Error
+      return send.call(reply, payload)
+    }
+    try {
+      return await sg.wrap(async () => {
+        const returned = handler.call(this, request, reply)
+        const result = await returned
+        if (result instanceof Error) throw result
+        if (returned === undefined) {
+          // The handler replies from a callback: wait for that.
+          await reply
+          failed = failed || !(reply.sent || reply.raw.headersSent)
+        }
+        // An error was sent, or nothing at all: don't charge.
+        if (failed) throw new Error('not served')
+        return result
+      }, options)({}, { headers: request.headers })
     } catch (error) {
+      if (failed) return
       if (!(error instanceof SettleGridError)) throw error
       return reply.code(error.statusCode).send({ error: error.message })
     }`,
   },
   hono: {
     params: ['c', 'next'],
-    body: `    try {
-      return await sg.wrap(() => handler(c, next), options)({}, { headers: c.req.header() })
+    body: `    let passedOn/*: Error | undefined*/
+    try {
+      return await sg.wrap(async () => {
+        const response = await handler(c, () => {
+          passedOn = new Error('passed on')
+          return next()
+        })
+        // The request was left to another route: don't charge.
+        if (passedOn) throw passedOn
+        return response
+      }, options)({}, { headers: c.req.header() })
     } catch (error) {
+      if (passedOn && error === passedOn) return
       if (!(error instanceof SettleGridError)) throw error
       return c.json({ error: error.message }, error.statusCode)
     }`,
   },
   koa: {
     params: ['ctx', 'next'],
-    body: `    try {
-      await sg.wrap(() => handler(ctx, next), options)({}, { headers: ctx.headers })
+    body: `    let passedOn/*: Error | undefined*/
+    try {
+      await sg.wrap(async () => {
+        await handler(ctx, () => {
+          if (ctx.body == null) passedOn = new Error('passed on')
+          return next()
+        })
+        // The request was left to another route: don't charge.
+        if (passedOn) throw passedOn
+      }, options)({}, { headers: ctx.headers })
     } catch (error) {
+      if (passedOn && error === passedOn) return
       if (!(error instanceof SettleGridError)) throw error
       ctx.status = error.statusCode
       ctx.body = { error: error.message }
@@ -77,21 +122,39 @@ const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
   },
 }
 
-/** The framework a file imports or requires, if it does. */
-function importedFramework(j: JSCodeshift, root: Collection): RestFramework | undefined {
-  const names = [
-    ...root.find(j.ImportDeclaration).nodes().map((node) => node.source.value),
-    ...root
-      .find(j.CallExpression, { callee: { name: 'require' } })
-      .nodes()
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .map((node) => (node.arguments[0] as any)?.value),
-  ]
-  for (const name of names) {
-    const framework = typeof name === 'string' ? restFrameworkOf(name) : undefined
-    if (framework) return framework
+/** The frameworks a file imports or requires. */
+function importedFrameworks(j: JSCodeshift, root: Collection): RestFramework[] {
+  const names = root.find(j.ImportDeclaration).nodes().map((node) => node.source.value)
+  const requires = root.find(j.CallExpression, { callee: { name: 'require' } }).nodes()
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  names.push(...requires.map((node) => (node.arguments[0] as any)?.value))
+  return restFrameworksOf(names.map(String))
+}
+
+/** The import, or the variable and its value, that declares `name` where `path` is. */
+function declarationOf(path: ASTPath, name: string): ASTPath | undefined {
+  let declared = path.scope?.lookup(name)?.getBindings()[name]?.[0]
+  while (declared && !/^(ImportDeclaration|VariableDeclarator)$|Function|Program/.test(declared.node.type)) {
+    declared = declared.parent
   }
-  return undefined
+  return declared
+}
+
+/** The framework that `node`, a router, comes from, if the file shows it. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function frameworkOf(path: ASTPath, node: any, depth = 0): RestFramework | undefined {
+  if (node?.type === 'MemberExpression') return frameworkOf(path, node.object, depth)
+  if (node?.type === 'CallExpression' || node?.type === 'NewExpression') {
+    return node.callee.name === 'require'
+      ? restFrameworksOf([String(node.arguments[0]?.value)])[0]
+      : frameworkOf(path, node.callee, depth)
+  }
+  if (node?.type !== 'Identifier' || depth > 9) return undefined
+  const declared = declarationOf(path, node.name)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const { type, source, init } = (declared?.node ?? {}) as any
+  if (type === 'ImportDeclaration') return restFrameworksOf([source.value])[0]
+  return declared && type === 'VariableDeclarator' ? frameworkOf(declared, init, depth + 1) : undefined
 }
 
 const ROUTER_NAME = /express|fastify|hono|koa|router|server|^app$|App$|^instance$/i
@@ -106,24 +169,25 @@ const CHAINABLE = new Set([...REST_METHODS, 'options', 'route', 'use', 'basePath
  * and `cache.get(key, fallback)` are not routes.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isRouter(j: JSCodeshift, root: Collection, node: any): boolean {
+function isRouter(path: ASTPath, node: any): boolean {
   if (node?.type === 'CallExpression' || node?.type === 'NewExpression') {
     const { callee } = node
     if (callee.type === 'Identifier' && callee.name === 'require') {
-      return Boolean(restFrameworkOf(String(node.arguments[0]?.value)))
+      return Boolean(frameworkOf(path, node))
     }
     if (callee.type === 'MemberExpression' && CHAINABLE.has(callee.property.name)) {
-      return isRouter(j, root, callee.object)
+      return isRouter(path, callee.object)
     }
-    return callee.type === 'Identifier' ? ROUTER_NAME.test(callee.name) : isRouter(j, root, callee)
+    return callee.type === 'Identifier' ? ROUTER_NAME.test(callee.name) : isRouter(path, callee)
   }
   if (node?.type === 'MemberExpression') return ROUTER_NAME.test(node.property.name ?? '')
   if (node?.type !== 'Identifier') return false
   if (ROUTER_NAME.test(node.name)) return true
-  const [declared] = root.find(j.VariableDeclarator, { id: { name: node.name } }).nodes()
-  const init = declared?.init
+  const declared = declarationOf(path, node.name)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const init = (declared?.node as any)?.init
   return (
-    (init?.type === 'CallExpression' || init?.type === 'NewExpression') && isRouter(j, root, init)
+    (init?.type === 'CallExpression' || init?.type === 'NewExpression') && isRouter(declared!, init)
   )
 }
 
@@ -190,13 +254,14 @@ function findRouteCallInChain(calleeObject: any): any {
  */
 export const addRestTransform: Codemod = (source, ctx) =>
   monetize(source, ctx, (j, root) => {
-    let changed = false
+    const known = [...new Set([...importedFrameworks(j, root), ...(ctx.frameworks ?? [])])]
+    const routes: Array<{ framework: RestFramework; bill: (helper: string) => void }> = []
     root.find(j.CallExpression).forEach((p) => {
       const { callee, arguments: args } = p.node
       if (callee.type !== 'MemberExpression' || callee.property.type !== 'Identifier') return
       const verb = callee.property.name
       if (!REST_METHODS.has(verb) || args.length < 1) return
-      if (!isRouter(j, root, callee.object)) return
+      if (!isRouter(p, callee.object)) return
 
       // Chain form — must have a `.route(…)` ancestor, otherwise this call is
       // almost certainly not a route registration (`app.get('trust proxy')`).
@@ -208,18 +273,24 @@ export const addRestTransform: Codemod = (source, ctx) =>
 
       const handler = args[args.length - 1]
       if (!looksLikeFunction(handler)) return
-      args[args.length - 1] = buildBilledCall(j, handler, `${verb}:${path}`)
-      changed = true
+      const framework = frameworkOf(p, callee.object) ?? (known.length === 1 ? known[0] : undefined)
+      if (!framework) {
+        // Each framework calls its handlers in its own way, so a guess could break the route.
+        throw new Error(`can't tell which framework the route ${verb}:${path} belongs to`)
+      }
+      routes.push({
+        framework,
+        bill: (helper) => (args[args.length - 1] = buildBilledCall(j, handler, `${verb}:${path}`, helper)),
+      })
     })
 
-    const { params, body } = HELPERS[importedFramework(j, root) ?? ctx.framework ?? 'express']
-    return {
-      changed,
-      helper: billedHelper(
-        ctx.filename,
-        "Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove billed().",
-        params,
-        body,
-      ),
-    }
+    const used = [...new Set(routes.map((route) => route.framework))]
+    const nameFor = (framework: string) =>
+      used.length === 1 ? 'billed' : `billed${framework[0].toUpperCase()}${framework.slice(1)}`
+    for (const { framework, bill } of routes) bill(nameFor(framework))
+    return used.map((framework) => ({
+      name: nameFor(framework),
+      comment: `Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove ${nameFor(framework)}().`,
+      ...HELPERS[framework],
+    }))
   })
