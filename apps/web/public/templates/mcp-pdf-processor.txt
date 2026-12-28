@@ -7,7 +7,7 @@
  *
  * Setup:
  *   1. npm install @settlegrid/mcp pdf-parse
- *   2. Set ANTHROPIC_API_KEY and SETTLEGRID_API_KEY in your env
+ *   2. Set ANTHROPIC_API_KEY in your env
  *   3. Register your tool at settlegrid.ai/dashboard/tools
  *   4. Run: npx tsx mcp-pdf-processor.ts
  *
@@ -18,7 +18,8 @@
  *   - 6 cents structured = ~8x margin (Claude parses fields)
  *   - 4 cents markdown = ~5x margin (Claude formats)
  *
- * Revenue: You keep 95-100% (100% on Free tier, 95% on paid tiers)
+ * SettleGrid fee (progressive): 0% on first $1K, 2% on $1K-$10K, 2.5% on $10K-$50K, 5% above $50K,
+ *   per calendar month
  */
 
 import { settlegrid } from '@settlegrid/mcp'
