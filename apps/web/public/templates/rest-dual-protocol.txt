@@ -11,7 +11,7 @@
  * - REST consumers call your API via settlegridMiddleware() (HTTP-level billing)
  * - Both use the same SettleGrid billing pipeline, same pricing, same analytics
  *
- * Works with all 10 SettleGrid protocols — protocol detection is automatic.
+ * Callers pay with a SettleGrid API key.
  *
  * Setup:
  *   1. npm install @settlegrid/mcp @modelcontextprotocol/sdk

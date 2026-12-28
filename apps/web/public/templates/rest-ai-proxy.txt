@@ -12,7 +12,7 @@
  * settlegridMiddleware() to bill HTTP requests. Same billing pipeline, different
  * integration pattern.
  *
- * Works with all 10 SettleGrid protocols — protocol detection is automatic.
+ * Callers pay with a SettleGrid API key.
  *
  * Setup:
  *   1. npm install @settlegrid/mcp

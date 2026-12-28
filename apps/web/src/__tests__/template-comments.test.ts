@@ -27,6 +27,13 @@ describe('downloadable templates', () => {
     expect(comment).not.toMatch(/you keep|settlegrid tier|95% on/i)
   })
 
+  it.each(TEMPLATES.filter((name) => name.startsWith('rest-')))('%s says how callers pay', (name) => {
+    // settlegridMiddleware() takes a SettleGrid API key and does not detect payment protocols.
+    const { comment } = read(name)
+    expect(comment).toContain('Callers pay with a SettleGrid API key.')
+    expect(comment).not.toMatch(/\d+ (\w+ )?protocols|protocol detection/i)
+  })
+
   it.each(TEMPLATES)('%s names the environment variables that it needs, and no others', (name) => {
     const { comment, code } = read(name)
     const step = comment.match(/2\. Set (.*?) in your env/)?.[1] ?? ''
