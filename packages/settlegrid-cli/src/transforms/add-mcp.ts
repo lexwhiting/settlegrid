@@ -1,3 +1,4 @@
+import type { MemberExpression } from 'jscodeshift'
 import { buildBilledCall, monetize } from './billing.js'
 import { findMethodCalls } from './routers.js'
 import { looksLikeFunction } from './shared.js'
@@ -64,7 +65,7 @@ export const addMcpTransform: Codemod = (source, ctx) =>
       let name: unknown
       let looksLikeTool = method === 'registerToolTask'
       if (method === 'tool' || method === 'registerTool') {
-        looksLikeTool = router === 'mcp' || (router === undefined && (last > 0 || first?.type === 'SpreadElement'))
+        looksLikeTool = router === 'mcp' || (router === undefined && ((last > 0 && functions[last] !== false) || first?.type === 'SpreadElement'))
         if (router === 'mcp' && isPlain(first)) name = first
       } else if (method === 'setRequestHandler' && first) {
         const { type, name: variable, property } = first as { type: string; name?: string; property?: { name?: string } }
@@ -87,8 +88,10 @@ export const addMcpTransform: Codemod = (source, ctx) =>
       }
     })
     // `const add = server.registerTool.bind(server)`
-    root.find(j.MemberExpression, { property: { name: 'registerTool' } }).forEach((p) => {
-      if (p.parent.node.callee !== p.node) report(p.node, 'registerTool')
+    root.find(j.MemberExpression, { object: { type: 'MemberExpression' } }).forEach(({ node }) => {
+      const { property } = node.object as MemberExpression
+      const isPassedOn = /^(apply|bind|call)$/.test((node.property as { name?: string }).name ?? '')
+      if (isPassedOn && 'name' in property && /^(t|registerT)ool$/.test(String(property.name))) report(node, `${property.name}`)
     })
 
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
