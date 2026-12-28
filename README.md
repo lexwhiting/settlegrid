@@ -70,8 +70,6 @@ npx create-settlegrid-tool
 | **Agent identity (KYA)** | Yes | No | No | No |
 | **Budget enforcement** | Yes | No | No | No |
 | **Outcome-based billing** | Yes | No | Yes | No |
-| **Free tier (0% fees)** | Yes | No | No | No |
-| **$1 minimum payout** | Yes | No | No | No |
 | **Open-source SDK** | Yes | No | Yes | No |
 | **Fraud detection** | Yes | Yes | No | No |
 
@@ -157,12 +155,13 @@ ACTP (Alipay's Agentic Commerce Trust Protocol) &middot; EMVCo agent payments &m
 
 | Tier | Price | Ops/month | Take Rate |
 |:---:|:---:|:---:|:---:|
-| **Free** | $0 forever | 25,000 | 0% |
-| **Starter** | $9/mo | 100,000 | 5% |
-| **Growth** | $29/mo | 500,000 | 5% |
-| **Scale** | $79/mo | 2,000,000 | 5% |
+| **Free** | $0 forever | 50,000 | Progressive |
+| **Builder** | $19/mo | 200,000 | Progressive |
+| **Scale** | $79/mo | 2,000,000 | Progressive |
 
-$1 minimum payout — the lowest in the industry. Stripe Connect Express for instant payouts.
+The take rate is the same on every plan: 0% on the first $1,000 of monthly revenue, 2% from $1,001 to $10,000, 2.5% from $10,001 to $50,000, and 5% above $50,000.
+
+Payouts go through Stripe Connect. The default minimum payout is $25, and you can change it in your settings.
 
 ## REST API Middleware
 
