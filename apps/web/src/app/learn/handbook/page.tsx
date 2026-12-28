@@ -346,7 +346,7 @@ export default function HandbookPage() {
           <CopyableCodeBlock
             title="server.ts — MCP Tool"
             language="TypeScript"
-            code={`import settlegrid from '@settlegrid/mcp'
+            code={`import { settlegrid } from '@settlegrid/mcp'
 
 // Initialize with your tool slug and pricing
 const sg = settlegrid.init({
@@ -354,7 +354,7 @@ const sg = settlegrid.init({
   pricing: {
     defaultCostCents: 5,   // 5 cents per call
     methods: {
-      deepSearch: 15,      // 15 cents for deep search
+      deepSearch: { costCents: 15 },   // 15 cents for deep search
     },
   },
 })
@@ -377,19 +377,17 @@ const search = sg.wrap(async (query: string) => {
             language="TypeScript"
             code={`import { settlegridMiddleware } from '@settlegrid/mcp'
 
-const billing = settlegridMiddleware({
+const withBilling = settlegridMiddleware({
   toolSlug: 'my-api',
   costCents: 5,
 })
 
 export async function POST(request: Request) {
-  // Validate key and check credits
-  const { error } = await billing(request)
-  if (error) return error
-
-  // Your logic here
-  const data = await processRequest(request)
-  return Response.json(data)
+  // Checks the key and credits, runs your function, then sends the charge
+  return withBilling(request, async () => {
+    const data = await processRequest(request)
+    return Response.json(data)
+  })
 }`}
           />
 

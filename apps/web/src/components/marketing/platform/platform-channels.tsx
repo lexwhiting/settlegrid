@@ -46,7 +46,7 @@ export function PlatformChannels() {
         </div>
 
         {/* Channel grid - mixed layout */}
-        <div className="grid md:grid-cols-2 gap-6 lg:gap-8">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 lg:gap-8">
           {/* 1. Agent Discovery API (wide) */}
           <StaggerContainer className="md:col-span-2">
             <div className="rounded-lg border border-border bg-card p-6 lg:p-8 transition-all duration-200 hover:border-muted-foreground/50 hover:-translate-y-0.5">
@@ -172,7 +172,7 @@ export function PlatformChannels() {
                       </div>
                       <CopyButton text={mcpConfig} />
                     </div>
-                    <div className="p-5 font-mono text-xs leading-relaxed">
+                    <div className="p-5 font-mono text-xs leading-relaxed overflow-x-auto">
                       <div className="space-y-0.5">
                         <div className="text-foreground">{'{'}</div>
                         <div className="pl-4">

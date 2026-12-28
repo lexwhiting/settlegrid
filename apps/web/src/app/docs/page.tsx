@@ -158,15 +158,15 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
   faqs: [
     {
       q: 'How do I use SettleGrid with a standard MCP server?',
-      a: 'Use the @modelcontextprotocol/sdk with settlegrid.init() and sg.wrap(). Example:\n\nimport { Server } from \'@modelcontextprotocol/sdk/server/index.js\'\nimport { StdioServerTransport } from \'@modelcontextprotocol/sdk/server/stdio.js\'\nimport { settlegrid } from \'@settlegrid/mcp\'\n\nconst sg = settlegrid.init({\n  toolSlug: \'my-mcp-tool\',\n  pricing: { defaultCostCents: 5 },\n})\n\nconst server = new Server({ name: \'my-server\', version: \'1.0.0\' }, { capabilities: { tools: {} } })\n\nconst handler = sg.wrap(async (args: { query: string }) => {\n  return { content: [{ type: \'text\', text: \'Result for: \' + args.query }] }\n}, { method: \'search\' })\n\nserver.setRequestHandler(\'tools/call\', async (request) => {\n  const result = await handler(request.params.arguments, {\n    headers: request.params._meta ?? {},\n  })\n  return result\n})\n\nconst transport = new StdioServerTransport()\nawait server.connect(transport)',
+      a: 'Use the @modelcontextprotocol/sdk with settlegrid.init() and sg.wrap(). Example:\n\nimport { Server } from \'@modelcontextprotocol/sdk/server/index.js\'\nimport { StdioServerTransport } from \'@modelcontextprotocol/sdk/server/stdio.js\'\nimport { CallToolRequestSchema } from \'@modelcontextprotocol/sdk/types.js\'\nimport { settlegrid } from \'@settlegrid/mcp\'\n\nconst sg = settlegrid.init({\n  toolSlug: \'my-mcp-tool\',\n  pricing: { defaultCostCents: 5 },\n})\n\nconst server = new Server({ name: \'my-server\', version: \'1.0.0\' }, { capabilities: { tools: {} } })\n\nconst handler = sg.wrap(async (args: { query: string }) => {\n  return { content: [{ type: \'text\', text: \'Result for: \' + args.query }] }\n}, { method: \'search\' })\n\nserver.setRequestHandler(CallToolRequestSchema, async (request) => {\n  const args = request.params.arguments as { query: string }\n  // The caller sends its key as _meta[\'settlegrid-api-key\']\n  return handler(args, { metadata: request.params._meta })\n})\n\nconst transport = new StdioServerTransport()\nawait server.connect(transport)',
     },
     {
       q: 'How do I use SettleGrid with Next.js App Router?',
-      a: 'Use settlegridMiddleware() in a route.ts handler. Example:\n\nimport { NextRequest, NextResponse } from \'next/server\'\nimport { settlegridMiddleware } from \'@settlegrid/mcp/rest\'\n\nconst billing = settlegridMiddleware({\n  toolSlug: \'my-nextjs-tool\',\n  pricing: { defaultCostCents: 10 },\n})\n\nexport async function POST(request: NextRequest) {\n  // Run billing middleware — throws on invalid key or insufficient credits\n  const billingCtx = await billing(request)\n\n  const body = await request.json()\n  const result = await processRequest(body)\n\n  return NextResponse.json({ result, metered: true })\n}\n\nPlace this file at app/api/your-tool/route.ts and deploy. The middleware extracts the API key from the x-api-key header, validates credits, and meters the call automatically.',
+      a: 'Use settlegridMiddleware() in a route.ts handler. Example:\n\nimport { settlegridMiddleware } from \'@settlegrid/mcp/rest\'\n\nconst withBilling = settlegridMiddleware({\n  toolSlug: \'my-nextjs-tool\',\n  pricing: { defaultCostCents: 10 },\n})\n\nexport async function POST(request: Request) {\n  return withBilling(request, async () => {\n    const body = await request.json()\n    return Response.json({ result: await processRequest(body) })\n  })\n}\n\nPlace this file at app/api/your-tool/route.ts and deploy. The middleware reads the API key from the x-api-key header and checks the credit balance before it calls your function, then sends the charge. It answers with status 401 for an invalid key and 402 when the balance is too low.',
     },
     {
       q: 'How do I use SettleGrid with Express.js?',
-      a: 'Use settlegridMiddleware() as Express middleware. Example:\n\nimport express from \'express\'\nimport { settlegridMiddleware } from \'@settlegrid/mcp/rest\'\n\nconst app = express()\napp.use(express.json())\n\nconst billing = settlegridMiddleware({\n  toolSlug: \'my-express-tool\',\n  pricing: {\n    defaultCostCents: 5,\n    methods: {\n      \'search\': { costCents: 5 },\n      \'analyze\': { costCents: 25 },\n    },\n  },\n})\n\n// Apply billing to specific routes\napp.post(\'/api/search\', billing, (req, res) => {\n  const { query } = req.body\n  res.json({ results: [\'result 1\', \'result 2\'], query })\n})\n\napp.post(\'/api/analyze\', billing, (req, res) => {\n  const { data } = req.body\n  res.json({ analysis: \'Complete\', confidence: 0.95 })\n})\n\napp.listen(3000, () => console.log(\'Server running on :3000\'))',
+      a: 'settlegridMiddleware() takes a Web Request and a function that returns a Response, so an Express route creates both. Example:\n\nimport express from \'express\'\nimport { settlegridMiddleware } from \'@settlegrid/mcp/rest\'\n\nconst app = express()\napp.use(express.json())\n\nconst withBilling = settlegridMiddleware({\n  toolSlug: \'my-express-tool\',\n  pricing: {\n    defaultCostCents: 5,\n    methods: {\n      \'search\': { costCents: 5 },\n      \'analyze\': { costCents: 25 },\n    },\n  },\n})\n\n// Runs a handler with billing, at the price of the pricing method that the route names.\nconst billed = (method: string, handler: (body: any) => Promise<object>) => async (req: express.Request, res: express.Response) => {\n  const request = new Request(new URL(req.originalUrl, \'http://localhost\'), { headers: req.headers as Record<string, string> })\n  const response = await withBilling(request, async () => Response.json(await handler(req.body)), method)\n  res.status(response.status).json(await response.json())\n}\n\napp.post(\'/api/search\', billed(\'search\', async ({ query }) => ({ results: [\'result 1\', \'result 2\'], query })))\napp.post(\'/api/analyze\', billed(\'analyze\', async ({ data }) => ({ analysis: \'Complete\', data })))\n\napp.listen(3000, () => console.log(\'Server running on :3000\'))',
     },
     {
       q: 'How do I verify webhook signatures?',
@@ -907,12 +907,18 @@ export const billedHandler = sg.wrap(myHandler, { method: 'search' })`} />
                   </p>
                   <CopyableCodeBlock title="app.ts" language="TypeScript" code={`import { settlegridMiddleware } from '@settlegrid/mcp/rest'
 
-app.post('/api/search', settlegridMiddleware({
+const withBilling = settlegridMiddleware({
   toolSlug: 'my-tool',
   pricing: { defaultCostCents: 5 },
-}), (req, res) => {
-  // Your handler runs after billing check
-  res.json({ result: 'Hello from a monetized endpoint!' })
+})
+
+app.post('/api/search', async (req, res) => {
+  const request = new Request(new URL(req.originalUrl, 'http://localhost'), { headers: req.headers as Record<string, string> })
+  const response = await withBilling(request, async () => {
+    // Your handler runs after the billing check
+    return Response.json({ result: 'Hello from a monetized endpoint!' })
+  })
+  res.status(response.status).json(await response.json())
 })`} />
                 </div>
               </div>
