@@ -533,11 +533,11 @@ app.listen(3000)
   })
 
   it('add-mcp: lists a method that is passed on', () => {
-    expect(mcp('const add = server.registerTool.bind(server)').reports.join()).toContain('registerTool (line 3)')
+    expect(mcp('const add = server.registerTool.bind(server)\nserver.tool.call(server, x)').reports.join()).toContain('registerTool (line 3), tool (line 4)')
   })
 
   it('add-mcp: leaves other calls alone', () => {
-    expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x')")).toEqual({ billed: [], reports: [] })
+    expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x'); program.tool('x', 'text'); expect(server.registerTool).toHaveBeenCalled()")).toEqual({ billed: [], reports: [] })
   })
 
   const LANGCHAIN = "import { StructuredTool, Tool as Base, DynamicStructuredTool, tool } from '@langchain/core/tools'; import * as T from '@langchain/core/tools'; "
