@@ -18,18 +18,23 @@ const REST_METHODS = new Set([
   'all',
 ])
 
-/** How each framework calls a handler, and how a refused call is answered. */
+/**
+ * How each framework calls a handler, and how a refused call is answered. A call
+ * is charged if the handler answers it without an error status (400 or above).
+ * Only `x-api-key` is passed on: `authorization` can hold the app's own token.
+ */
 const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
   express: {
     params: ['req', 'res', 'next'],
-    body: `    let served/*: boolean | undefined*/
+    body: `    // Another route answered already: there is nothing to charge for.
+    if (res.headersSent) return handler(req, res, next)
+    let served/*: boolean | undefined*/
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
       await sg.wrap(() => new Promise/*:: <void>*/((resolve, reject) => {
         const end = (ok/*: boolean*/) => {
-          served = served ?? ok
-          if (served) resolve()
-          else reject(new Error('not served'))
+          served = served ?? (ok && res.statusCode < 400)
+          return served ? resolve() : reject(new Error('not served'))
         }
         const passOn = (...args/*: unknown[]*/) => {
           // The handler failed, or left the request to another route: don't charge.
@@ -39,7 +44,7 @@ const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
         res.on('finish', () => end(true)).on('close', () => end(res.headersSent))
         new Promise((done) => done(handler(req, res, passOn)))
           .catch((error) => passOn(error || new Error('Rejected promise')))
-      }), options)({}, { headers: req.headers })
+      }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
     } catch (error) {
       if (served === false) return
       if (res.headersSent || !(error instanceof SettleGridError)) next(error)
@@ -48,65 +53,64 @@ const HELPERS: Record<RestFramework, { params: string[]; body: string }> = {
   },
   fastify: {
     params: ['this', 'request', 'reply'],
-    body: `    let failed = false
-    const send = reply.send
-    reply.send = (payload/*: unknown*/) => {
-      failed = failed || payload instanceof Error
-      return send.call(reply, payload)
-    }
-    try {
-      return await sg.wrap(async () => {
+    body: `    const notServed = new Error('not served')
+    let started = false
+    return new Promise((resolve, reject) => {
+      sg.wrap(() => new Promise/*:: <void>*/((charge, skip) => {
+        started = true
+        // The call is over when the response is: Fastify can still fail to send what the handler returns.
+        const end = () => (reply.raw.headersSent && reply.raw.statusCode < 400 ? charge() : skip(notServed))
+        reply.raw.on('finish', end).on('close', end)
         const returned = handler.call(this, request, reply)
-        const result = await returned
-        if (result instanceof Error) throw result
-        if (returned === undefined) {
-          // The handler replies from a callback: wait for that.
-          await reply
-          failed = failed || !(reply.sent || reply.raw.headersSent)
+        // Without a promise, the handler replies from a callback: wait for that.
+        resolve(typeof returned?.then === 'function' ? returned : reply)
+      }), options)({}, { headers: { 'x-api-key': request.headers['x-api-key'] } }).catch((error) => {
+        if (error === notServed) return
+        if (error instanceof SettleGridError && !started) {
+          resolve(reply.code(error.statusCode).send({ error: error.message }))
+        } else {
+          if (reply.sent) request.log.error(error)
+          reject(error)
         }
-        // An error was sent, or nothing at all: don't charge.
-        if (failed) throw new Error('not served')
-        return result
-      }, options)({}, { headers: request.headers })
-    } catch (error) {
-      if (failed) return
-      if (!(error instanceof SettleGridError)) throw error
-      return reply.code(error.statusCode).send({ error: error.message })
-    }`,
+      })
+    })`,
   },
   hono: {
     params: ['c', 'next'],
-    body: `    let passedOn/*: Error | undefined*/
+    body: `    const notServed = new Error('not served')
+    let response/*: any*/
     try {
       return await sg.wrap(async () => {
-        const response = await handler(c, () => {
-          passedOn = new Error('passed on')
+        let passedOn = false
+        response = await handler(c, () => {
+          passedOn = true
           return next()
         })
-        // The request was left to another route: don't charge.
-        if (passedOn) throw passedOn
+        // An error, or the request was left to another route: don't charge.
+        if (passedOn || response?.status >= 400) throw notServed
         return response
-      }, options)({}, { headers: c.req.header() })
+      }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
     } catch (error) {
-      if (passedOn && error === passedOn) return
+      if (error === notServed) return response
       if (!(error instanceof SettleGridError)) throw error
       return c.json({ error: error.message }, error.statusCode)
     }`,
   },
   koa: {
     params: ['ctx', 'next'],
-    body: `    let passedOn/*: Error | undefined*/
+    body: `    const notServed = new Error('not served')
     try {
       await sg.wrap(async () => {
+        let passedOn = false
         await handler(ctx, () => {
-          if (ctx.body == null) passedOn = new Error('passed on')
+          passedOn = ctx.body == null
           return next()
         })
-        // The request was left to another route: don't charge.
-        if (passedOn) throw passedOn
-      }, options)({}, { headers: ctx.headers })
+        // An error, or the request was left to another route: don't charge.
+        if (passedOn || ctx.status >= 400) throw notServed
+      }, options)({}, { headers: { 'x-api-key': ctx.headers['x-api-key'] } })
     } catch (error) {
-      if (passedOn && error === passedOn) return
+      if (error === notServed) return
       if (!(error instanceof SettleGridError)) throw error
       ctx.status = error.statusCode
       ctx.body = { error: error.message }
@@ -189,9 +193,11 @@ export const addRestTransform: Codemod = (source, ctx) =>
       // `app.get('/x', options)` has the handler inside `options`, so there a
       // second arg from elsewhere, which can be either, is not enough.
       const canBeOptions = router === 'fastify' && args.length === 2
+      // `@fastify/websocket` calls the handler with a socket, not with a reply.
+      const isSocket = router === 'fastify' && args.length > 2 && j(args[1]).find(j.Identifier, { name: 'websocket' }).length > 0
       const isHandler = functions[args.length - 1] ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
 
-      if (!router || !isHandler || isUnclear || (args.length === 1 && !isChain)) {
+      if (!router || !isHandler || isUnclear || isSocket || (args.length === 1 && !isChain)) {
         // On a router, `app.get('setting')` is no route, any other call can be one.
         // On something the file doesn't show, only a path with a function is
         // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.

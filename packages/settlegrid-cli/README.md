@@ -97,7 +97,7 @@ $ settlegrid add --path ./fixtures/mcp-sample --dry-run
 │  changed files:
 │                   - src/index.ts
 │  skipped files:  (none)
-│  deps to add:   @settlegrid/mcp@^0.4.0
+│  deps to add:   @settlegrid/mcp@^0.5.0
 │  env required:  SETTLEGRID_API_KEY
 │
 ◇  preview: src/index.ts
@@ -121,7 +121,7 @@ With `--json`, the same run emits a single line to stdout for scripting:
 
 ```
 $ settlegrid add --path ./fixtures/mcp-sample --dry-run --json
-{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.4.0"},"envVarsRequired":["SETTLEGRID_API_KEY"]},"pr":null,"patchFile":null,"error":null}
+{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.5.0"},"envVarsRequired":["SETTLEGRID_API_KEY"]},"pr":null,"patchFile":null,"error":null}
 ```
 
 `detect` and `transform` match the shapes returned by `detectRepoType()`
@@ -170,7 +170,7 @@ for any script that wants to drive `settlegrid add` programmatically.
 |---|---|---|
 | `mcp-server` | `@modelcontextprotocol/sdk` in `package.json.dependencies` OR an `import` of it in source | Wraps `server.setRequestHandler(schema, handler)` with `sg.wrap(handler, { method })`, adds `settlegrid.init({ toolSlug, pricing })` before the first `new Server(...)` |
 | `langchain-tool` | `@langchain/core` / `langchain` dep AND a class extending `StructuredTool` / `DynamicStructuredTool` / `Tool` | Wraps each class's `_call` / `invoke` method body with `return await sg.wrap(async () => {...}, { method: this.name })()` |
-| `rest-api` | `express` / `fastify` / `hono` / `koa` / `@hono/node-server` in deps | Bills every `app.<verb>(path, …, handler)` (including `app.route(path).<verb>(handler)` chains) except `options`, if the file shows that `app` is a router: by how it is created (`express()`, `new Hono()`) or by its type (`app: FastifyInstance`). Other calls with a path like `'/x'` and a function, for example on an untyped parameter or class field, on a variable that is also given something else, or on an import from another file, are listed under "skipped files" for you to change by hand. So are routes on a router whose handler is a list or inside a Fastify options object. A list that is imported from another file can't be told from a function: change those by hand. Callers send their SettleGrid API key in the `x-api-key` header; a call without a valid key gets a 401, one without enough credit a 402. Remove `billed()` from routes that should stay free, such as a health check |
+| `rest-api` | `express` / `fastify` / `hono` / `koa` / `@hono/node-server` in deps | Bills every `app.<verb>(path, …, handler)` (including `app.route(path).<verb>(handler)` chains) except `options`, if the file shows that `app` is a router: by how it is created (`express()`, `new Hono()`) or by its type (`app: FastifyInstance`). Other calls with a path like `'/x'` and a function, for example on an untyped parameter or class field, on a variable that is also given something else, or on an import from another file, are listed under "skipped files" for you to change by hand. So are routes on a router whose handler is a list or inside a Fastify options object, and `@fastify/websocket` routes. A list that is imported from another file can't be told from a function: change those by hand. Callers send their SettleGrid API key in the `x-api-key` header; a call without a valid key gets a 401, one without enough credit a 402. An answered call is charged, unless the answer has an error status (400 or above). Remove `billed()` from routes that should stay free, such as a health check |
 | `unknown` | No match on the above | Exits 1 unless `--force` is passed |
 
 Detection is bounded (500 files, 5 MB per file, 10 s total) and never

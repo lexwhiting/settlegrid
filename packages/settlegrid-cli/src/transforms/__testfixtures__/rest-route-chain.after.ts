@@ -13,14 +13,15 @@ const sg = settlegrid.init({
 // Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove billed().
 function billed<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H {
   return (async (req: any, res: any, next: any) => {
+    // Another route answered already: there is nothing to charge for.
+    if (res.headersSent) return handler(req, res, next)
     let served: boolean | undefined
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
       await sg.wrap(() => new Promise<void>((resolve, reject) => {
         const end = (ok: boolean) => {
-          served = served ?? ok
-          if (served) resolve()
-          else reject(new Error('not served'))
+          served = served ?? (ok && res.statusCode < 400)
+          return served ? resolve() : reject(new Error('not served'))
         }
         const passOn = (...args: unknown[]) => {
           // The handler failed, or left the request to another route: don't charge.
@@ -30,7 +31,7 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
         res.on('finish', () => end(true)).on('close', () => end(res.headersSent))
         new Promise((done) => done(handler(req, res, passOn)))
           .catch((error) => passOn(error || new Error('Rejected promise')))
-      }), options)({}, { headers: req.headers })
+      }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
     } catch (error) {
       if (served === false) return
       if (res.headersSent || !(error instanceof SettleGridError)) next(error)

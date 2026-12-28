@@ -70,7 +70,8 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
 const callAll = (paths: string[]) => `
 import { request } from './app.js'
 const call = async (path, key) => {
-  const response = await request(path, { headers: key ? { 'x-api-key': key } : {} })
+  // The app's own token must not be taken for the caller's key
+  const response = await request(path, { headers: { authorization: 'Bearer app', ...(key && { 'x-api-key': key }) } })
   console.log(path + ' ' + (response.ok ? await response.text() : response.status))
   // Leave time for a charge that should not be made
   await new Promise((done) => setTimeout(done, 50))
@@ -100,13 +101,16 @@ app.get('/next-error', (req, res, next) => { next(new Error('broken')) })
 app.get('/later-error', (req, res, next) => { setTimeout(() => next(new Error('broken')), 5) })
 app.get('/later-on', (req, res, next) => { setImmediate(next) })
 app.get('/falls-through', (req, res, next) => { next() })
+app.get('/not-found', (req, res) => { res.status(404).end() })
+app.get('/no-file', (req, res) => { res.sendFile('/no/such/file') })
+app.all('/then-next', (req, res) => {})
 app.use(['/falls-through', '/later-on'], (req, res) => { res.send('fell through') })
 app.use('/then-next', () => {})
 app.use((error, req, res, next) => { res.status(500).end() })
 `
 const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent' }
-// A handler that fails or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through' }
+// A handler that fails, answers with an error or passes the request on, at once or later, is not charged
+const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/not-found': '404', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
@@ -137,7 +141,10 @@ app.decorate('greeting', 'hello')
 app.get('/items/:id', { schema: {} }, async (request) => ({ id: request.params.id }))
 app.get('/instance', async function () { return this.greeting })
 app.get('/later', function (request, reply) { setTimeout(() => reply.send(this.greeting), 5) })
+app.get('/returns-timer', (request, reply) => setTimeout(() => reply.send('timer'), 5))
 app.get('/empty', async () => {})
+app.get('/not-found', (request, reply) => { reply.callNotFound() })
+app.get('/unsendable', { schema: { response: { 200: { type: 'object', required: ['a'], properties: { a: {} } } } } }, async () => ({}))
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/sends-error', (request, reply) => { reply.send(new Error('broken')) })
 app.get('/later-error', (request, reply) => { setTimeout(() => reply.send(new Error('broken')), 5) })
@@ -146,8 +153,8 @@ export const request = (path, init) => fetch(url + path, init)
 `
     await check(
       { file: 'app.ts', source },
-      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/empty': '' },
-      { '/throws': '500', '/sends-error': '500', '/later-error': '500' },
+      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-timer': 'timer', '/empty': '' },
+      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500' },
     )
   }, 30_000)
 
@@ -156,12 +163,13 @@ export const request = (path, init) => fetch(url + path, init)
 const app = new Hono()
 app.get('/items/:id', async (c) => c.json({ id: c.req.param('id') }))
 app.get('/throws', async () => { throw new Error('broken') })
+app.get('/not-found', (c) => c.text('none', 404))
 app.get('/passed-on', (c, next) => next())
 app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
 app.onError((error, c) => c.text('failed', 500))
 export const request = (path, init) => app.request(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/passed-on': 'passed on' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/not-found': '404', '/passed-on': 'passed on' })
   }, 30_000)
 
   // Koa is not installed in this repo: this calls the handler the way @koa/router does.
@@ -171,6 +179,7 @@ const routes = {}
 const register = (router: Router) => {
   router.get('/items/:id', async (ctx) => { ctx.body = { id: ctx.params.id } })
   router.get('/throws', async () => { throw new Error('broken') })
+  router.get('/not-found', (ctx) => { ctx.status = 404 })
   router.get('/passed-on', (ctx, next) => next())
 }
 register({ get: (path, handler) => { routes[path.replace(':id', '7')] = handler } })
@@ -180,7 +189,7 @@ export const request = async (path, { headers }) => {
   return new Response(JSON.stringify(ctx.body), { status: ctx.status })
 }
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/passed-on': '"passed on"' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}' }, { '/throws': '500', '/not-found': '404', '/passed-on': '"passed on"' })
   }, 30_000)
 
   it('two frameworks in one file: each route gets the code for its own framework', async () => {
