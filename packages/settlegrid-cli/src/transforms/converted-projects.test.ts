@@ -92,6 +92,11 @@ app.get('/then-next', (req, res, next) => { res.send('sent'); next() })
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/next-error', (req, res, next) => { next(new Error('broken')) })
 app.get('/later-error', (req, res, next) => { setTimeout(() => next(new Error('broken')), 5) })
+app.get('/then-route', (req, res, next) => { res.send('sent'); next('route') })
+const inner = express.Router()
+inner.get('/nested', (req, res) => { res.send('once') })
+app.get('/nested', inner)
+app.get('/handled-file', (req, res) => { res.sendFile('/no/such/file') })
 app.get('/later-on', (req, res, next) => { setImmediate(next) })
 app.get('/falls-through', (req, res, next) => { next() })
 app.get('/not-found', (req, res) => { res.status(404).end() })
@@ -106,12 +111,12 @@ app.get('/cut-off', (req, res) => { res.write('paid'); setTimeout(() => res.dest
 app.get('/flushed', (req, res, next) => { next() })
 app.get('/flushed', (req, res) => { res.end('paid') })
 app.use(['/falls-through', '/later-on', '/headed'], (req, res) => { res.end('fell through') })
-app.use('/then-next', () => {})
-app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(500).end() })
+app.use(['/then-next', '/then-route'], () => {})
+app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(req.path === '/handled-file' ? 200 : 500).end('handled') })
 `
-const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/flushed': 'paid', '/cut-off': 'cut off' }
+const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/not-found': '404', '/own-error': 'mine', '/no-file': '500' }
+const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
@@ -146,6 +151,7 @@ app.get('/instance', async function () { return this.greeting })
 app.get('/later', function (request, reply) { setTimeout(() => reply.send(this.greeting), 5) })
 app.get('/returns-value', () => ({ a: 1 }))
 app.get('/empty', async () => {})
+app.get('/lamp', async () => ({ on: true }))
 app.get('/not-found', (request, reply) => { reply.callNotFound() })
 app.get('/unsendable', { schema: { response: { 200: { type: 'object', required: ['a'], properties: { a: {} } } } } }, async () => ({}))
 app.get('/throws', async () => { throw new Error('broken') })
@@ -155,17 +161,20 @@ app.get('/stream', (request, reply) => reply.send(Readable.from(['a', 'b'])))
 app.get('/broken-stream', (request, reply) => reply.send(Readable.from((async function* () { yield 'a'; throw new Error('broken') })())))
 app.register(async (api) => {
   api.setErrorHandler((error, request, reply) => { reply.code(200).send('handled') })
+  api.get('/handled/not-found', (request, reply) => { reply.callNotFound() })
   api.get('/handled-throw', async () => { throw 'broken' })
   api.get('/handled-send', (request, reply) => { reply.send(new Error('broken')) })
+  api.setNotFoundHandler((request, reply) => { reply.code(200).send('handled') })
+  api.get('/handled-circular', async () => { const loop = {}; loop.loop = loop; return loop })
   api.get('/handled-return', async () => new Error('broken'))
-})
+}, { prefix: '/api' })
 const url = await app.listen({ port: 0, host: '127.0.0.1' })
 export const request = (path, init) => fetch(url + path, init)
 `
     await check(
       { file: 'app.ts', source },
-      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-value': '{"a":1}', '/empty': '', '/stream': 'ab' },
-      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500', '/broken-stream': 'cut off', '/handled-throw': 'handled', '/handled-send': 'handled', '/handled-return': 'handled' },
+      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-value': '{"a":1}', '/empty': '', '/lamp': '{"on":true}', '/stream': 'ab' },
+      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500', '/broken-stream': 'cut off', '/api/handled-throw': 'handled', '/api/handled-send': 'handled', '/api/handled-return': 'handled', '/api/handled-circular': 'handled', '/api/handled/not-found': 'handled' },
     )
   }, 30_000)
 

@@ -25,15 +25,19 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
       await sg.wrap(() => new Promise<void>((resolve, reject) => {
         const end = (ok: boolean) => {
-          served = served ?? (ok && res.statusCode < 400)
+          served = served ?? (ok && res.statusCode < 400 && !req[charged])
           req[charged] = req[charged] || served
           return served ? resolve() : reject(new Error('not served'))
         }
         // The handler failed, or left the request to another route: don't charge.
         const passOn = (...args: unknown[]) => {
-          end(!args[0] && answered())
+          end((!args[0] || args[0] === 'route' || args[0] === 'router') && answered())
+          req.next = outerNext
           next(...args)
         }
+        // res.sendFile() and res.render() report a failure here.
+        const outerNext = req.next
+        req.next = passOn
         res.on('finish', () => end(true)).on('close', () => end(answered()))
         new Promise((done) => done(handler(req, res, passOn)))
           .catch((error) => passOn(error || new Error('Rejected promise')))
