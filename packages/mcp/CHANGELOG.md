@@ -2,6 +2,24 @@
 
 All notable changes to `@settlegrid/mcp`.
 
+## 0.5.1 — unreleased
+
+### Fixed
+- **A charge for an answered call is no longer held back or given up early.** The SDK's own request limit
+  and circuit breaker don't stop charges any more. They still apply to key checks and to the records of
+  free calls. A charge that gets a 429 (other than `FRAUD_DETECTED`), a network error or a timeout is sent
+  again with the same `idempotencyKey`, so it can't be charged twice. `maxRetries` sets how often, and a
+  timeout is tried again once. The waits between the tries of a charge add up to 10 seconds at most, also
+  for 5xx answers, so a charge is sent 4 times at most, whatever `maxRetries` says. The call returns its
+  result after them.
+- **The key is checked again after a charge that failed**, and after one whose answer says that the buyer
+  has reached the plan's limit (`rateLimited: true`), instead of using the cached key check. So while
+  SettleGrid can't be reached, a paid tool refuses a buyer after the first charge that fails.
+- **The tries of one charge count as one failure** for the circuit breaker, instead of one each.
+- **The circuit breaker closes again after an outage.** If the first request after its pause was
+  answered with a 4xx, for example because of a rate limit, it stayed open until the tool was restarted, and
+  every key check was refused.
+
 ## 0.5.0 — 2026-12-28
 
 ### Fixed

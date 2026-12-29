@@ -83,9 +83,9 @@ export interface SettleGridConfig {
    * (MCP protocol) calls never need it.
    */
   toolSecret?: string
-  /** Maximum API calls per second per middleware instance (default: 100) */
+  /** Maximum API calls per second per middleware instance, not counting charges (default: 100) */
   rateLimit?: number
-  /** Maximum retry attempts on 5xx responses (default: 3) */
+  /** Maximum retry attempts on 5xx responses, and for a charge also on 429, network errors and one timeout (default: 3) */
   maxRetries?: number
   /** Consecutive API failures before circuit breaker opens (default: 10) */
   circuitBreakerThreshold?: number
@@ -230,6 +230,8 @@ export interface MeterResponse {
   remainingBalanceCents: number
   costCents: number
   invocationId: string
+  /** The call was charged, but the buyer has reached the plan's limit: the next key check refuses them */
+  rateLimited?: boolean
   error?: string
   code?: SettleGridErrorCode
 }
