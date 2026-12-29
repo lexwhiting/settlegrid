@@ -21,8 +21,11 @@ const REST_METHODS = new Set([
   'all',
 ])
 
-/** Koa sends the answer after its handlers are done. `billed()` can't follow that, so Koa routes are reported. */
-type Converted = Exclude<RestFramework, 'koa'>
+/**
+ * Fastify and Koa send the answer after the handler is done, and can still fail to. `billed()` can't follow that
+ * reliably, so their routes are reported.
+ */
+type Converted = Exclude<RestFramework, 'fastify' | 'koa'>
 
 /**
  * How each framework calls a handler, and how a refused call is answered. A call
@@ -71,56 +74,6 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
       else res.status(error.statusCode).json({ error: error.message })
     }`,
   },
-  fastify: {
-    params: ['this', 'request', 'reply'],
-    body: `    const notServed = new Error('not served')
-    let started = false
-    return new Promise((resolve, reject) => {
-      sg.wrap(() => new Promise/*:: <void>*/((charge, skip) => {
-        started = true
-        const failed = () => skip(notServed)
-        // The call is over when the response is: Fastify can still fail to send what the handler returns.
-        const { raw, send, callNotFound } = reply
-        const settle = () => (answered && raw.statusCode < 400 ? charge() : failed())
-        for (const event of ['finish', 'close']) raw.on(event, () => queueMicrotask(settle))
-        let answered = false // headers alone don't count
-        const watch = (write/*: any*/) => (...args/*: any[]*/) => {
-          const [isOpen, sent] = [!raw.writableEnded, write.apply(raw, args)]
-          answered = answered || isOpen
-          return sent
-        }
-        Object.assign(raw, { write: watch(raw.write), end: watch(raw.end) })
-        // The app's own error handler can answer a failed call without an error status.
-        let sending = false
-        let value/*: any*/
-        reply.send = (...args/*: any[]*/) => {
-          const [payload] = args
-          // A second answer replaces one that Fastify couldn't send, unless it is what the handler returned.
-          const isSecond = sending && (args.length === 0 || payload !== value) && !raw.headersSent
-          if (isSecond || payload instanceof Error) failed()
-          sending = true
-          if (typeof payload?.on === 'function') payload.on('error', failed) // a stream that breaks off
-          return send.apply(reply, args)
-        }
-        reply.callNotFound = () => {
-          failed()
-          return callNotFound.call(reply)
-        }
-        const returned = handler.call(this, request, reply)
-        Promise.resolve(returned).then((result) => (value = result), failed)
-        // A handler that returns nothing replies from a callback: wait for that.
-        resolve(returned === undefined ? reply : returned)
-      }), options)({}, { headers: { 'x-api-key': request.headers['x-api-key'] } }).catch((error) => {
-        if (error === notServed) return
-        if (error instanceof SettleGridError && !started) {
-          resolve(reply.code(error.statusCode).send({ error: error.message }))
-        } else {
-          if (reply.sent) request.log.error(error)
-          reject(error)
-        }
-      })
-    })`,
-  },
   hono: {
     params: ['c', 'next'],
     body: `    const notServed = new Error('not served')
@@ -141,7 +94,11 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
     } catch (error) {
       if (error === notServed) return response
       if (!(error instanceof SettleGridError)) throw error
-      return c.json({ error: error.message }, error.statusCode)
+      const { finalized } = c // middleware already set an answer: Hono keeps it unless it is replaced, headers included
+      if (finalized) c.res = undefined
+      const refusal = c.json({ error: error.message }, error.statusCode)
+      if (finalized) c.res = refusal
+      return refusal
     }`,
   },
 }
@@ -173,15 +130,8 @@ function withoutCast(node: any): any {
   return /^TS.*(Expression|Assertion)$/.test(node?.type) ? withoutCast(node.expression) : node
 }
 
-/** Whether `node` is an object that shows all its keys, and none is `websocket`. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function hasOnlyHttpOptions(node: any): boolean {
-  const properties: Array<{ key?: { name?: string; value?: unknown }; computed?: boolean }> | undefined = node.properties
-  return Boolean(properties?.every(({ key, computed }) => key && !computed && (key.name ?? key.value) !== 'websocket'))
-}
-
 /**
- * Transform a REST-framework file (express/hono/fastify/koa) by replacing
+ * Transform a REST-framework file (express/hono) by replacing
  * every route handler with `billed(handler, { method: '<verb>:<path>' })`.
  *
  * Supports both route-registration forms:
@@ -194,7 +144,7 @@ function hasOnlyHttpOptions(node: any): boolean {
  * evaluates to a function, so `cache.get(key, fallback)` / `list.get(idx)` /
  * `app.get('/health')` (no handler) are NOT misidentified as routes. A call that
  * looks like a route on something the file doesn't show is reported, not wrapped,
- * and so is a route whose handler can't be told.
+ * and so is a route whose handler can't be told, or that is on a Fastify or Koa router.
  * Files with no route registrations are returned unchanged.
  */
 export const addRestTransform: Codemod = (source, ctx) => monetize(source, ctx, (j, root) => billRoutes(j, root, ctx))
@@ -237,17 +187,12 @@ function billRoutes(j: JSCodeshift, root: Collection, ctx: CodemodContext): Bill
     const literalPath = isChain ? extractLiteralPath(routePath) : isNamed ? second : extractLiteralPath(args[0])
     const isUnclear = router === 'koa' && !isNamed && args.length > 2 && !functions[1] && !literalPath?.startsWith('/')
 
-    // An object or a string in the handler's place is not a handler. Fastify's
-    // `app.get('/x', options)` has the handler inside `options`, so there a
-    // second arg from elsewhere, which can be either, is not enough.
-    const canBeOptions = router === 'fastify' && args.length === 2
-    // `@fastify/websocket` calls the handler with a socket, not with a reply. So the call itself has to show every option.
-    const isSocket = router === 'fastify' && args.length > 2 && !hasOnlyHttpOptions(args[1])
     // Express calls a function with four parameters only after an error, so the route's own handler comes before it.
     const isErrorHandler = router === 'express' && (functions[args.length - 1] || { params: [] }).params.length > 3
-    const isHandler = functions[args.length - 1] ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
+    // An object or a string in the handler's place is not a handler.
+    const isHandler = functions[args.length - 1] ?? looksLikeFunction(withoutCast(handler))
 
-    if (!router || router === 'koa' || !isHandler || isUnclear || isSocket || isErrorHandler || (args.length === 1 && !isChain)) {
+    if (!router || router === 'fastify' || router === 'koa' || !isHandler || isUnclear || isErrorHandler || (args.length === 1 && !isChain)) {
       // On a router, `app.get('setting')` is no route, any other call can be one.
       // On something the file doesn't show, only a path with a function is
       // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.

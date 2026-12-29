@@ -84,12 +84,14 @@ describe('real routers', () => {
     const paths = [...converted.matchAll(/method: ["']get:([^"']*)["']/g)].map((match) => match[1])
     // Every path that is written in `routes`, except the ones that serve no GET request
     const written = [...routes.matchAll(/'(\/[^']*)'/g)].map((match) => match[1]).filter((path) => !['/other', '/sub'].includes(path))
-    expect(paths).toEqual(written)
-    expect(skipped).toEqual([])
+    // Fastify's routes are found too, but reported instead of converted
+    const reported = [...skipped.join().matchAll(/get (\/\S*)/g)].map((match) => match[1])
+    expect(name === 'fastify' ? reported : paths).toEqual(written)
+    expect(name === 'fastify' ? paths : skipped).toEqual([])
 
     const app = new Function(names.replace(/\W/g, ''), `${start}\n${handlers}\n${routes}\nreturn app`)((await loaded)[exported])
     const statusOf = await serve(app as never)
     expect(await statusOf('/not-there')).toBe(404)
-    for (const path of paths) expect([path, await statusOf(path)]).toEqual([path, 200])
+    for (const path of written) expect([path, await statusOf(path)]).toEqual([path, 200])
   })
 })

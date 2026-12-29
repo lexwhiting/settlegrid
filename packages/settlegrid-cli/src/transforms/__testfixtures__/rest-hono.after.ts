@@ -32,7 +32,11 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
     } catch (error) {
       if (error === notServed) return response
       if (!(error instanceof SettleGridError)) throw error
-      return c.json({ error: error.message }, error.statusCode)
+      const { finalized } = c // middleware already set an answer: Hono keeps it unless it is replaced, headers included
+      if (finalized) c.res = undefined
+      const refusal = c.json({ error: error.message }, error.statusCode)
+      if (finalized) c.res = refusal
+      return refusal
     }
   }) as H
 }

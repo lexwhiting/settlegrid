@@ -173,10 +173,12 @@ app.listen(3000)
     expect(after).toContain('authMiddleware, billed(')
   })
 
-  it('add-rest: handles fastify-style register-route calls via the same verb matcher', () => {
+  it('add-rest: reports fastify-style register-route calls, found by the same verb matcher', () => {
     // Fastify uses `fastify.get('/path', opts, handler)` (3-arg form
     // is also valid — the middle arg is a JSON-schema option bag).
-    // We still wrap the last arg, the same way as express middleware.
+    // Fastify can still fail to send what a handler returned, so the route is
+    // reported and the file stays as it is.
+    const onSkip = vi.fn()
     const src = `import Fastify from 'fastify'
 const fastify = Fastify()
 fastify.get('/ping', { schema: {} }, async (req, reply) => {
@@ -187,9 +189,10 @@ fastify.listen({ port: 3000 })
     const after = addRestTransform(src, {
       filename: 'fastify.ts',
       toolSlug: 'fastify-sample',
+      onSkip,
     })
-    expect(after).toContain("method: 'get:/ping'")
-    expect(after).toContain('{ schema: {} }, billed(')
+    expect(after).toBe(src)
+    expect(onSkip).toHaveBeenCalledWith('these look like routes but are not converted: get /ping (line 3)')
   })
 })
 
@@ -318,7 +321,6 @@ app.listen(3000)
     "const { Router: R } = require('express'); const v1 = R(); v1.ROUTE",
     "import * as web from 'express'; const v1 = web.Router(); v1.ROUTE",
     "import { Hono as Web } from 'hono'; const v1 = new Web().basePath('/v1'); v1.ROUTE",
-    "import Fastify from 'fastify'; const v1 = (await Fastify()).withTypeProvider(); v1.ROUTE",
     'const v1 = on ? express() : express.Router(); v1.ROUTE',
     // Where it is stored
     'const app = express(); const api = app; const v1 = api; v1.ROUTE',
@@ -327,12 +329,10 @@ app.listen(3000)
     'for (const x of list) { var api = express() } api.ROUTE',
     'const v1 = new Map(); if (on) { const v1 = express(); v1.ROUTE }',
     'let api = express(); function other() { let api; api = new Map() } api.ROUTE',
-    // Types, and what Fastify passes to a plugin
-    "import type { FastifyInstance } from 'fastify'; export default async (api: FastifyInstance) => { api.ROUTE }",
+    // Types
     "import type { Express } from 'express'; class Routes { constructor(private web: Express) {} add() { this.web.ROUTE } }",
     'class Server { app: express.Application; constructor() { this.app = express() } start() { this.app.ROUTE } }',
     'const v1: express.Router = createRouter(); v1.ROUTE',
-    "import Fastify from 'fastify'; const app = Fastify(); app.register(async (api) => { api.ROUTE })",
   ])('add-rest: converts the route in %j', (source) => {
     expect(routesIn(source)).toEqual({ wrapped: ['get:/things', 'get:/certain'], reports: '' })
   })
@@ -357,18 +357,15 @@ app.listen(3000)
     ["const app = express(); app.get('/x', [auth, handler])", [], 'get /x'],
     ["const app = express(); app.get('/x', run, (error, req, res, next) => {})", [], 'get /x'],
     ["const app = express(); function failed(error, req, res, next) {} app.route('/x').get(run, failed)", [], 'get /x'],
-    ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { websocket: true }, handler)", [], 'get /x'],
-    ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { 'websocket': true }, handler)", [], 'get /x'],
-    ["import Fastify from 'fastify'; const app = Fastify(); const x = { websocket: true }; app.get('/x', x, handler)", [], 'get /x'],
-    ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { ...x }, handler)", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { handler })", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x)", [], 'get /x'],
-    // Fastify takes a handler, or options with the handler inside
+    // Fastify's routes are reported, with a handler, options or both
+    ["import Fastify from 'fastify'; const app = Fastify(); app.get(PATH, handler)", [], 'get (path not found)'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { ...base, handler }; app.get('/x', x)", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x as any)", [], 'get /x'],
     ["import Fastify from 'fastify'; import { x } from './x.js'; const app = Fastify(); app.get('/x', x)", [], 'get /x'],
-    ["import Fastify from 'fastify'; import { x } from './x.js'; const app = Fastify(); app.get('/x', {}, x)", ['get:/x'], ''],
-    ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', x); async function x() {}", ['get:/x'], ''],
+    ["import Fastify from 'fastify'; import { x } from './x.js'; const app = Fastify(); app.get('/x', {}, x)", [], 'get /x'],
+    ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', x); async function x() {}", [], 'get /x'],
     // `.route()` with a second argument, or with an object, returns the app
     ["import { app } from './app.js'; app.route(PREFIX, other).get('/x', handler)", [], 'get /x'],
     ["import { app } from './app.js'; app.route({ url: '/y' }).get('/x', handler)", [], 'get /x'],
@@ -383,11 +380,11 @@ app.listen(3000)
     ["import Router from '@koa/router'; new Router().get('/x', auth, handler)", [], 'get /x'],
     ["const app = express(); app.get('*path', auth, handler)", ['get:*path'], ''],
     ["const app = express(); app['get']('/x', handler)", ['get:/x'], ''],
-    // An addition to an imported type doesn't hide it
+    // An addition to an imported type doesn't hide it. Fastify's routes are reported
     [
       "import type { FastifyInstance } from 'fastify'; declare module 'fastify' { interface FastifyInstance { db: Db } } export default (app: FastifyInstance) => { app.get('/x', async () => 1) }",
-      ['get:/x'],
-      '',
+      [],
+      'get /x',
     ],
   ])('add-rest: converts the route in %j, or reports it', (source, keys, report) => {
     const { wrapped, reports } = routesIn(source)
@@ -414,6 +411,10 @@ app.listen(3000)
   })
 
   it.each([
+    // Fastify's routes are not converted, however the router is made
+    "import Fastify from 'fastify'; const v1 = (await Fastify()).withTypeProvider(); v1.ROUTE",
+    "import type { FastifyInstance } from 'fastify'; export default async (api: FastifyInstance) => { api.ROUTE }",
+    "import Fastify from 'fastify'; const app = Fastify(); app.register(async (api) => { api.ROUTE })",
     // The router comes from elsewhere
     'export default (app) => { app.ROUTE }',
     "import { app } from './app.js'; app.ROUTE",

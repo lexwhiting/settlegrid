@@ -84,7 +84,6 @@ function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: Codemod
 export interface BilledHelper {
   name: string
   comment: string
-  /** Starts with `this` when the framework sets it for handlers. */
   params: string[]
   /** Statements that run before the function is made. */
   setup?: string
@@ -95,7 +94,6 @@ export interface BilledHelper {
 function helperSource(filename: string, { name, comment, params, setup = '', body }: BilledHelper): string {
   const typescript = /\.[mc]?tsx?$/.test(filename)
   const list = params
-    .filter((param) => typescript || param !== 'this')
     .map((param) => (typescript ? `${param}: any${param.startsWith('...') ? '[]' : ''}` : param))
     .join(', ')
   const code = body.replace(/\/\*:(:?) (.*?)\*\//g, (_match, generic, type) => (typescript ? (generic ? type : `: ${type}`) : ''))
@@ -105,7 +103,7 @@ function helperSource(filename: string, { name, comment, params, setup = '', bod
   const [open, close] = typescript ? ['(', ') as H'] : ['', '']
   return `// ${comment}
 function ${signature} {
-${setup}  return ${open}${params[0] === 'this' ? `async function (${list})` : `async (${list}) =>`} {
+${setup}  return ${open}async (${list}) => {
 ${code}
   }${close}
 }`

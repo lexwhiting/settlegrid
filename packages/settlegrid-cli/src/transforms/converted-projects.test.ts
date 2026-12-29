@@ -120,10 +120,11 @@ const printed = (charged: Record<string, string>, free: Record<string, string>) 
 
 describe('converted REST projects', () => {
   // The reply can be sent before the charge is made, so the lines are compared in sorted order
-  const check = async (project: Project, charged: Record<string, string>, free: Record<string, string>, cutOff: string[] = []) => {
-    const calls = callAll(Object.keys({ ...charged, ...free }), cutOff)
-    const refused = cutOff.flatMap((route) => Array(3).fill(`${route} cut off`))
-    expect((await convertAndRun(project, calls)).sort()).toEqual([...printed(charged, free), ...refused].sort())
+  const check = async (project: Project, charged: Record<string, string>, free: Record<string, string>, others: { refused?: Record<string, string[]>; logged?: string[] } = {}) => {
+    const { refused = {}, logged = [] } = others
+    const calls = callAll(Object.keys({ ...charged, ...free }), Object.keys(refused))
+    const refusals = Object.entries(refused).flatMap(([route, answers]) => answers.map((answer) => `${route} ${answer}`))
+    expect((await convertAndRun(project, calls)).sort()).toEqual([...printed(charged, free), ...refusals, ...logged].sort())
   }
 
   it.each([
@@ -131,48 +132,7 @@ describe('converted REST projects', () => {
     ['JavaScript, CommonJS', 'app.js', "'use strict'\nconst express = require('express')\n", 'exports.request ='],
   ])('express (%s): charges an answered call, refuses one without a valid key', async (_name, file, start, exported) => {
     const source = `${start}const app = express()\n${EXPRESS_ROUTES}${listen(exported)}`
-    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE, ['/flushed'])
-  }, 30_000)
-
-  it('fastify: charges an answered call, refuses one without a valid key', async () => {
-    const source = `import Fastify from 'fastify'
-import { Readable } from 'node:stream'
-const app = Fastify()
-app.decorate('greeting', 'hello')
-app.get('/items/:id', { schema: {} }, async (request) => ({ id: request.params.id }))
-app.get('/instance', async function () { return this.greeting })
-app.get('/later', function (request, reply) { setTimeout(() => reply.send(this.greeting), 5) })
-app.get('/returns-value', () => ({ a: 1 }))
-app.get('/empty', async () => {})
-app.get('/lamp', async () => ({ on: true }))
-app.get('/not-found', (request, reply) => { reply.callNotFound() })
-app.get('/unsendable', { schema: { response: { 200: { type: 'object', required: ['a'], properties: { a: {} } } } } }, async () => ({}))
-app.get('/throws', async () => { throw new Error('broken') })
-app.get('/sends-error', (request, reply) => { reply.send(new Error('broken')) })
-app.get('/later-error', (request, reply) => { setTimeout(() => reply.send(new Error('broken')), 5) })
-app.get('/prepares-cut', (request, reply) => { reply.hijack(); reply.raw.writeHead(200); try { reply.raw.write({}) } catch { reply.raw.destroy() } })
-app.get('/stream', (request, reply) => reply.send(Readable.from(['a', 'b'])))
-app.get('/broken-stream', (request, reply) => reply.send(Readable.from((async function* () { yield 'a'; throw new Error('broken') })())))
-app.register(async (api) => {
-  api.addHook('onSend', async (request, reply, payload) => { await new Promise((done) => setTimeout(done, 5)); return payload })
-  api.setErrorHandler((error, request, reply) => { request.url.endsWith('empty') ? reply.code(204).send() : reply.code(200).send('handled') })
-  api.get('/sent-and-returned', async (request, reply) => { const answer = { a: 1 }; reply.send(answer); return answer })
-  api.get('/handled-empty', async () => ({ big: 1n }))
-  api.get('/handled/not-found', (request, reply) => { reply.callNotFound() })
-  api.get('/handled-throw', async () => { throw 'broken' })
-  api.get('/handled-send', (request, reply) => { reply.send(new Error('broken')) })
-  api.setNotFoundHandler((request, reply) => { reply.code(200).send('handled') })
-  api.get('/handled-circular', async () => { const loop = {}; loop.loop = loop; return loop })
-  api.get('/handled-return', async () => new Error('broken'))
-}, { prefix: '/api' })
-const url = await app.listen({ port: 0, host: '127.0.0.1' })
-export const request = (path, init) => fetch(url + path, init)
-`
-    await check(
-      { file: 'app.ts', source },
-      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-value': '{"a":1}', '/empty': '', '/lamp': '{"on":true}', '/api/sent-and-returned': '{"a":1}', '/stream': 'ab' },
-      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500', '/broken-stream': 'cut off', '/prepares-cut': 'cut off', '/api/handled-throw': 'handled', '/api/handled-send': 'handled', '/api/handled-return': 'handled', '/api/handled-circular': 'handled', '/api/handled-empty': '', '/api/handled/not-found': 'handled' },
-    )
+    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE, { refused: { '/flushed': ['cut off', 'cut off', 'cut off'] } })
   }, 30_000)
 
   it('hono: charges an answered call, refuses one without a valid key', async () => {
@@ -184,7 +144,8 @@ app.get('/not-found', (c) => c.text('none', 404))
 app.get('/nothing', async () => {})
 app.get('/sets-error', async (c) => { c.res = c.text('none', 404) })
 app.get('/sets-answer', async (c) => { c.res = c.text('set') })
-app.use('/early/*', async (c, next) => { c.res = c.text('by middleware'); await next() })
+app.use('/early/*', async (c, next) => { c.res = c.text('by middleware', 200, { 'content-length': '13' }); await next() })
+app.get('/early/logs', (c) => { console.log('handler ran'); return c.text('dropped') })
 app.get('/early/nothing', async () => {})
 app.get('/early/header', async (c) => { c.header('x-seen', 'yes') })
 app.get('/early/read', async (c) => { await c.res.clone().text() })
@@ -199,7 +160,11 @@ app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
 app.onError((error, c) => c.text('failed', c.req.path === '/first/fails' ? 200 : 500))
 export const request = (path, init) => app.request(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/first/7': 'first', '/first/7?returned=1': 'first', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/first/fails': 'failed', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/first/7': 'first', '/first/7?returned=1': 'first', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/first/fails': 'failed', '/early/logs': 'by middleware', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' }, {
+      // Refused, although middleware already set an answer. The handler runs only for the call with a good key.
+      refused: { '/early/logs': ['401', '401', '402'] },
+      logged: ['handler ran'],
+    })
   }, 30_000)
 
   it('two frameworks in one file: each route gets the code for its own framework', async () => {
