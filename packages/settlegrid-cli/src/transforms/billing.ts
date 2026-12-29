@@ -34,13 +34,11 @@ function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean
   return ['require', 'module', 'exports'].some((name) => usesName(j, root, name))
 }
 
-type BillHandlers = (j: JSCodeshift, root: Collection) => BilledHelper[] | undefined
-
 /**
  * Parse `source`, let `billHandlers` change its handlers, and add the helpers that it returns: `undefined` if it
  * changed nothing. A file that is already monetized, can't be parsed or has no handler to bill is returned as it is.
  */
-export function monetize(source: string, ctx: CodemodContext, billHandlers: BillHandlers): string {
+export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[] | undefined): string {
   if (isAlreadyWrapped(source)) return source
   // The printer would join a `#!` line and the line after it.
   const shebang = /^#!.*\r?\n/.exec(source)?.[0] ?? ''

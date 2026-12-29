@@ -18,29 +18,28 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
     // Another billed route answered this request, and then passed it on: don't charge again.
     const charged = Symbol.for('settlegrid.charged')
     if (req[charged]) return (async () => handler(req, res, next))().catch(next)
-    const early = res.headersSent ? req.socket.bytesWritten : -1 // sent by middleware
-    const answered = () => res.writableEnded || (early < 0 ? res.headersSent : req.socket.bytesWritten > early)
     let served: boolean | undefined
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
       await sg.wrap(() => new Promise<void>((resolve, reject) => {
-        const end = (ok: boolean) => {
+        const settle = (ok: boolean) => {
           served = served ?? (ok && res.statusCode < 400 && !req[charged])
           req[charged] = req[charged] || served
           return served ? resolve() : reject(new Error('not served'))
         }
-        // The handler failed, or left the request to another route: don't charge.
+        // The handler failed (res.sendFile() and res.render() call req.next), or left the request to another route: don't charge.
         const passOn = (...args: unknown[]) => {
-          end((!args[0] || args[0] === 'route' || args[0] === 'router') && answered())
+          settle((!args[0] || args[0] === 'route' || args[0] === 'router') && answered)
           req.next = outerNext
           next(...args)
         }
-        // res.sendFile() and res.render() report a failure here.
         const outerNext = req.next
         req.next = passOn
-        res.on('finish', () => end(true)).on('close', () => end(answered()))
-        new Promise((done) => done(handler(req, res, passOn)))
-          .catch((error) => passOn(error || new Error('Rejected promise')))
+        let answered = false // by the handler: headers alone don't count, nor what middleware sent before
+        const watch = (send: any) => (...args: any[]) => { answered = true; return send.apply(res, args) }
+        Object.assign(res, { write: watch(res.write), end: watch(res.end) })
+        res.on('finish', () => settle(answered)).on('close', () => settle(answered))
+        new Promise((done) => done(handler(req, res, passOn))).catch((error) => passOn(error || new Error('Rejected promise')))
       }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
     } catch (error) {
       if (served === false) return
