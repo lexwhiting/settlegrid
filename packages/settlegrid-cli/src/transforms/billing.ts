@@ -32,13 +32,11 @@ function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean
   return ['require', 'module', 'exports'].some((name) => usesName(j, root, name))
 }
 
-type BillHandlers = (j: JSCodeshift, root: Collection) => BilledHelper[]
-
 /**
  * Parse `source`, let `billHandlers` change its handlers, and add the helpers that it returns. A file that is
  * already monetized, can't be parsed or has no handler to bill is returned as it is.
  */
-export function monetize(source: string, ctx: CodemodContext, billHandlers: BillHandlers): string {
+export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[]): string {
   if (isAlreadyWrapped(source)) return source
   const j = jscodeshift.withParser('tsx')
   let root: Collection

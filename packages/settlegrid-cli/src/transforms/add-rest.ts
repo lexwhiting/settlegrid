@@ -38,29 +38,28 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
     body: `    // Another billed route answered this request, and then passed it on: don't charge again.
     const charged = Symbol.for('settlegrid.charged')
     if (req[charged]) return (async () => handler(req, res, next))().catch(next)
-    const early = res.headersSent ? req.socket.bytesWritten : -1 // sent by middleware
-    const answered = () => res.writableEnded || (early < 0 ? res.headersSent : req.socket.bytesWritten > early)
     let served/*: boolean | undefined*/
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
       await sg.wrap(() => new Promise/*:: <void>*/((resolve, reject) => {
-        const end = (ok/*: boolean*/) => {
+        const settle = (ok/*: boolean*/) => {
           served = served ?? (ok && res.statusCode < 400 && !req[charged])
           req[charged] = req[charged] || served
           return served ? resolve() : reject(new Error('not served'))
         }
-        // The handler failed, or left the request to another route: don't charge.
+        // The handler failed (res.sendFile() and res.render() call req.next), or left the request to another route: don't charge.
         const passOn = (...args/*: unknown[]*/) => {
-          end((!args[0] || args[0] === 'route' || args[0] === 'router') && answered())
+          settle((!args[0] || args[0] === 'route' || args[0] === 'router') && answered)
           req.next = outerNext
           next(...args)
         }
-        // res.sendFile() and res.render() report a failure here.
         const outerNext = req.next
         req.next = passOn
-        res.on('finish', () => end(true)).on('close', () => end(answered()))
-        new Promise((done) => done(handler(req, res, passOn)))
-          .catch((error) => passOn(error || new Error('Rejected promise')))
+        let answered = false // by the handler: headers alone don't count, nor what middleware sent before
+        const watch = (send/*: any*/) => (...args/*: any[]*/) => { answered = true; return send.apply(res, args) }
+        Object.assign(res, { write: watch(res.write), end: watch(res.end) })
+        res.on('finish', () => settle(answered)).on('close', () => settle(answered))
+        new Promise((done) => done(handler(req, res, passOn))).catch((error) => passOn(error || new Error('Rejected promise')))
       }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
     } catch (error) {
       if (served === false) return
@@ -77,8 +76,12 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
         started = true
         const failed = () => skip(notServed)
         // The call is over when the response is: Fastify can still fail to send what the handler returns.
-        const end = () => (reply.raw.headersSent && reply.raw.statusCode < 400 ? charge() : failed())
-        reply.raw.on('finish', end).on('close', end)
+        const { raw } = reply
+        const settle = () => (answered && raw.statusCode < 400 ? charge() : failed())
+        raw.on('finish', settle).on('close', settle)
+        let answered = false // headers alone don't count
+        const watch = (write/*: any*/) => (...args/*: any[]*/) => { answered = true; return write.apply(raw, args) }
+        Object.assign(raw, { write: watch(raw.write), end: watch(raw.end) })
         // The app's own error handler can answer a failed call without an error status.
         const { send, callNotFound } = reply
         let sending = false
@@ -86,7 +89,7 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
         reply.send = (...args/*: any[]*/) => {
           const [payload] = args
           // A second answer replaces one that Fastify couldn't send, unless it is what the handler returned.
-          const isSecond = sending && (args.length === 0 || payload !== value) && !reply.raw.headersSent
+          const isSecond = sending && (args.length === 0 || payload !== value) && !raw.headersSent
           if (isSecond || payload instanceof Error) failed()
           sending = true
           if (typeof payload?.on === 'function') payload.on('error', failed) // a stream that breaks off
@@ -117,13 +120,15 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
     let response/*: any*/
     try {
       return await sg.wrap(async () => {
+        const early = c.finalized && c.res.body // set by middleware
         let passedOn = false
         response = await handler(c, () => {
           passedOn = true
           return next()
         })
         // An error, or the request was left to another route: don't charge.
-        const answer = response ?? (c.finalized && c.res)
+        // Hono drops what the handler returns if middleware set an answer before.
+        const answer = (early === false && response) || (c.finalized && c.res.body !== early && c.res)
         if (passedOn || !(answer?.status < 400)) throw notServed
         return response
       }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
