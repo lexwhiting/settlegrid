@@ -25,7 +25,7 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
           return next()
         })
         // An error, or the request was left to another route: don't charge.
-        const status = Math.max(response?.status ?? 0, c.finalized ? c.res.status : 0)
+        const status = Math.max(Number(response?.status) || 0, c.finalized ? c.res.status : 0)
         if (early || passedOn || c.error || !status || status >= 400) throw notServed
         return response
       }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })

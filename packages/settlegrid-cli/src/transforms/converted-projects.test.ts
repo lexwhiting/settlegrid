@@ -113,7 +113,7 @@ const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
-  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id').replace('/api', '')} 1`),
+  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id').replace(/\/api|\?.*/, '')} 1`),
   ...Object.entries({ ...charged, ...free }).map((answer) => answer.join(' ')),
   ...['/items/7 401', '/items/7 401', '/items/7 402'],
 ]
@@ -192,14 +192,14 @@ app.use('/sets-and-returns', (c, next) => next())
 app.get('/sets-and-returns', async (c) => { c.res = c.text('bad', 500); return c.text('good') })
 app.get('/after-next', async (c, next) => { await next(); return c.text('outer') })
 app.get('/after-next', (c) => c.text('inner'))
-app.get('/first/:id', async (c, next) => { c.res = c.text('first'); await next() })
+app.get('/first/:id', async (c, next) => { c.res = c.text('first'); if (c.req.query('returned')) return next(); await next() })
 app.get('/first/:id', (c) => { if (c.req.param('id') === 'fails') throw new Error('broken'); return c.text('second') })
 app.get('/passed-on', (c, next) => next())
 app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
 app.onError((error, c) => c.text('failed', c.req.path === '/first/fails' ? 200 : 500))
 export const request = (path, init) => app.request(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/first/7': 'first', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/first/fails': 'failed', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/first/7': 'first', '/first/7?returned=1': 'first', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/first/fails': 'failed', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' })
   }, 30_000)
 
   it('two frameworks in one file: each route gets the code for its own framework', async () => {
