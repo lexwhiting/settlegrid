@@ -12,6 +12,8 @@ const sg = settlegrid.init({
 
 // Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove billed().
 function billed<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H {
+  // Express calls a function with four parameters only after an error, and tells it by their number.
+  if (handler.length > 3) return handler
   return (async (req: any, res: any, next: any) => {
     // Another billed route answered this request, and then passed it on: don't charge again.
     const charged = Symbol.for('settlegrid.charged')

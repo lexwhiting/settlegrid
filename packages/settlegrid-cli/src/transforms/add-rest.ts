@@ -1,8 +1,11 @@
-import type { MemberExpression } from 'jscodeshift'
-import { buildBilledCall, monetize } from './billing.js'
+import type { Collection, JSCodeshift, MemberExpression } from 'jscodeshift'
+import { buildBilledCall, monetize, type BilledHelper } from './billing.js'
+import {
+  isAlreadySgWrap,
+  looksLikeFunction,
+} from './shared.js'
 import { findMethodCalls, type RestFramework } from './routers.js'
-import { looksLikeFunction } from './shared.js'
-import type { Codemod } from './runner.js'
+import type { Codemod, CodemodContext } from './runner.js'
 
 // Method names on express / hono / koa / fastify app instances that
 // register HTTP route handlers. `use` is excluded — it's for middleware,
@@ -26,8 +29,11 @@ type Converted = Exclude<RestFramework, 'koa'>
  * is charged if the handler answers it without an error status (400 or above).
  * Only `x-api-key` is passed on: `authorization` can hold the app's own token.
  */
-const HELPERS: Record<Converted, { params: string[]; body: string }> = {
+const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>> = {
   express: {
+    setup: `  // Express calls a function with four parameters only after an error, and tells it by their number.
+  if (handler.length > 3) return handler
+`,
     params: ['req', 'res', 'next'],
     body: `    // Another billed route answered this request, and then passed it on: don't charge again.
     const charged = Symbol.for('settlegrid.charged')
@@ -65,10 +71,19 @@ const HELPERS: Record<Converted, { params: string[]; body: string }> = {
     return new Promise((resolve, reject) => {
       sg.wrap(() => new Promise/*:: <void>*/((charge, skip) => {
         started = true
+        const failed = () => skip(notServed)
         // The call is over when the response is: Fastify can still fail to send what the handler returns.
-        const end = () => (reply.raw.headersSent && reply.raw.statusCode < 400 ? charge() : skip(notServed))
+        const end = () => (reply.raw.headersSent && reply.raw.statusCode < 400 ? charge() : failed())
         reply.raw.on('finish', end).on('close', end)
+        // The app's own error handler can answer a failed call without an error status.
+        const { send } = reply
+        reply.send = (payload/*: any*/) => {
+          if (payload instanceof Error) failed()
+          payload?.on?.('error', failed) // a stream that breaks off
+          return send.call(reply, payload)
+        }
         const returned = handler.call(this, request, reply)
+        Promise.resolve(returned).catch(failed)
         // A handler that returns nothing replies from a callback: wait for that.
         resolve(returned === undefined ? reply : returned)
       }), options)({}, { headers: { 'x-api-key': request.headers['x-api-key'] } }).catch((error) => {
@@ -157,69 +172,84 @@ function hasOnlyHttpOptions(node: any): boolean {
  * and so is a route whose handler can't be told.
  * Files with no route registrations are returned unchanged.
  */
-export const addRestTransform: Codemod = (source, ctx) =>
-  monetize(source, ctx, (j, root) => {
-    const calls = findMethodCalls(root.get().node)
-    const notConverted: string[] = []
-    const routes: Array<{ framework: Converted; bill: (helper: string) => void }> = []
-    root.find(j.CallExpression).forEach((p) => {
-      const args = p.node.arguments
-      const callee = withoutCast(p.node.callee) as MemberExpression
-      // `app?.get(…)` is an OptionalCallExpression, which is a kind of CallExpression here.
-      if (args.length < 1 || !/^(Optional)?MemberExpression$/.test(callee.type)) return
-      const verb = methodName(callee)
-      if (!REST_METHODS.has(verb ?? '')) return
-      const { router, routePath, functions = [] } = calls.get(p.node) ?? {}
-      const handler = args[args.length - 1]
+export const addRestTransform: Codemod = (source, ctx) => monetize(source, ctx, (j, root) => billRoutes(j, root, ctx))
 
-      // Chain form: `app.route('/x').get(..., handler)`, Express only. Direct
-      // form: `app.<verb>('/x', ..., handler)`. In both, the handler is the last
-      // arg, and anything between it and the path is middleware or options.
-      const isChain = Boolean(routePath) && (!router || router === 'express') && extractLiteralPath(args[0]) === null
-      // Koa: `router.get('name', '/x', handler)`. The name can look like a path,
-      // but nothing else takes a string or pattern second. A second arg from
-      // another file is taken for middleware if the first looks like a path.
-      const second = extractLiteralPath(args[1])
-      const isNamed = !isChain && args.length > 2 && (second !== null || (router === 'koa' && functions[1] === false))
-      const literalPath = isChain ? extractLiteralPath(routePath) : isNamed ? second : extractLiteralPath(args[0])
-      const isUnclear = router === 'koa' && !isNamed && args.length > 2 && !functions[1] && !literalPath?.startsWith('/')
+function billRoutes(j: JSCodeshift, root: Collection, ctx: CodemodContext): BilledHelper[] {
+  // Candidate calls: anything matching `<expr>.<verb>(...)` with at least
+  // one arg. Handler/arity-splitting happens below so we can distinguish
+  // chain form from direct form and reject non-function handler args.
+  // `app?.get(…)` is an OptionalCallExpression, which is a kind of CallExpression here.
+  const routeCalls = root.find(j.CallExpression).filter((p) => {
+    const callee = withoutCast(p.node.callee)
+    if (!/^(Optional)?MemberExpression$/.test(callee?.type)) return false
+    if (!REST_METHODS.has(methodName(callee as MemberExpression) ?? '')) return false
+    const args = p.node.arguments
+    return Array.isArray(args) && args.length >= 1
+  })
 
-      // An object or a string in the handler's place is not a handler. Fastify's
-      // `app.get('/x', options)` has the handler inside `options`, so there a
-      // second arg from elsewhere, which can be either, is not enough.
-      const canBeOptions = router === 'fastify' && args.length === 2
-      // `@fastify/websocket` calls the handler with a socket, not with a reply. So the call itself has to show every option.
-      const isSocket = router === 'fastify' && args.length > 2 && !hasOnlyHttpOptions(args[1])
-      const isHandler = functions[args.length - 1] ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
+  const calls = findMethodCalls(root.get().node)
+  const notConverted: string[] = []
 
-      if (!router || router === 'koa' || !isHandler || isUnclear || isSocket || (args.length === 1 && !isChain)) {
-        // On a router, `app.get('setting')` is no route, any other call can be one.
-        // On something the file doesn't show, only a path with a function is
-        // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
-        const looksLikeRoute = router
-          ? args.length > 1 || isChain || isHandler
-          : router === undefined && isHandler && literalPath?.startsWith('/') && (args.length > 1 || isChain)
-        if (looksLikeRoute) notConverted.push(`${verb} ${(!isUnclear && literalPath) || '(path not found)'} (line ${p.node.loc?.start.line})`)
-        return
-      }
+  const routes: Array<{ framework: Converted; bill: (helper: string) => void }> = []
 
-      routes.push({
-        framework: router,
-        bill: (helper) => (args[args.length - 1] = buildBilledCall(j, handler, `${verb}:${literalPath ?? '/'}`, helper)),
-      })
-    })
+  routeCalls.forEach((p) => {
+    const args = p.node.arguments
+    const callee = withoutCast(p.node.callee) as MemberExpression
+    const verb = methodName(callee)
+    const { router, routePath, functions = [] } = calls.get(p.node) ?? {}
+    const handler = args[args.length - 1]
+    if (isAlreadySgWrap(withoutCast(handler))) return
 
-    if (notConverted.length > 0) {
-      ctx.onSkip?.(`these look like routes but are not converted: ${notConverted.join(', ')}`)
+    // Chain form: `app.route('/x').get(..., handler)`, Express only. Direct
+    // form: `app.<verb>('/x', ..., handler)`. In both, the handler is the last
+    // arg, and anything between it and the path is middleware or options.
+    const isChain = Boolean(routePath) && (!router || router === 'express') && extractLiteralPath(args[0]) === null
+    // Koa: `router.get('name', '/x', handler)`. The name can look like a path,
+    // but nothing else takes a string or pattern second. A second arg from
+    // another file is taken for middleware if the first looks like a path.
+    const second = extractLiteralPath(args[1])
+    const isNamed = !isChain && args.length > 2 && (second !== null || (router === 'koa' && functions[1] === false))
+    const literalPath = isChain ? extractLiteralPath(routePath) : isNamed ? second : extractLiteralPath(args[0])
+    const isUnclear = router === 'koa' && !isNamed && args.length > 2 && !functions[1] && !literalPath?.startsWith('/')
+
+    // An object or a string in the handler's place is not a handler. Fastify's
+    // `app.get('/x', options)` has the handler inside `options`, so there a
+    // second arg from elsewhere, which can be either, is not enough.
+    const canBeOptions = router === 'fastify' && args.length === 2
+    // `@fastify/websocket` calls the handler with a socket, not with a reply. So the call itself has to show every option.
+    const isSocket = router === 'fastify' && args.length > 2 && !hasOnlyHttpOptions(args[1])
+    // Express calls a function with four parameters only after an error, so the route's own handler comes before it.
+    const isErrorHandler = router === 'express' && (functions[args.length - 1] || { params: [] }).params.length > 3
+    const isHandler = functions[args.length - 1] ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
+
+    if (!router || router === 'koa' || !isHandler || isUnclear || isSocket || isErrorHandler || (args.length === 1 && !isChain)) {
+      // On a router, `app.get('setting')` is no route, any other call can be one.
+      // On something the file doesn't show, only a path with a function is
+      // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
+      const looksLikeRoute = router
+        ? args.length > 1 || isChain || isHandler
+        : router === undefined && isHandler && literalPath?.startsWith('/') && (args.length > 1 || isChain)
+      if (looksLikeRoute) notConverted.push(`${verb} ${(!isUnclear && literalPath) || '(path not found)'} (line ${p.node.loc?.start.line})`)
+      return
     }
 
-    const used = [...new Set(routes.map((route) => route.framework))]
-    const nameFor = (framework: string) =>
-      used.length === 1 ? 'billed' : `billed${framework[0].toUpperCase()}${framework.slice(1)}`
-    for (const { framework, bill } of routes) bill(nameFor(framework))
-    return used.map((framework) => ({
-      name: nameFor(framework),
-      comment: `Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove ${nameFor(framework)}().`,
-      ...HELPERS[framework],
-    }))
+    routes.push({
+      framework: router,
+      bill: (helper) => (args[args.length - 1] = buildBilledCall(j, handler, `${verb}:${literalPath ?? '/'}`, helper)),
+    })
   })
+
+  if (notConverted.length > 0) {
+    ctx.onSkip?.(`these look like routes but are not converted: ${notConverted.join(', ')}`)
+  }
+
+  const used = [...new Set(routes.map((route) => route.framework))]
+  const nameFor = (framework: string) =>
+    used.length === 1 ? 'billed' : `billed${framework[0].toUpperCase()}${framework.slice(1)}`
+  for (const { framework, bill } of routes) bill(nameFor(framework))
+  return used.map((framework) => ({
+    name: nameFor(framework),
+    comment: `Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove ${nameFor(framework)}().`,
+    ...HELPERS[framework],
+  }))
+}

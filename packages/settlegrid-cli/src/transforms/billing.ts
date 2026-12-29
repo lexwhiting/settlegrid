@@ -88,11 +88,13 @@ export interface BilledHelper {
   comment: string
   /** Starts with `this` when the framework sets it for handlers. */
   params: string[]
+  /** Statements that run before the function is made. */
+  setup?: string
   body: string
 }
 
 /** TypeScript files get the types that keep the handler's own type, so its parameters stay inferred. */
-function helperSource(filename: string, { name, comment, params, body }: BilledHelper): string {
+function helperSource(filename: string, { name, comment, params, setup = '', body }: BilledHelper): string {
   const typescript = /\.[mc]?tsx?$/.test(filename)
   const list = params
     .filter((param) => typescript || param !== 'this')
@@ -106,7 +108,7 @@ function helperSource(filename: string, { name, comment, params, body }: BilledH
   const start = params[0] === 'this' ? `async function (${list}) {` : `async (${list}) => {`
   return `// ${comment}
 function ${signature} {
-  return ${open}${start}
+${setup}  return ${open}${start}
 ${code}
   }${close}
 }`

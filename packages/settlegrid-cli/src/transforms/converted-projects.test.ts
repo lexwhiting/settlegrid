@@ -95,6 +95,8 @@ app.get('/later-error', (req, res, next) => { setTimeout(() => next(new Error('b
 app.get('/later-on', (req, res, next) => { setImmediate(next) })
 app.get('/falls-through', (req, res, next) => { next() })
 app.get('/not-found', (req, res) => { res.status(404).end() })
+const handlers = { onError: (error, req, res, next) => { res.end('mine') } }
+app.get('/own-error', (req, res, next) => { next(new Error('broken')) }, handlers.onError)
 app.get('/no-file', (req, res) => { res.sendFile('/no/such/file') })
 app.all('/then-next', (req, res) => {})
 app.use(['/flushed', '/cut-off'], (req, res, next) => { res.flushHeaders(); next() })
@@ -109,7 +111,7 @@ app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(
 `
 const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/not-found': '404', '/no-file': '500' }
+const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/not-found': '404', '/own-error': 'mine', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
@@ -136,6 +138,7 @@ describe('converted REST projects', () => {
 
   it('fastify: charges an answered call, refuses one without a valid key', async () => {
     const source = `import Fastify from 'fastify'
+import { Readable } from 'node:stream'
 const app = Fastify()
 app.decorate('greeting', 'hello')
 app.get('/items/:id', { schema: {} }, async (request) => ({ id: request.params.id }))
@@ -148,13 +151,21 @@ app.get('/unsendable', { schema: { response: { 200: { type: 'object', required: 
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/sends-error', (request, reply) => { reply.send(new Error('broken')) })
 app.get('/later-error', (request, reply) => { setTimeout(() => reply.send(new Error('broken')), 5) })
+app.get('/stream', (request, reply) => reply.send(Readable.from(['a', 'b'])))
+app.get('/broken-stream', (request, reply) => reply.send(Readable.from((async function* () { yield 'a'; throw new Error('broken') })())))
+app.register(async (api) => {
+  api.setErrorHandler((error, request, reply) => { reply.code(200).send('handled') })
+  api.get('/handled-throw', async () => { throw 'broken' })
+  api.get('/handled-send', (request, reply) => { reply.send(new Error('broken')) })
+  api.get('/handled-return', async () => new Error('broken'))
+})
 const url = await app.listen({ port: 0, host: '127.0.0.1' })
 export const request = (path, init) => fetch(url + path, init)
 `
     await check(
       { file: 'app.ts', source },
-      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-value': '{"a":1}', '/empty': '' },
-      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500' },
+      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-value': '{"a":1}', '/empty': '', '/stream': 'ab' },
+      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500', '/broken-stream': 'cut off', '/handled-throw': 'handled', '/handled-send': 'handled', '/handled-return': 'handled' },
     )
   }, 30_000)
 
