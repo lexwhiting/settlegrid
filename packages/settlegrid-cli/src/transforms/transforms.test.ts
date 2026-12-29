@@ -355,6 +355,8 @@ app.listen(3000)
     ["export default (app) => { app.route('/x').get(auth, handler) }", [], 'get /x'],
     // Calls on a router whose handler or path isn't clear
     ["const app = express(); app.get('/x', [auth, handler])", [], 'get /x'],
+    ["const app = express(); app.get('/x', run, (error, req, res, next) => {})", [], 'get /x'],
+    ["const app = express(); function failed(error, req, res, next) {} app.route('/x').get(run, failed)", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { websocket: true }, handler)", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { 'websocket': true }, handler)", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { websocket: true }; app.get('/x', x, handler)", [], 'get /x'],
