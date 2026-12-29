@@ -18,16 +18,15 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
     let response: any
     try {
       return await sg.wrap(async () => {
-        const early = c.finalized && c.res.body // set by middleware
+        const early = c.finalized // middleware already set an answer: Hono drops what the handler returns
         let passedOn = false
         response = await handler(c, () => {
           passedOn = true
           return next()
         })
         // An error, or the request was left to another route: don't charge.
-        // Hono drops what the handler returns if middleware set an answer before.
-        const answer = (early === false && response) || (c.finalized && c.res.body !== early && c.res)
-        if (passedOn || !(answer?.status < 400)) throw notServed
+        const status = Math.max(response?.status ?? 0, c.finalized ? c.res.status : 0)
+        if (early || passedOn || !status || status >= 400) throw notServed
         return response
       }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
     } catch (error) {
