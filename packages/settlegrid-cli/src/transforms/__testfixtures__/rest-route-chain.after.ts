@@ -36,9 +36,13 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
         const outerNext = req.next
         req.next = passOn
         let answered = false // by the handler: headers alone don't count, nor what middleware sent before
-        const watch = (send: any) => (...args: any[]) => { answered = true; return send.apply(res, args) }
+        const watch = (send: any) => (...args: any[]) => {
+          const [isOpen, sent] = [!res.writableEnded, send.apply(res, args)]
+          answered = answered || isOpen
+          return sent
+        }
         Object.assign(res, { write: watch(res.write), end: watch(res.end) })
-        res.on('finish', () => settle(answered)).on('close', () => settle(answered))
+        for (const event of ['finish', 'close']) res.on(event, () => queueMicrotask(() => settle(answered)))
         new Promise((done) => done(handler(req, res, passOn))).catch((error) => passOn(error || new Error('Rejected promise')))
       }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
     } catch (error) {

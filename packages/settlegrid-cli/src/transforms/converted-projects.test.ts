@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import { execFile } from 'node:child_process'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
@@ -33,17 +33,12 @@ globalThis.fetch = async (url, init) => {
 }
 `
 
-const dirs: string[] = []
-afterEach(async () => {
-  for (const dir of dirs.splice(0)) await fsp.rm(dir, { recursive: true, force: true })
-})
-
 type Project = { type?: RepoType; file: string; source: string; dependencies?: Record<string, string> }
 /** Convert `source`, run `calls` against it and return what was printed, line by line. */
 async function convertAndRun(project: Project, calls: string): Promise<string[]> {
   // Inside the package, so that the project finds the workspace's own dependencies
   const dir = await fsp.mkdtemp(path.join(packageDir, '.tmp-converted-'))
-  dirs.push(dir)
+  onTestFinished(() => fsp.rm(dir, { recursive: true, force: true }))
   const manifest = { name: 'sample', type: project.file.endsWith('.ts') ? 'module' : 'commonjs' }
   await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify(manifest))
   await fsp.writeFile(path.join(dir, project.file), project.source)
@@ -74,7 +69,6 @@ for (const path of ${JSON.stringify(paths)}) await call(path, 'good')
 for (const path of ['/items/7', ...${JSON.stringify(alsoRefused)}]) for (const key of [undefined, 'wrong', 'no-credit']) await call(path, key)
 process.exit()
 `
-const REFUSED = ['/items/7 401', '/items/7 401', '/items/7 402']
 const listen = (exported: string) => `const server = app.listen(0, '127.0.0.1')
 ${exported} async (path, init) => {
   if (!server.listening) await new Promise((done) => server.on('listening', done))
@@ -84,9 +78,8 @@ ${exported} async (path, init) => {
 
 const EXPRESS_ROUTES = `
 app.get('/items/:id', async (req, res) => { res.json({ id: req.params.id }) })
-const allow = (req, res, next) => next()
 function named(req, res) { res.send('named') }
-app.get('/named', allow, named)
+app.get('/named', (req, res, next) => next(), named)
 app.route('/chained').get((req, res) => { res.send('chained') })
 app.get('/later', (req, res) => { setTimeout(() => res.send('later'), 5) })
 app.get('/then-next', (req, res, next) => { res.send('sent'); next() })
@@ -107,23 +100,25 @@ app.use(['/flushed', '/cut-off'], (req, res, next) => { res.flushHeaders(); next
 app.use('/headed', (req, res, next) => { res.writeHead(200); next() })
 app.get(['/prepares', '/prepares-cut'], (req, res, next) => { res.writeHead(200); next() })
 app.use('/prepares-cut', (req, res) => { res.destroy() })
-app.use('/answered', (req, res, next) => { res.end('by middleware'); next() })
+app.use(['/answered', '/ends-again'], (req, res, next) => { res.end('by middleware'); next() })
+app.get('/ends-again', (req, res, next) => { res.end(); next() })
+app.get('/fails-to-write', (req, res, next) => { try { res.write({}) } catch { next() } })
 app.get('/cut-off', (req, res) => { res.write('paid'); setTimeout(() => res.destroy(), 5) })
 app.get(['/falls-through', '/headed', '/answered', '/flushed'], (req, res, next) => { next() })
 app.get('/flushed', (req, res) => { res.end('paid') })
-app.use(['/falls-through', '/later-on', '/headed', '/prepares'], (req, res) => { res.end('fell through') })
-app.use(['/then-next', '/then-route', '/answered'], () => {})
+app.use(['/falls-through', '/later-on', '/headed', '/prepares', '/fails-to-write'], (req, res) => { res.end('fell through') })
+app.use(['/then-next', '/then-route', '/answered', '/ends-again'], () => {})
 app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(req.path === '/handled-file' ? 200 : 500).end('handled') })
 `
 const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
+const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
   ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id').replace('/api', '')} 1`),
   ...Object.entries({ ...charged, ...free }).map((answer) => answer.join(' ')),
-  ...REFUSED,
+  ...['/items/7 401', '/items/7 401', '/items/7 402'],
 ]
 
 describe('converted REST projects', () => {
@@ -158,7 +153,7 @@ app.get('/unsendable', { schema: { response: { 200: { type: 'object', required: 
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/sends-error', (request, reply) => { reply.send(new Error('broken')) })
 app.get('/later-error', (request, reply) => { setTimeout(() => reply.send(new Error('broken')), 5) })
-app.get('/prepares-cut', (request, reply) => { reply.hijack(); reply.raw.writeHead(200); reply.raw.destroy() })
+app.get('/prepares-cut', (request, reply) => { reply.hijack(); reply.raw.writeHead(200); try { reply.raw.write({}) } catch { reply.raw.destroy() } })
 app.get('/stream', (request, reply) => reply.send(Readable.from(['a', 'b'])))
 app.get('/broken-stream', (request, reply) => reply.send(Readable.from((async function* () { yield 'a'; throw new Error('broken') })())))
 app.register(async (api) => {
@@ -195,7 +190,9 @@ app.get('/sets-answer', async (c) => { c.res = c.text('set') })
 app.use('/early/*', async (c, next) => { c.res = c.text('by middleware'); await next() })
 app.get('/early/nothing', async () => {})
 app.get('/early/header', async (c) => { c.header('x-seen', 'yes') })
-app.get('/early/replaced', async (c) => { c.res = c.text('replaced') })
+app.get('/early/read', async (c) => { await c.res.clone().text() })
+app.use('/sets-and-returns', (c, next) => next())
+app.get('/sets-and-returns', async (c) => { c.res = c.text('bad', 500); return c.text('good') })
 app.get('/after-next', async (c, next) => { await next(); return c.text('outer') })
 app.get('/after-next', (c) => c.text('inner'))
 app.get('/passed-on', (c, next) => next())
@@ -203,7 +200,7 @@ app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
 app.onError((error, c) => c.text('failed', 500))
 export const request = (path, init) => app.request(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/early/replaced': 'replaced', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/sets-error': '404', '/passed-on': 'passed on' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' })
   }, 30_000)
 
   it('two frameworks in one file: each route gets the code for its own framework', async () => {
