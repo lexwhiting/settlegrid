@@ -59,7 +59,9 @@ import { request } from './app.js'
 const call = async (path, key) => {
   // The app's own token must not be taken for the caller's key
   const response = await request(path, { headers: { authorization: 'Bearer app', connection: 'close', ...(key && { 'x-api-key': key }) } }).catch(() => new Response('cut off'))
-  console.log(path + ' ' + (response.ok ? await response.text().catch(() => 'cut off') : response.status))
+  const isRefusal = [401, 402].includes(response.status)
+  const answer = isRefusal && !(await response.json().catch(() => ({}))).error ? 'unreadable refusal' : response.status
+  console.log(path + ' ' + (response.ok ? await response.text().catch(() => 'cut off') : answer))
   await new Promise((done) => setTimeout(done, 50)) // time for a charge that should not be made
 }
 for (const path of ${JSON.stringify(paths)}) await call(path, 'good')
@@ -74,6 +76,7 @@ ${exported} async (path, init) => {
 `
 
 const EXPRESS_ROUTES = `
+app.use('/items', (req, res, next) => { if (!req.headers['x-api-key']) res.setHeader('content-encoding', 'gzip'); next() })
 app.get('/items/:id', async (req, res) => { res.json({ id: req.params.id }) })
 function named(req, res) { res.send('named') }
 app.get('/named', (req, res, next) => next(), named)
@@ -113,7 +116,7 @@ const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
-  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id').replace(/\/api|\?.*/, '')} 1`),
+  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id').replace(/\?.*/, '')} 1`),
   ...Object.entries({ ...charged, ...free }).map((answer) => answer.join(' ')),
   ...['/items/7 401', '/items/7 401', '/items/7 402'],
 ]
@@ -138,6 +141,14 @@ describe('converted REST projects', () => {
   it('hono: charges an answered call, refuses one without a valid key', async () => {
     const source = `import { Hono } from 'hono'
 const app = new Hono()
+for (const path of ['/items/*', '/early/*']) app.use(path, async (c, next) => { // like CORS middleware, sets a header first
+  c.res.headers.set('x-app', 'yes')
+  if (!c.req.header('x-api-key')) c.header('content-length', '2')
+  await next()
+  const { status, headers } = c.res
+  if ([401, 402].includes(status) && (!headers.has('x-app') || headers.has('content-length'))) console.log('wrong headers')
+})
+app.get('/other-tool', async () => { throw new (await import('@settlegrid/mcp')).InvalidKeyError() })
 app.get('/items/:id', async (c) => c.json({ id: c.req.param('id') }))
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/not-found', (c) => c.text('none', 404))
@@ -160,7 +171,7 @@ app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
 app.onError((error, c) => c.text('failed', c.req.path === '/first/fails' ? 200 : 500))
 export const request = (path, init) => app.request(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/first/7': 'first', '/first/7?returned=1': 'first', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/first/fails': 'failed', '/early/logs': 'by middleware', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' }, {
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/first/7': 'first', '/first/7?returned=1': 'first', '/after-next': 'inner' }, { '/throws': '500', '/other-tool': '500', '/not-found': '404', '/nothing': '404', '/first/fails': 'failed', '/early/logs': 'by middleware', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' }, {
       // Refused, although middleware already set an answer. The handler runs only for the call with a good key.
       refused: { '/early/logs': ['401', '401', '402'] },
       logged: ['handler ran'],

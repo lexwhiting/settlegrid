@@ -48,7 +48,10 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
     } catch (error) {
       if (served === false) return
       if (res.headersSent || !(error instanceof SettleGridError)) next(error)
-      else res.status(error.statusCode).json({ error: error.message })
+      else {
+        res.removeHeader('content-encoding') // middleware may have set it for the route's own answer
+        res.status(error.statusCode).json({ error: error.message })
+      }
     }
   }) as H
 }

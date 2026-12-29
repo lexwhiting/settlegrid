@@ -15,9 +15,11 @@ const sg = settlegrid.init({
 function billed<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H {
   return (async (c: any, next: any) => {
     const notServed = new Error('not served')
+    let started = false
     let response: any
     try {
       return await sg.wrap(async () => {
+        started = true
         const early = c.finalized // middleware already set an answer: Hono drops what the handler returns
         let passedOn = false
         response = await handler(c, () => {
@@ -31,11 +33,12 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
       }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
     } catch (error) {
       if (error === notServed) return response
-      if (!(error instanceof SettleGridError)) throw error
-      const { finalized } = c // middleware already set an answer: Hono keeps it unless it is replaced, headers included
-      if (finalized) c.res = undefined
+      if (started || !(error instanceof SettleGridError)) throw error
       const refusal = c.json({ error: error.message }, error.statusCode)
-      if (finalized) c.res = refusal
+      // Middleware may have set these for the route's own answer.
+      for (const name of ['cache-control', 'content-encoding', 'content-length', 'etag']) refusal.headers.delete(name)
+      c.res = undefined // or Hono keeps an answer that middleware already set, or copies its headers
+      c.res = refusal
       return refusal
     }
   }) as H
