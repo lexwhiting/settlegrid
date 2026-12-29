@@ -39,8 +39,7 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
   // Inside the package, so that the project finds the workspace's own dependencies
   const dir = await fsp.mkdtemp(path.join(packageDir, '.tmp-converted-'))
   onTestFinished(() => fsp.rm(dir, { recursive: true, force: true }))
-  const manifest = { name: 'sample', type: project.file.endsWith('.ts') ? 'module' : 'commonjs' }
-  await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify(manifest))
+  await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 'sample', type: project.file.endsWith('.ts') ? 'module' : 'commonjs' }))
   await fsp.writeFile(path.join(dir, project.file), project.source)
   const detect = { type: project.type ?? 'rest-api', confidence: 1, language: 'ts' as const, entryPoints: [], reasons: [] }
   const { changedFiles } = await runTransform({ rootDir: dir, detect, dryRun: false })
@@ -48,8 +47,7 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
 
   await fsp.writeFile(path.join(dir, 'stand-in.mjs'), STAND_IN)
   await fsp.writeFile(path.join(dir, 'calls.mts'), calls)
-  const args = ['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts']
-  const { stdout } = await promisify(execFile)(process.execPath, args, { cwd: dir, timeout: 20_000 })
+  const { stdout } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts'], { cwd: dir, timeout: 20_000 })
   return stdout.trim().split('\n')
 }
 
@@ -116,7 +114,7 @@ const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
-  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id').replace('/api', '')} 1`),
+  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id').replace(/\/api|\?.*/, '')} 1`),
   ...Object.entries({ ...charged, ...free }).map((answer) => answer.join(' ')),
   ...['/items/7 401', '/items/7 401', '/items/7 402'],
 ]
@@ -195,12 +193,14 @@ app.use('/sets-and-returns', (c, next) => next())
 app.get('/sets-and-returns', async (c) => { c.res = c.text('bad', 500); return c.text('good') })
 app.get('/after-next', async (c, next) => { await next(); return c.text('outer') })
 app.get('/after-next', (c) => c.text('inner'))
+app.get('/first/:id', async (c, next) => { c.res = c.text('first'); if (c.req.query('returned')) return next(); await next() })
+app.get('/first/:id', (c) => { if (c.req.param('id') === 'fails') throw new Error('broken'); return c.text('second') })
 app.get('/passed-on', (c, next) => next())
 app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
-app.onError((error, c) => c.text('failed', 500))
+app.onError((error, c) => c.text('failed', c.req.path === '/first/fails' ? 200 : 500))
 export const request = (path, init) => app.request(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/first/7': 'first', '/first/7?returned=1': 'first', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/first/fails': 'failed', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' })
   }, 30_000)
 
   it('two frameworks in one file: each route gets the code for its own framework', async () => {
