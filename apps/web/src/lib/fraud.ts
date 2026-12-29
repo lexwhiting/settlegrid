@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { getRedis, tryRedis } from './redis'
 import { logger } from './logger'
 import { accountLockedEmail, sendEmail } from './email'
@@ -78,8 +79,11 @@ export async function detectFraud(params: {
   keyCreatedAt?: Date
   keyLastUsedAt?: Date | null
   method?: string
+  /** The proxy keeps its own counters: its unpaid calls must not refuse the buyer's SDK calls. */
+  isProxy?: boolean
 }): Promise<FraudResult> {
   const { consumerId, toolId, costCents, ip, keyId, keyCreatedAt, keyLastUsedAt } = params
+  const counters = params.isProxy ? 'fraud:proxy' : 'fraud'
   const reasons: string[] = []
   const signals: FraudSignal[] = []
   let riskScore = 0
@@ -88,11 +92,13 @@ export async function detectFraud(params: {
     const redis = getRedis()
 
     // ── Signal 1: Rate spike (>50 invocations in 60s) ─────────────────────────
-    const rateKey = `fraud:rate:${consumerId}`
+    // 'NX' in the counters below: the window ends a fixed time after its first call. Without
+    // it, each call would extend the window, and steady use would add up without end.
+    const rateKey = `${counters}:rate:${consumerId}`
     const rateCount = await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incr(rateKey)
-      pipeline.expire(rateKey, 60)
+      pipeline.expire(rateKey, 60, 'NX')
       const results = await pipeline.exec()
       return (results?.[0] as number) ?? null
     })
@@ -119,7 +125,7 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 3: Rapid duplicate (same consumer+tool+cost in 2s) ─────────────
-    const dupeKey = `fraud:dupe:${consumerId}:${toolId}:${costCents}`
+    const dupeKey = `${counters}:dupe:${consumerId}:${toolId}:${costCents}`
     const dupeResult = await tryRedis(async () => {
       const existing = await redis.get<string>(dupeKey)
       await redis.set(dupeKey, '1', { ex: 2 })
@@ -135,11 +141,11 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 4: Multi-Window Velocity (Hourly) ──────────────────────────────
-    const hourlyKey = `fraud:rate:1h:${consumerId}`
+    const hourlyKey = `${counters}:rate:1h:${consumerId}`
     const hourlyCount = await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incr(hourlyKey)
-      pipeline.expire(hourlyKey, 3600)
+      pipeline.expire(hourlyKey, 3600, 'NX')
       const results = await pipeline.exec()
       return (results?.[0] as number) ?? null
     })
@@ -153,11 +159,11 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 5: Per-IP Velocity ─────────────────────────────────────────────
-    const ipRateKey = `fraud:ip-rate:${ip}`
+    const ipRateKey = `${counters}:ip-rate:${ip}`
     const ipRateCount = await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incr(ipRateKey)
-      pipeline.expire(ipRateKey, 60)
+      pipeline.expire(ipRateKey, 60, 'NX')
       const results = await pipeline.exec()
       return (results?.[0] as number) ?? null
     })
@@ -171,11 +177,11 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 6: Spending Velocity ($/hour) ──────────────────────────────────
-    const spendKey = `fraud:spend:1h:${consumerId}`
+    const spendKey = `${counters}:spend:1h:${consumerId}`
     const hourlySpend = await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incrbyfloat(spendKey, costCents)
-      pipeline.expire(spendKey, 3600)
+      pipeline.expire(spendKey, 3600, 'NX')
       const results = await pipeline.exec()
       return (results?.[0] as number) ?? null
     })
@@ -189,7 +195,7 @@ export async function detectFraud(params: {
     // ── Signal 7: Key Used from Multiple IPs ──────────────────────────────────
     if (keyId) {
       const fiveMinBucket = Math.floor(Date.now() / (5 * 60 * 1000))
-      const keyIpKey = `fraud:key-ips:${keyId}:${fiveMinBucket}`
+      const keyIpKey = `${counters}:key-ips:${keyId}:${fiveMinBucket}`
       const uniqueIps = await tryRedis(async () => {
         const pipeline = redis.pipeline()
         pipeline.sadd(keyIpKey, ip)
@@ -230,7 +236,7 @@ export async function detectFraud(params: {
 
     // ── Signal 9: Unusual Amount Pattern ──────────────────────────────────────
     if (costCents > 0) {
-      const amountsKey = `fraud:amounts:${consumerId}:${toolId}`
+      const amountsKey = `${counters}:amounts:${consumerId}:${toolId}`
       const recentAmounts = await tryRedis(async () => {
         await redis.lpush(amountsKey, costCents)
         await redis.ltrim(amountsKey, 0, 19)
@@ -287,6 +293,36 @@ export async function detectFraud(params: {
     signals,
     riskScore,
   }
+}
+
+// ── What follows from a high score ──────────────────────────────────────────
+
+const REFUSED_SECONDS = 60
+const WARNED_SECONDS = 24 * 60 * 60
+
+/**
+ * Refuse the buyer's key checks for the next minute. /sdk/meter calls this: it runs after
+ * the tool has answered, so it charges the call that scored too high.
+ */
+export async function refuseKeyChecks(consumerId: string): Promise<void> {
+  await tryRedis(() => getRedis().set(`fraud:refused:${consumerId}`, '1', { ex: REFUSED_SECONDS }))
+}
+
+/** If the store fails, the key check goes through, and its calls are charged and flagged. */
+export async function areKeyChecksRefused(consumerId: string): Promise<boolean> {
+  return (await tryRedis(() => getRedis().exists(`fraud:refused:${consumerId}`))) === 1
+}
+
+/** True once a day per buyer: whether to send the warning email now. */
+export async function claimDailyWarning(consumerId: string): Promise<boolean> {
+  const key = `fraud:warned:${consumerId}`
+  const id = randomUUID()
+  const claimed = await tryRedis(async () => {
+    if ((await getRedis().set(key, id, { ex: WARNED_SECONDS, nx: true })) === 'OK') return true
+    // The client sends a command again if its answer is lost, so this call may have set the key itself.
+    return (await getRedis().get<string>(key)) === id
+  })
+  return claimed ?? incrMemoryCount(key, WARNED_SECONDS * 1000) === 1
 }
 
 // ── Signal 7 helpers: Failed Auth Tracking ──────────────────────────────────
