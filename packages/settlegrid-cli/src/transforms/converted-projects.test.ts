@@ -120,7 +120,7 @@ const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
-  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id')} 1`),
+  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id').replace('/api', '')} 1`),
   ...Object.entries({ ...charged, ...free }).map((answer) => answer.join(' ')),
   ...REFUSED,
 ]
@@ -160,7 +160,10 @@ app.get('/later-error', (request, reply) => { setTimeout(() => reply.send(new Er
 app.get('/stream', (request, reply) => reply.send(Readable.from(['a', 'b'])))
 app.get('/broken-stream', (request, reply) => reply.send(Readable.from((async function* () { yield 'a'; throw new Error('broken') })())))
 app.register(async (api) => {
-  api.setErrorHandler((error, request, reply) => { reply.code(200).send('handled') })
+  api.addHook('onSend', async (request, reply, payload) => { await new Promise((done) => setTimeout(done, 5)); return payload })
+  api.setErrorHandler((error, request, reply) => { request.url.endsWith('empty') ? reply.code(204).send() : reply.code(200).send('handled') })
+  api.get('/sent-and-returned', async (request, reply) => { const answer = { a: 1 }; reply.send(answer); return answer })
+  api.get('/handled-empty', async () => ({ big: 1n }))
   api.get('/handled/not-found', (request, reply) => { reply.callNotFound() })
   api.get('/handled-throw', async () => { throw 'broken' })
   api.get('/handled-send', (request, reply) => { reply.send(new Error('broken')) })
@@ -173,8 +176,8 @@ export const request = (path, init) => fetch(url + path, init)
 `
     await check(
       { file: 'app.ts', source },
-      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-value': '{"a":1}', '/empty': '', '/lamp': '{"on":true}', '/stream': 'ab' },
-      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500', '/broken-stream': 'cut off', '/api/handled-throw': 'handled', '/api/handled-send': 'handled', '/api/handled-return': 'handled', '/api/handled-circular': 'handled', '/api/handled/not-found': 'handled' },
+      { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-value': '{"a":1}', '/empty': '', '/lamp': '{"on":true}', '/api/sent-and-returned': '{"a":1}', '/stream': 'ab' },
+      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500', '/broken-stream': 'cut off', '/api/handled-throw': 'handled', '/api/handled-send': 'handled', '/api/handled-return': 'handled', '/api/handled-circular': 'handled', '/api/handled-empty': '', '/api/handled/not-found': 'handled' },
     )
   }, 30_000)
 

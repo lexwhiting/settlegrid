@@ -82,20 +82,22 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
         // The app's own error handler can answer a failed call without an error status.
         const { send, callNotFound } = reply
         let sending = false
-        reply.send = (payload/*: any*/) => {
-          // A second answer replaces one that Fastify couldn't send.
-          const isSecond = sending && payload !== undefined && !reply.raw.headersSent
+        let value/*: any*/
+        reply.send = (...args/*: any[]*/) => {
+          const [payload] = args
+          // A second answer replaces one that Fastify couldn't send, unless it is what the handler returned.
+          const isSecond = sending && (args.length === 0 || payload !== value) && !reply.raw.headersSent
           if (isSecond || payload instanceof Error) failed()
           sending = true
           if (typeof payload?.on === 'function') payload.on('error', failed) // a stream that breaks off
-          return send.call(reply, payload)
+          return send.apply(reply, args)
         }
         reply.callNotFound = () => {
           failed()
           return callNotFound.call(reply)
         }
         const returned = handler.call(this, request, reply)
-        Promise.resolve(returned).catch(failed)
+        Promise.resolve(returned).then((result) => (value = result), failed)
         // A handler that returns nothing replies from a callback: wait for that.
         resolve(returned === undefined ? reply : returned)
       }), options)({}, { headers: { 'x-api-key': request.headers['x-api-key'] } }).catch((error) => {
