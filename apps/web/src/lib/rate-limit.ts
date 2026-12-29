@@ -17,13 +17,15 @@ export interface RateLimitResult {
  */
 export function createRateLimiter(
   requests: number,
-  window: `${number} ${'s' | 'ms' | 'm' | 'h' | 'd'}`
+  window: `${number} ${'s' | 'ms' | 'm' | 'h' | 'd'}`,
+  options?: Pick<ConstructorParameters<typeof Ratelimit>[0], 'ephemeralCache'>
 ): Ratelimit {
   return new Ratelimit({
     redis: getRedis(),
     limiter: Ratelimit.slidingWindow(requests, window),
     analytics: true,
     prefix: 'settlegrid:ratelimit',
+    ...options,
   })
 }
 
@@ -49,7 +51,7 @@ export type RateLimitFailMode = 'open' | 'closed'
  * OPEN via the Upstash 5s timeout race (see those call-sites' LBD-2 comments).
  */
 export async function checkRateLimit(
-  limiter: Ratelimit,
+  limiter: Pick<Ratelimit, 'limit'>,
   identifier: string,
   options?: { failMode?: RateLimitFailMode }
 ): Promise<RateLimitResult> {
@@ -164,13 +166,15 @@ const tieredLimiterCache = new Map<string, Ratelimit>()
  * @param tier - The plan tier of the user
  * @param type - 'api' or 'sdk'
  * @param isFoundingMember - Founding Members get Scale-tier limits
+ * @param options - `count: false` only asks whether the limit is reached, without counting a request
  * @returns Rate limit result
  */
 export async function checkTieredRateLimit(
   identifier: string,
   tier: string,
   type: 'api' | 'sdk',
-  isFoundingMember?: boolean | null
+  isFoundingMember?: boolean | null,
+  options?: { count?: boolean }
 ): Promise<RateLimitResult> {
   const limits = getTierLimits(tier, isFoundingMember ?? undefined)
   const requestsPerMin = type === 'sdk' ? limits.sdk : limits.api
@@ -183,7 +187,9 @@ export async function checkTieredRateLimit(
     // gets the same fail-open treatment. Nothing is cached on failure;
     // the next call retries creation.
     try {
-      limiter = createRateLimiter(requestsPerMin, '1 m')
+      // Without the in-memory block: it would stop the count until the window ends, and a
+      // look at the count (`count: false`) would then see room that isn't there.
+      limiter = createRateLimiter(requestsPerMin, '1 m', { ephemeralCache: false })
     } catch (err) {
       logger.error('rate_limit.fail_open', {
         identifier,
@@ -194,7 +200,21 @@ export async function checkTieredRateLimit(
     tieredLimiterCache.set(cacheKey, limiter)
   }
 
-  return checkRateLimit(limiter, identifier)
+  const checked = options?.count === false ? withoutCounting(limiter) : limiter
+  return checkRateLimit(checked, identifier)
+}
+
+/** `limiter`, except that `limit()` leaves the count as it is. Like the real one, it lets requests through if the store hangs. */
+function withoutCounting(limiter: Ratelimit): Pick<Ratelimit, 'limit'> {
+  return {
+    limit: async (identifier) => {
+      let timer: NodeJS.Timeout | undefined
+      const timedOut = new Promise<null>((resolve) => { timer = setTimeout(resolve, 5000, null) })
+      const left = await Promise.race([limiter.getRemaining(identifier), timedOut]).finally(() => clearTimeout(timer))
+      const { remaining, limit, reset } = left ?? { remaining: 1, limit: 0, reset: 0 }
+      return { success: remaining > 0, remaining, limit, reset, pending: Promise.resolve() }
+    },
+  }
 }
 
 // ─── Client IP extraction ─────────────────────────────────────────────────────

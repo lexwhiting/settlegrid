@@ -51,12 +51,15 @@ vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: vi.fn() }))
 vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn() }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 
-import { settlegrid, settlegridMiddleware, BudgetExceededError, InsufficientCreditsError } from '@settlegrid/mcp'
+import { settlegrid, settlegridMiddleware, BudgetExceededError, InsufficientCreditsError, RateLimitedError } from '@settlegrid/mcp'
 import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
 import { POST as meter } from '@/app/api/sdk/meter/route'
 import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/route'
 import { checkBudget, deductCreditsRedis, incrementPeriodSpend, recordInvocationAsync } from '@/lib/metering'
 import { publishedCallPriceCents } from '@/app/api/sdk/general-credit'
+import { detectFraud } from '@/lib/fraud'
+import { checkRateLimit, checkTieredRateLimit } from '@/lib/rate-limit'
+import { logger } from '@/lib/logger'
 
 const DEV = '10000000-0000-4000-8000-000000000001'
 const TOOL = '20000000-0000-4000-8000-000000000001'
@@ -550,6 +553,124 @@ describe('the SDK, for a buyer with only general credit', () => {
     const reused = await meter(request('/api/sdk/meter', { ...bodies[0], costCents: 6 }))
     expect(reused.status).toBe(409)
     expect(await money()).toEqual(once)
+  })
+})
+
+describe('SDK charges above a rate limit', () => {
+  const REFUSED = { success: false, limit: 2, remaining: 0, reset: 0 }
+  const ALLOWED = { ...REFUSED, success: true }
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.mocked(checkRateLimit).mockResolvedValue(ALLOWED)
+    vi.mocked(checkTieredRateLimit).mockReset().mockResolvedValue(ALLOWED)
+  })
+  /** A plan limit of two calls. Like the real one, a refused request isn't counted. */
+  const limitToTwoCalls = () => {
+    const counts = new Map<string, number>()
+    vi.mocked(checkTieredRateLimit).mockImplementation(async (id, _tier, _type, _founding, options) => {
+      const used = counts.get(id) ?? 0
+      if (used >= 2) return REFUSED
+      if (options?.count !== false) counts.set(id, used + 1)
+      return ALLOWED
+    })
+  }
+
+  it('charges an answered call above the plan limit, once, and says that the limit is reached', async () => {
+    await setup({ tool: 100 })
+    limitToTwoCalls()
+    const replies = []
+    for (const call of [1, 2, 3, 3]) replies.push(await charge(5, { idempotencyKey: `call-000${call}` }))
+    expect(replies.map((r) => r.status)).toEqual([200, 200, 200, 200])
+    expect(await Promise.all(replies.map(async (r) => (await r.json()).rateLimited))).toEqual([undefined, undefined, true, true])
+    expect(await money()).toEqual({ tool: 85, general: 0, developer: 15, revenue: 15, calls: 3 })
+  })
+
+  it.each([
+    ['charges that the buyer cannot pay', { costCents: 500 }, 402],
+    ['repeats of one charge', { idempotencyKey: 'call-0001' }, 200],
+  ])('%s do not use up the plan limit', async (_name, extra, status) => {
+    await setup({ tool: 100 })
+    limitToTwoCalls()
+    for (let i = 0; i < 5; i++) expect((await charge(5, extra)).status).toBe(status)
+    const check = await validateKey(request('/api/sdk/validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
+    expect(check.status).toBe(200)
+  })
+
+  it('calls that the fraud check scores high still use up the plan limit', async () => {
+    await setup({ tool: 100 })
+    limitToTwoCalls()
+    const high = { flagged: true, reasons: [], signals: [], riskScore: 100 }
+    vi.mocked(detectFraud).mockResolvedValueOnce(high).mockResolvedValueOnce(high)
+    await charge(5)
+    await charge(5)
+    const check = await validateKey(request('/api/sdk/validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
+    expect([check.status, (await check.json()).code]).toEqual([429, 'RATE_LIMIT_EXCEEDED'])
+  })
+
+  it.each([
+    ['/sdk/meter', meter],
+    ['/sdk/meter-with-metadata', meterWithMetadata],
+  ])("%s: an address over its limit is charged with a valid key, and refused without one", async (_name, route) => {
+    await setup({ tool: 100 })
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
+    expect((await charge(5, {}, route)).status).toBe(200)
+    const after = { tool: 95, general: 0, developer: 5, revenue: 5, calls: 1 }
+    expect(await money()).toEqual(after)
+
+    expect((await charge(5, { consumerId: OTHER_BUYER }, route)).status).toBe(429) // not this key's buyer
+    await pg.exec("UPDATE api_keys SET status = 'revoked'")
+    expect((await charge(5, {}, route)).status).toBe(429)
+    await pg.exec('DELETE FROM api_keys')
+    expect((await charge(5, {}, route)).status).toBe(429)
+    expect(await money()).toEqual(after)
+  })
+
+  it('refuses what moves no money: free calls and test calls above a limit, and requests without a key', async () => {
+    await setup({ tool: 100 })
+    const before = await money()
+    const over = async (call: Promise<Response>) => expect((await call).status).toBe(429)
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
+    for (const route of [meter, meterWithMetadata]) {
+      await over(charge(0, {}, route))
+      await over(route(new NextRequest('http://localhost/api', { method: 'POST', body: '{' }))) // answered before the body is read
+    }
+    vi.mocked(checkRateLimit).mockResolvedValue(ALLOWED)
+    vi.mocked(checkTieredRateLimit).mockResolvedValue(REFUSED)
+    await over(charge(0))
+    await pg.exec('UPDATE api_keys SET is_test_key = true')
+    await over(charge(5, { isTestKey: true }))
+    expect(await money()).toEqual(before)
+  })
+
+  it('the SDK: every answered call is charged, and the next key check refuses the buyer before the tool runs', async () => {
+    await setup({ tool: 100 })
+    limitToTwoCalls()
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
+      if (url.endsWith('/validate-key')) return validateKey(req)
+      return url.endsWith('/meter') ? meter(req) : new Response('{}')
+    })
+    const tool = vi.fn(async () => 'result')
+    const start = () => settlegrid.init({ toolSlug: 'my-tool', pricing: { defaultCostCents: 5 } }).wrap(tool)
+    const call = start()
+    for (let i = 0; i < 3; i++) expect(await call({}, { headers: { 'x-api-key': KEY } })).toBe('result') // the key check is saved
+    const after = { tool: 85, general: 0, developer: 15, revenue: 15, calls: 3 }
+    expect(await money()).toEqual(after)
+
+    await expect(start()({}, { headers: { 'x-api-key': KEY } })).rejects.toBeInstanceOf(RateLimitedError)
+    expect(tool).toHaveBeenCalledTimes(3)
+    expect(await money()).toEqual(after)
+  })
+
+  it.each([
+    ['/sdk/meter', meter],
+    ['/sdk/meter-with-metadata', meterWithMetadata],
+  ])('%s: logs a charge that is refused after the call, with its reason', async (_name, route) => {
+    await setup({ tool: 4 })
+    vi.mocked(logger.warn).mockClear()
+    expect((await charge(5, {}, route)).status).toBe(402)
+    const about = { toolId: TOOL, consumerId: BUYER, costCents: 5, code: 'INSUFFICIENT_CREDITS' }
+    expect(logger.warn).toHaveBeenCalledWith('sdk.charge_refused', about)
   })
 })
 

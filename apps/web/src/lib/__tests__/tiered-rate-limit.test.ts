@@ -89,3 +89,74 @@ describe('checkTieredRateLimit — store-failure fail-open (H1)', () => {
     )
   })
 })
+
+describe('checkTieredRateLimit without counting', () => {
+  /** Stands in for Redis: does what Upstash's sliding-window scripts do. The window before counts by the part that still overlaps. */
+  const store = () => {
+    const counts = new Map<string, number>()
+    const evalsha = vi.fn(async (_hash: string, [key, previous]: string[], [tokens, now, window, incrementBy]: number[]) => {
+      const inPrevious = Math.floor((1 - (now % window) / window) * (counts.get(previous) ?? 0))
+      const inCurrent = counts.get(key) ?? 0
+      const used = inPrevious + inCurrent
+      if (incrementBy === undefined) return [tokens - used, tokens] // getRemaining()
+      if (used >= tokens) return [-1, tokens]
+      counts.set(key, inCurrent + incrementBy)
+      return [tokens - used - incrementBy, tokens]
+    })
+    vi.mocked(getRedis).mockReturnValueOnce({ evalsha, zincrby: async () => 1 } as never)
+    return evalsha
+  }
+
+  it('sees the calls that were counted, and adds none', async () => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 }) // one window
+    try {
+      store()
+      const tier = 'peek-tier' // unknown, so the free limit: 200
+      const look = () => checkTieredRateLimit('buyer', tier, 'sdk', false, { count: false })
+      for (let i = 0; i < 199; i++) await checkTieredRateLimit('buyer', tier, 'sdk')
+      for (let i = 0; i < 3; i++) expect(await look()).toMatchObject({ success: true, remaining: 1 })
+      expect(await checkTieredRateLimit('buyer', tier, 'sdk')).toMatchObject({ success: true, remaining: 0 })
+      expect(await look()).toMatchObject({ success: false, remaining: 0 })
+      expect(await checkTieredRateLimit('other', tier, 'sdk', false, { count: false })).toMatchObject({ success: true })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps seeing the limit while a buyer goes on calling above it', async () => {
+    const start = 1_800_000_000_000
+    vi.useFakeTimers({ now: start })
+    try {
+      store()
+      let passed = 0
+      for (let second = 0; second < 240; second++) {
+        for (let i = 0; i < 20; i++) {
+          vi.setSystemTime(start + second * 1000 + i * 50)
+          await checkTieredRateLimit('buyer', 'steady-tier', 'sdk') // 1,200 a minute; the limit is 200
+        }
+        const look = await checkTieredRateLimit('buyer', 'steady-tier', 'sdk', false, { count: false })
+        if (second >= 10 && look.success) passed++
+      }
+      expect(passed).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('lets the request through when the store fails or hangs', async () => {
+    store().mockRejectedValueOnce(new Error('store down'))
+    const look = () => checkTieredRateLimit('buyer', 'peek-failure-tier', 'sdk', false, { count: false })
+    expect(await look()).toMatchObject({ success: true })
+    expect(logger.error).toHaveBeenCalledWith('rate_limit.fail_open', { identifier: 'buyer', error: 'store down' })
+
+    vi.useFakeTimers()
+    try {
+      store().mockReturnValue(new Promise(() => {}))
+      const hanging = checkTieredRateLimit('buyer', 'peek-hanging-tier', 'sdk', false, { count: false })
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(await hanging).toMatchObject({ success: true })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

@@ -359,6 +359,7 @@ describe('Validate Key (POST /api/sdk/validate-key)', () => {
     await validateKey(makeRequest('/api/sdk/validate-key', { apiKey: 'sg_live_valid', toolSlug: 'my-tool' }))
 
     expect(mockCheckTieredRateLimit).toHaveBeenCalledWith('sdk-validate:con-123', 'standard', 'sdk', true)
+    expect(mockCheckTieredRateLimit).toHaveBeenCalledWith('sdk-meter:con-123', 'standard', 'sdk', true, { count: false })
   })
 })
 
@@ -406,6 +407,9 @@ describe('Meter (POST /api/sdk/meter)', () => {
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'standard', developerIsFoundingMember: true }])
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }]) // key createdAt
+    mockDb.for.mockResolvedValueOnce([{ balanceCents: 5000, limitCents: null, spentCents: 0, resetAt: null }])
+    mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }]) // invocation insert
 
     const response = await meter(makeRequest('/api/sdk/meter', {
       toolSlug: 'my-tool',
@@ -416,7 +420,9 @@ describe('Meter (POST /api/sdk/meter)', () => {
       costCents: 5,
     }, { 'x-api-key': 'sg_live_meter_test_key_000000000' }))
 
-    expect(response.status).toBe(429)
+    // The call was answered before this request, so it is charged above the limit too.
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ success: true, costCents: 5, rateLimited: true })
     expect(mockCheckTieredRateLimit).toHaveBeenCalledWith(
       'sdk-meter:550e8400-e29b-41d4-a716-446655440000', 'standard', 'sdk', true
     )
