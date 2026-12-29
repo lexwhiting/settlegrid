@@ -54,6 +54,27 @@ export function buildSettlegridInitStatement(
 }
 
 /**
+ * Return true if `node` is already `sg.wrap(...)` — used to skip
+ * already-wrapped handlers during re-runs, giving per-call idempotency
+ * on top of the file-level "already-wrapped" skip in the runner.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function isAlreadySgWrap(node: any): boolean {
+  return (
+    node &&
+    node.type === 'CallExpression' &&
+    node.callee &&
+    node.callee.type === 'MemberExpression' &&
+    node.callee.object &&
+    node.callee.object.type === 'Identifier' &&
+    node.callee.object.name === 'sg' &&
+    node.callee.property &&
+    node.callee.property.type === 'Identifier' &&
+    node.callee.property.name === 'wrap'
+  )
+}
+
+/**
  * True if `node` could plausibly be a route / request handler function
  * at runtime. Used to avoid wrapping non-function arguments that merely
  * share a method name with our route verbs (e.g. `someMap.get(key)`,
