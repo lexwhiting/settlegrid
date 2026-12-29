@@ -60,7 +60,9 @@ const call = async (path, key) => {
   // The app's own token must not be taken for the caller's key
   const response = await request(path, { headers: { authorization: 'Bearer app', connection: 'close', ...(key && { 'x-api-key': key }) } }).catch(() => new Response('cut off'))
   const isRefusal = [401, 402].includes(response.status)
-  const answer = isRefusal && !(await response.json().catch(() => ({}))).error ? 'unreadable refusal' : response.status
+  const { error } = isRefusal ? await response.json().catch(() => ({})) : {}
+  const isForRoute = response.headers.get('cache-control')?.includes('public') || response.headers.get('etag') === 'x'
+  const answer = isRefusal && (!error || isForRoute) ? 'wrong refusal' : response.status
   console.log(path + ' ' + (response.ok ? await response.text().catch(() => 'cut off') : answer))
   await new Promise((done) => setTimeout(done, 50)) // time for a charge that should not be made
 }
@@ -76,7 +78,11 @@ ${exported} async (path, init) => {
 `
 
 const EXPRESS_ROUTES = `
-app.use('/items', (req, res, next) => { if (!req.headers['x-api-key']) res.setHeader('content-encoding', 'gzip'); next() })
+app.use('/items', (req, res, next) => {
+  if (!req.headers['x-api-key']) res.setHeader('content-encoding', 'gzip')
+  res.set({ 'cache-control': 'public, max-age=3600', etag: 'x' })
+  next()
+})
 app.get('/items/:id', async (req, res) => { res.json({ id: req.params.id }) })
 function named(req, res) { res.send('named') }
 app.get('/named', (req, res, next) => next(), named)
