@@ -9,7 +9,7 @@ import { runTransform } from './runner.js'
 
 // Converts small projects with `runTransform`, then runs each one in its own process and calls it.
 // SettleGrid's API is replaced by a stand-in inside that process, which prints the charges it is asked for.
-// What a charge does to the balances is tested in apps/web (templates-metering.integration.test.ts).
+// What a charge does to the balances is tested in apps/web (sdk-general-credit.integration.test.ts).
 
 const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -66,7 +66,7 @@ const callAll = (paths: string[], alsoRefused: string[]) => `
 import { request } from './app.js'
 const call = async (path, key) => {
   // The app's own token must not be taken for the caller's key
-  const response = await request(path, { headers: { authorization: 'Bearer app', connection: 'close', ...(key && { 'x-api-key': key }) } })
+  const response = await request(path, { headers: { authorization: 'Bearer app', connection: 'close', ...(key && { 'x-api-key': key }) } }).catch(() => new Response('cut off'))
   console.log(path + ' ' + (response.ok ? await response.text().catch(() => 'cut off') : response.status))
   await new Promise((done) => setTimeout(done, 50)) // time for a charge that should not be made
 }
@@ -97,27 +97,27 @@ app.get('/then-route', (req, res, next) => { res.send('sent'); next('route') })
 const inner = express.Router()
 inner.get('/nested', (req, res) => { res.send('once') })
 app.get('/nested', inner)
-app.get('/handled-file', (req, res) => { res.sendFile('/no/such/file') })
 app.get('/later-on', (req, res, next) => { setImmediate(next) })
-app.get('/falls-through', (req, res, next) => { next() })
 app.get('/not-found', (req, res) => { res.status(404).end() })
 const handlers = { onError: (error, req, res, next) => { res.end('mine') } }
 app.get('/own-error', (req, res, next) => { next(new Error('broken')) }, handlers.onError)
-app.get('/no-file', (req, res) => { res.sendFile('/no/such/file') })
+app.get(['/no-file', '/handled-file'], (req, res) => { res.sendFile('/no/such/file') })
 app.all('/then-next', (req, res) => {})
 app.use(['/flushed', '/cut-off'], (req, res, next) => { res.flushHeaders(); next() })
 app.use('/headed', (req, res, next) => { res.writeHead(200); next() })
-app.get('/headed', (req, res, next) => { next() })
+app.get(['/prepares', '/prepares-cut'], (req, res, next) => { res.writeHead(200); next() })
+app.use('/prepares-cut', (req, res) => { res.destroy() })
+app.use('/answered', (req, res, next) => { res.end('by middleware'); next() })
 app.get('/cut-off', (req, res) => { res.write('paid'); setTimeout(() => res.destroy(), 5) })
-app.get('/flushed', (req, res, next) => { next() })
+app.get(['/falls-through', '/headed', '/answered', '/flushed'], (req, res, next) => { next() })
 app.get('/flushed', (req, res) => { res.end('paid') })
-app.use(['/falls-through', '/later-on', '/headed'], (req, res) => { res.end('fell through') })
-app.use(['/then-next', '/then-route'], () => {})
+app.use(['/falls-through', '/later-on', '/headed', '/prepares'], (req, res) => { res.end('fell through') })
+app.use(['/then-next', '/then-route', '/answered'], () => {})
 app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(req.path === '/handled-file' ? 200 : 500).end('handled') })
 `
 const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
+const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
@@ -158,6 +158,7 @@ app.get('/unsendable', { schema: { response: { 200: { type: 'object', required: 
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/sends-error', (request, reply) => { reply.send(new Error('broken')) })
 app.get('/later-error', (request, reply) => { setTimeout(() => reply.send(new Error('broken')), 5) })
+app.get('/prepares-cut', (request, reply) => { reply.hijack(); reply.raw.writeHead(200); reply.raw.destroy() })
 app.get('/stream', (request, reply) => reply.send(Readable.from(['a', 'b'])))
 app.get('/broken-stream', (request, reply) => reply.send(Readable.from((async function* () { yield 'a'; throw new Error('broken') })())))
 app.register(async (api) => {
@@ -178,7 +179,7 @@ export const request = (path, init) => fetch(url + path, init)
     await check(
       { file: 'app.ts', source },
       { '/items/7': '{"id":"7"}', '/instance': 'hello', '/later': 'hello', '/returns-value': '{"a":1}', '/empty': '', '/lamp': '{"on":true}', '/api/sent-and-returned': '{"a":1}', '/stream': 'ab' },
-      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500', '/broken-stream': 'cut off', '/api/handled-throw': 'handled', '/api/handled-send': 'handled', '/api/handled-return': 'handled', '/api/handled-circular': 'handled', '/api/handled-empty': '', '/api/handled/not-found': 'handled' },
+      { '/throws': '500', '/sends-error': '500', '/later-error': '500', '/not-found': '404', '/unsendable': '500', '/broken-stream': 'cut off', '/prepares-cut': 'cut off', '/api/handled-throw': 'handled', '/api/handled-send': 'handled', '/api/handled-return': 'handled', '/api/handled-circular': 'handled', '/api/handled-empty': '', '/api/handled/not-found': 'handled' },
     )
   }, 30_000)
 
@@ -191,6 +192,10 @@ app.get('/not-found', (c) => c.text('none', 404))
 app.get('/nothing', async () => {})
 app.get('/sets-error', async (c) => { c.res = c.text('none', 404) })
 app.get('/sets-answer', async (c) => { c.res = c.text('set') })
+app.use('/early/*', async (c, next) => { c.res = c.text('by middleware'); await next() })
+app.get('/early/nothing', async () => {})
+app.get('/early/header', async (c) => { c.header('x-seen', 'yes') })
+app.get('/early/replaced', async (c) => { c.res = c.text('replaced') })
 app.get('/after-next', async (c, next) => { await next(); return c.text('outer') })
 app.get('/after-next', (c) => c.text('inner'))
 app.get('/passed-on', (c, next) => next())
@@ -198,7 +203,7 @@ app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
 app.onError((error, c) => c.text('failed', 500))
 export const request = (path, init) => app.request(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/sets-error': '404', '/passed-on': 'passed on' })
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/early/replaced': 'replaced', '/after-next': 'inner' }, { '/throws': '500', '/not-found': '404', '/nothing': '404', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/sets-error': '404', '/passed-on': 'passed on' })
   }, 30_000)
 
   it('two frameworks in one file: each route gets the code for its own framework', async () => {
