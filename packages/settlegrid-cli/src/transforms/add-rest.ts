@@ -56,9 +56,13 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
         const outerNext = req.next
         req.next = passOn
         let answered = false // by the handler: headers alone don't count, nor what middleware sent before
-        const watch = (send/*: any*/) => (...args/*: any[]*/) => { answered = true; return send.apply(res, args) }
+        const watch = (send/*: any*/) => (...args/*: any[]*/) => {
+          const [isOpen, sent] = [!res.writableEnded, send.apply(res, args)]
+          answered = answered || isOpen
+          return sent
+        }
         Object.assign(res, { write: watch(res.write), end: watch(res.end) })
-        res.on('finish', () => settle(answered)).on('close', () => settle(answered))
+        for (const event of ['finish', 'close']) res.on(event, () => queueMicrotask(() => settle(answered)))
         new Promise((done) => done(handler(req, res, passOn))).catch((error) => passOn(error || new Error('Rejected promise')))
       }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
     } catch (error) {
@@ -76,14 +80,17 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
         started = true
         const failed = () => skip(notServed)
         // The call is over when the response is: Fastify can still fail to send what the handler returns.
-        const { raw } = reply
+        const { raw, send, callNotFound } = reply
         const settle = () => (answered && raw.statusCode < 400 ? charge() : failed())
-        raw.on('finish', settle).on('close', settle)
+        for (const event of ['finish', 'close']) raw.on(event, () => queueMicrotask(settle))
         let answered = false // headers alone don't count
-        const watch = (write/*: any*/) => (...args/*: any[]*/) => { answered = true; return write.apply(raw, args) }
+        const watch = (write/*: any*/) => (...args/*: any[]*/) => {
+          const [isOpen, sent] = [!raw.writableEnded, write.apply(raw, args)]
+          answered = answered || isOpen
+          return sent
+        }
         Object.assign(raw, { write: watch(raw.write), end: watch(raw.end) })
         // The app's own error handler can answer a failed call without an error status.
-        const { send, callNotFound } = reply
         let sending = false
         let value/*: any*/
         reply.send = (...args/*: any[]*/) => {
@@ -120,16 +127,15 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
     let response/*: any*/
     try {
       return await sg.wrap(async () => {
-        const early = c.finalized && c.res.body // set by middleware
+        const early = c.finalized // middleware already set an answer: Hono drops what the handler returns
         let passedOn = false
         response = await handler(c, () => {
           passedOn = true
           return next()
         })
         // An error, or the request was left to another route: don't charge.
-        // Hono drops what the handler returns if middleware set an answer before.
-        const answer = (early === false && response) || (c.finalized && c.res.body !== early && c.res)
-        if (passedOn || !(answer?.status < 400)) throw notServed
+        const status = Math.max(response?.status ?? 0, c.finalized ? c.res.status : 0)
+        if (early || passedOn || !status || status >= 400) throw notServed
         return response
       }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
     } catch (error) {
@@ -252,10 +258,9 @@ function billRoutes(j: JSCodeshift, root: Collection, ctx: CodemodContext): Bill
       return
     }
 
-    routes.push({
-      framework: router,
-      bill: (helper) => (args[args.length - 1] = buildBilledCall(j, handler, `${verb}:${literalPath ?? '/'}`, helper)),
-    })
+    const methodKey = `${verb}:${literalPath ?? '/'}`
+
+    routes.push({ framework: router, bill: (helper) => (args[args.length - 1] = buildBilledCall(j, handler, methodKey, helper)) })
   })
 
   if (notConverted.length > 0) {
@@ -263,8 +268,7 @@ function billRoutes(j: JSCodeshift, root: Collection, ctx: CodemodContext): Bill
   }
 
   const used = [...new Set(routes.map((route) => route.framework))]
-  const nameFor = (framework: string) =>
-    used.length === 1 ? 'billed' : `billed${framework[0].toUpperCase()}${framework.slice(1)}`
+  const nameFor = (framework: string) => used.length === 1 ? 'billed' : `billed${framework[0].toUpperCase()}${framework.slice(1)}`
   for (const { framework, bill } of routes) bill(nameFor(framework))
   return used.map((framework) => ({
     name: nameFor(framework),

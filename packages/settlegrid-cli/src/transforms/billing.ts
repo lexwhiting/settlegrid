@@ -103,10 +103,9 @@ function helperSource(filename: string, { name, comment, params, setup = '', bod
     ? `${name}<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H`
     : `${name}(handler, options)`
   const [open, close] = typescript ? ['(', ') as H'] : ['', '']
-  const start = params[0] === 'this' ? `async function (${list}) {` : `async (${list}) => {`
   return `// ${comment}
 function ${signature} {
-${setup}  return ${open}${start}
+${setup}  return ${open}${params[0] === 'this' ? `async function (${list})` : `async (${list}) =>`} {
 ${code}
   }${close}
 }`
