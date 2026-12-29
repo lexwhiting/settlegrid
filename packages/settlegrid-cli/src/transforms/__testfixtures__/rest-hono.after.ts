@@ -21,12 +21,12 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
         const early = c.finalized // middleware already set an answer: Hono drops what the handler returns
         let passedOn = false
         response = await handler(c, () => {
-          passedOn = true
+          passedOn = !c.finalized // it can set its answer first
           return next()
         })
         // An error, or the request was left to another route: don't charge.
         const status = Math.max(response?.status ?? 0, c.finalized ? c.res.status : 0)
-        if (early || passedOn || !status || status >= 400) throw notServed
+        if (early || passedOn || c.error || !status || status >= 400) throw notServed
         return response
       }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
     } catch (error) {
