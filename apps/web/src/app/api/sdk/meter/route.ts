@@ -16,6 +16,7 @@ import { suspiciousActivityEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
 import { publishedCallPriceCents } from '../general-credit'
 import { countInPeriod, leftInPeriodCents } from '../spending-limit'
+import { forgetCheckedKey, isCheckedKey } from '../checked-key'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -56,12 +57,12 @@ export const POST = withCors(async function POST(request: NextRequest) {
     const ip = getClientIp(request.headers)
 
     // One address can stand for a whole server, or several. The calls it reports have been
-    // answered already, so a charge with a valid key is not refused for this limit.
+    // answered already, so a charge with a key that passed the key check is not refused for this limit.
     const { success: withinIpLimit } = await checkRateLimit(sdkLimiter, `sdk-meter:${ip}`)
     const tooMany = () => errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
     const refuse = (...reason: [string, number, string]) => (withinIpLimit ? errorResponse(...reason) : tooMany())
     const rawKey = request.headers.get('x-api-key')
-    if (!withinIpLimit && !rawKey) return tooMany()
+    if (!withinIpLimit && !(await isCheckedKey(rawKey))) return tooMany()
 
     const body = await parseBody(request, meterSchema)
 
@@ -82,6 +83,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
       .where(inArray(apiKeys.keyHash, apiKeyHashCandidates(rawKey, 'live')))
       .limit(1)
     if (!keyRow || keyRow.status !== 'active') {
+      if (!withinIpLimit) await forgetCheckedKey(rawKey)
       return refuse('Invalid API key.', 401, 'INVALID_API_KEY')
     }
     // Single generic 403 on any identity mismatch — does NOT leak which field was wrong.

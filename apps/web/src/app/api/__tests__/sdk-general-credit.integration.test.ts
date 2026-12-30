@@ -564,6 +564,7 @@ describe('SDK charges above a rate limit', () => {
     vi.mocked(checkRateLimit).mockResolvedValue(ALLOWED)
     vi.mocked(checkTieredRateLimit).mockReset().mockResolvedValue(ALLOWED)
   })
+  const checkKey = () => validateKey(request('/api/sdk/validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
   /** A plan limit of two calls. Like the real one, a refused request isn't counted. */
   const limitToTwoCalls = () => {
     const counts = new Map<string, number>()
@@ -592,7 +593,7 @@ describe('SDK charges above a rate limit', () => {
     await setup({ tool: 100 })
     limitToTwoCalls()
     for (let i = 0; i < 5; i++) expect((await charge(5, extra)).status).toBe(status)
-    const check = await validateKey(request('/api/sdk/validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
+    const check = await checkKey()
     expect(check.status).toBe(200)
   })
 
@@ -603,7 +604,7 @@ describe('SDK charges above a rate limit', () => {
     vi.mocked(detectFraud).mockResolvedValueOnce(high).mockResolvedValueOnce(high)
     await charge(5)
     await charge(5)
-    const check = await validateKey(request('/api/sdk/validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
+    const check = await checkKey()
     expect([check.status, (await check.json()).code]).toEqual([429, 'RATE_LIMIT_EXCEEDED'])
   })
 
@@ -612,6 +613,7 @@ describe('SDK charges above a rate limit', () => {
     ['/sdk/meter-with-metadata', meterWithMetadata],
   ])("%s: an address over its limit is charged with a valid key, and refused without one", async (_name, route) => {
     await setup({ tool: 100 })
+    await checkKey()
     vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
     expect((await charge(5, {}, route)).status).toBe(200)
     const after = { tool: 95, general: 0, developer: 5, revenue: 5, calls: 1 }
@@ -625,9 +627,44 @@ describe('SDK charges above a rate limit', () => {
     expect(await money()).toEqual(after)
   })
 
+  it.each([
+    ['/sdk/meter', meter],
+    ['/sdk/meter-with-metadata', meterWithMetadata],
+  ])('%s: above the address limit, keys that did not pass the key check reach neither the body nor the database', async (_name, route) => {
+    await setup({ tool: 100 })
+    const attempt = async (key: string) => {
+      const sent = request('/api/sdk/meter', { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents: 5 })
+      sent.headers.set('x-api-key', key)
+      const { status } = await route(sent)
+      return [status, sent.bodyUsed]
+    }
+    const query = vi.spyOn(PGlite.prototype, 'query')
+    const queries = async (keys: string[], expected: [number, boolean]) => {
+      query.mockClear()
+      for (const key of keys) expect(await attempt(key)).toEqual(expected)
+      return query.mock.calls.length
+    }
+    const invented = Array.from({ length: 50 }, (_, i) => `sg_live_an_invented_key_${i}`)
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
+    expect(await queries([...invented, 'short', KEY], [429, false])).toBe(0) // the valid key was not checked yet
+
+    vi.mocked(checkRateLimit).mockResolvedValue(ALLOWED)
+    for (const apiKey of invented) await validateKey(request('/api/sdk/validate-key', { apiKey, toolSlug: 'my-tool' }))
+    await checkKey()
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
+    expect(await queries(invented, [429, false])).toBe(0)
+
+    await pg.exec("UPDATE api_keys SET status = 'revoked'")
+    expect(await queries([KEY], [429, true])).toBe(1)
+    expect(await queries(Array(20).fill(KEY), [429, false])).toBe(0)
+    query.mockRestore()
+    expect(await money()).toMatchObject({ tool: 100, developer: 0, calls: 0 })
+  })
+
   it('refuses what moves no money: free calls and test calls above a limit, and requests without a key', async () => {
     await setup({ tool: 100 })
     const before = await money()
+    await checkKey()
     const over = async (call: Promise<Response>) => expect((await call).status).toBe(429)
     vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
     for (const route of [meter, meterWithMetadata]) {
