@@ -14,7 +14,7 @@ import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { suspiciousActivityEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
-import { finishAfterReply } from '@/lib/after-reply'
+import { finishAfterReply, waitASecond } from '@/lib/after-reply'
 import { publishedCallPriceCents } from '../general-credit'
 import { countInPeriod, leftInPeriodCents } from '../spending-limit'
 import { admitCheckedKey, forgetCheckedKey, givePlaceBack } from '../checked-key'
@@ -394,8 +394,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     // The call was answered before this request, so it is charged above the limit too. It is
     // counted once it is charged: refused charges and repeats must not use up the limit.
     const counting = charge.isRepeat ? isWithinPlan({ count: false }) : isWithinPlan()
-    finishAfterReply('sdk.count_call', counting)
-    const isLimitReached = !(await Promise.race([counting, new Promise((done) => setTimeout(done, 1000, true))]))
+    const isLimitReached = !(await waitASecond('sdk.count_call', counting, true))
 
     // Nothing reads the balance and limit saved in Redis any more. Clear them, so an
     // earlier version (mid-deploy, or restored) starts again from the stored values.

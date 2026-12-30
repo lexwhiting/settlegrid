@@ -18,14 +18,13 @@ import { NextRequest } from 'next/server'
 const holder = vi.hoisted(() => ({ db: null as unknown }))
 const redis = vi.hoisted(() => ({
   store: new Map<string, unknown>(),
-  now: 0, // seconds; only the windows of places end
+  now: 0, // seconds; only the minutes of places end
+  sendsTwice: false, // the client sends a command again if the answer to it is lost
   afterCommand: undefined as undefined | ((command: string) => unknown),
 }))
-// The scripts of checked-key.ts. The stand-in below does what they do on a real Redis server, and runs no other.
+// The script of checked-key.ts. The stand-in below does what it does on a real Redis server, and runs no other.
 const TAKE_PLACE =
-  "local window = redis.call('hget', KEYS[1], 'window') if not window then window = ARGV[1] redis.call('hset', KEYS[1], 'window', window, 'taken', 0) redis.call('expire', KEYS[1], 60) end if tonumber(redis.call('hget', KEYS[1], 'taken')) >= tonumber(ARGV[2]) then return false end redis.call('hincrby', KEYS[1], 'taken', 1) return window"
-const GIVE_PLACE_BACK =
-  "if redis.call('hget', KEYS[1], 'window') == ARGV[1] then redis.call('hincrby', KEYS[1], 'taken', -1) end return 1"
+  "if redis.call('sismember', KEYS[1], ARGV[1]) == 1 then return 1 end if redis.call('scard', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end redis.call('sadd', KEYS[1], ARGV[1]) if redis.call('scard', KEYS[1]) == 1 then redis.call('expire', KEYS[1], 60) end return 1"
 
 vi.mock('@/lib/db', () => ({ get db() { return holder.db } }))
 vi.mock('@/lib/redis', () => {
@@ -34,29 +33,46 @@ vi.mock('@/lib/redis', () => {
     redis.store.set(key, next)
     return next
   }
+  const openPlaces = (key: string) => {
+    const places = redis.store.get(key) as { ids: Set<string>; ends: number } | undefined
+    return places && places.ends > redis.now ? places : undefined
+  }
   const client = {
     exists: async (key: string) => (redis.store.has(key) ? 1 : 0),
     get: async (key: string) => redis.store.get(key) ?? null,
-    set: async (key: string, value: unknown) => void redis.store.set(key, value),
+    set: async (key: string, value: unknown) => {
+      redis.store.set(key, value)
+      await redis.afterCommand?.('set')
+    },
     incrby: async (key: string, by: number) => add(key, by),
     decrby: async (key: string, by: number) => add(key, -by),
     del: async (key: string) => {
       redis.store.delete(key)
       await redis.afterCommand?.('del')
     },
-    eval: async (script: string, [key]: string[], [window, limit]: [string, number]) => {
-      if (script !== TAKE_PLACE && script !== GIVE_PLACE_BACK) throw new Error('unknown script')
-      let places = redis.store.get(key) as { window: string; taken: number; ends: number } | undefined
-      if (places && places.ends <= redis.now) places = undefined
-      let result: unknown = 1
-      if (script === GIVE_PLACE_BACK) {
-        if (places?.window === window) places.taken--
-      } else {
-        if (!places) redis.store.set(key, (places = { window, taken: 0, ends: redis.now + 60 }))
-        result = places.taken < limit ? (places.taken++, places.window) : null
+    eval: async (script: string, [key]: string[], [id, limit]: [string, number]) => {
+      if (script !== TAKE_PLACE) throw new Error('unknown script')
+      const run = () => {
+        const places = openPlaces(key) ?? { ids: new Set<string>(), ends: redis.now + 60 }
+        if (!places.ids.has(id) && places.ids.size >= limit) return 0
+        redis.store.set(key, places)
+        places.ids.add(id)
+        return 1
       }
+      if (redis.sendsTwice) run()
+      const result = run()
       await redis.afterCommand?.(script)
       return result
+    },
+    srem: async (key: string, id: string) => {
+      const run = () => {
+        const places = openPlaces(key)
+        places?.ids.delete(id)
+        if (places?.ids.size === 0) redis.store.delete(key) // Redis keeps no empty set
+      }
+      if (redis.sendsTwice) run()
+      run()
+      await redis.afterCommand?.('srem')
     },
   }
   return { getRedis: () => client, tryRedis: async (fn: () => Promise<unknown>) => fn() }
@@ -173,6 +189,7 @@ async function setup(opts: { tool?: number | null; general?: number; pricing?: u
   const { tool = null, general = 0, pricing = PRICE, limit = null } = opts
   redis.store.clear()
   redis.afterCommand = undefined
+  redis.sendsTwice = false
   await pg.exec('TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations, referrals')
   await pg.exec(`
     INSERT INTO developers (id) VALUES ('${DEV}');
@@ -742,6 +759,13 @@ describe('SDK charges above a rate limit', () => {
     expect(await money()).toMatchObject({ tool: 65, developer: 35, calls: 7 })
   }, 20_000)
 
+  /** Takes every place that is left, and returns how many there were. */
+  const takeAll = async () => {
+    let taken = 0
+    while (taken < 1100 && (await admitCheckedKey(KEY, '203.0.113.9'))) taken++
+    return taken
+  }
+
   it.each([
     ['/sdk/meter', meter],
     ['/sdk/meter-with-metadata', meterWithMetadata],
@@ -749,11 +773,6 @@ describe('SDK charges above a rate limit', () => {
     await setup({ tool: 1000 })
     await checkKey()
     vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
-    const takeAll = async () => {
-      let taken = 0
-      while (taken < 1100 && (await admitCheckedKey(KEY, '203.0.113.9'))) taken++
-      return taken
-    }
     /** Ends the minute after the next command, when `then` runs before the request goes on. */
     const endMinute = (then?: () => unknown) => {
       redis.afterCommand = async () => {
@@ -777,6 +796,32 @@ describe('SDK charges above a rate limit', () => {
     endMinute()
     expect((await charge(5, {}, route)).status).toBe(200) // nobody has opened the next one
     expect(await takeAll()).toBe(1000)
+  }, 20_000)
+
+  it.each([
+    ['/sdk/meter', meter],
+    ['/sdk/meter-with-metadata', meterWithMetadata],
+  ])('%s: a place is taken once and given back once, also if the Redis client sends each command twice', async (_name, route) => {
+    await setup({ tool: 100 })
+    await checkKey()
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
+    redis.sendsTwice = true
+    for (let i = 0; i < 999; i++) await admitCheckedKey(KEY, '203.0.113.9')
+    for (let i = 0; i < 3; i++) expect((await charge(5, {}, route)).status).toBe(200) // each takes the last place and gives it back
+    expect(await takeAll()).toBe(1)
+    expect((await charge(5, {}, route)).status).toBe(429)
+    expect(await money()).toMatchObject({ tool: 85, developer: 15, calls: 3 })
+  }, 20_000)
+
+  it.each([
+    ['a valid key', 200, ALLOWED],
+    ['a buyer above the plan limit', 429, REFUSED],
+  ])('/sdk/validate-key: %s gets its %i also if Redis never confirms the record of the key', async (_name, status, limit) => {
+    await setup({ tool: 100 })
+    vi.mocked(checkTieredRateLimit).mockResolvedValue(limit)
+    redis.afterCommand = () => new Promise(() => {})
+    const reply = await Promise.race([checkKey(), new Promise<undefined>((done) => setTimeout(done, 3_000))])
+    expect(reply?.status).toBe(status)
   }, 20_000)
 
   it.each([
