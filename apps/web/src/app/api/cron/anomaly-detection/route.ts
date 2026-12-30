@@ -8,6 +8,7 @@ import { verifyCronAuth } from '@/lib/cron-auth'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { hasFeature } from '@/lib/tier-config'
 import { storeWaitingFlags } from '@/lib/fraud-flags'
+import { waitASecond } from '@/lib/after-reply'
 import { notifyDeveloper } from '@/lib/notifications'
 import { baseEmailTemplate } from '@/lib/email'
 
@@ -56,7 +57,7 @@ export async function GET(request: NextRequest) {
     }
 
     // Calls that the fraud check flagged, but whose flag could not be stored at the time
-    const flagsStored = await storeWaitingFlags()
+    const flagsStored = await waitASecond('cron.anomaly.store_fraud_flags', storeWaitingFlags(), 0)
     if (flagsStored > 0) logger.info('cron.anomaly.fraud_flags_stored', { flagsStored })
 
     // ── Get all active tools ─────────────────────────────────────────────

@@ -11,20 +11,21 @@ import { getRedis, tryRedis } from './redis'
 const WAITING = 'fraud:flags-to-store'
 const PER_RUN = 1000
 
-async function store(ids: string[]): Promise<boolean> {
+async function store(ids: string[], added: Promise<unknown> = Promise.resolve()): Promise<boolean> {
   try {
     await db.update(invocations).set({ isFlagged: true }).where(inArray(invocations.id, ids))
   } catch (err) {
     logger.error('fraud.flag_not_stored', { invocationIds: ids.slice(0, 20), count: ids.length }, err)
     return false
   }
+  await added // or it could come after the removal
   await tryRedis(() => getRedis().srem(WAITING, ...ids))
   return true
 }
 
 export async function flagCharge(invocationId: string): Promise<void> {
-  await tryRedis(() => getRedis().sadd(WAITING, invocationId))
-  await store([invocationId])
+  // At the same time: a Redis that gives no answer must not keep the flag from the database.
+  await store([invocationId], tryRedis(() => getRedis().sadd(WAITING, invocationId)))
 }
 
 /** For a repeat of a charge: whether its flag was still waiting. If so, this stores it. */

@@ -351,10 +351,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
         method: body.method,
       })
 
-      if (fraudResult.flagged) {
-        charge.isFlagged = true
-        await flagCharge(charge.id)
-      }
+      if (fraudResult.flagged) charge.isFlagged = true
+      const flagging = fraudResult.flagged ? flagCharge(charge.id) : undefined
 
       // If risk score > 95, refuse the buyer's next key checks, before the tool runs
       const isSuspicious = fraudResult.riskScore > 95
@@ -403,6 +401,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
           })
         finishAfterReply('sdk.fraud_warning', warning)
       }
+      await flagging
       return isSuspicious
     }
     // A repeat gets the same answer without raising the score: the caller may have missed the first one.

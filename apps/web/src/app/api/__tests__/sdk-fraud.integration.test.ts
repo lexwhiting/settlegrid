@@ -10,7 +10,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
 
-const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, sendsTwice: false, entries: new Map<string, { value: unknown; until: number }>() }))
+const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, silentCommand: '', sendsTwice: false, entries: new Map<string, { value: unknown; until: number }>() }))
 
 vi.mock('@/lib/db', () => ({ get db() { return holder.db } }))
 vi.mock('@/lib/redis', () => {
@@ -60,7 +60,7 @@ vi.mock('@/lib/redis', () => {
       Object.entries(commands).map(([name, run]) => [
         name,
         async (...args: unknown[]) => {
-          if (holder.isStoreSilent) await new Promise(() => {})
+          if (holder.isStoreSilent || holder.silentCommand === name) await new Promise(() => {})
           if (holder.isStoreDown) throw new Error('store down')
           if (holder.sendsTwice) (run as Command)(...args) // the client does this if the answer is lost
           return (run as Command)(...args)
@@ -135,6 +135,7 @@ beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: START })
   holder.entries.clear()
   holder.isStoreDown = holder.isStoreSilent = holder.sendsTwice = false
+  holder.silentCommand = ''
   vi.mocked(sendNotificationEmail).mockClear()
   await pg.exec(`
     TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
@@ -262,6 +263,23 @@ describe('the fraud check on the SDK path', () => {
     expect((await recover()).status).toBe(200)
     expect(await books()).toEqual({ buyer: 10000 - 51 * 5, developer: 51 * 5, calls: 51, flagged: 1 })
     expect(holder.entries.get('fraud:flags-to-store')?.value).toEqual(new Set())
+  })
+
+  it.each(['sadd', 'srem'])('stores the flag and refuses the key check also if its store gives no answer to %s', async (command) => {
+    await calls(100, 0.5) // the next one scores above 95
+    expect((await checkKey()).status).toBe(200)
+    holder.silentCommand = command
+    expect((await charge()).status).toBe(200)
+    expect(await books()).toMatchObject({ calls: 101, flagged: 51 })
+    expect((await checkKey()).status).toBe(429)
+  })
+
+  it('lets the scheduled job do its other work if the store gives no answer', async () => {
+    holder.silentCommand = 'srandmember'
+    const job = detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
+    const reply = await Promise.race([job, new Promise<undefined>((done) => setTimeout(done, 3_000))])
+    expect(reply?.status).toBe(200)
+    expect(await reply?.json()).toMatchObject({ toolsChecked: 0 })
   })
 
   it('tells the caller again, when a charge is repeated, that the key checks are refused', async () => {
