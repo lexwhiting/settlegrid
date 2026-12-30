@@ -362,8 +362,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
       }
       return isSuspicious
     }
-    // A repeat gets the same answer without raising the score: the caller may have missed the first one.
-    // If there is no answer in time, the caller checks the key again, which costs it one request.
+    // A repeat is told of a refusal without raising the score: the caller may have missed the first answer.
+    // If there is no result in time, the caller has to check the key again before its next call.
     const scoring = waitASecond('sdk.fraud_check', charge.isRepeat ? areKeyChecksRefused(consumerId) : scoreCall(), true)
     const [isWithinLimit, isSuspicious] = await Promise.all([counting, scoring])
 

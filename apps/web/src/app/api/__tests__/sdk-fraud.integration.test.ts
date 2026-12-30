@@ -163,6 +163,8 @@ const post = (path: string, body: unknown) =>
 const checkKey = () => validateKey(post('validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
 const charge = (extra = {}) =>
   meter(post('meter', { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents: 5, ...extra }))
+/** What `work` gives, or nothing after three seconds. */
+const inTime = <T>(work: Promise<T>) => Promise.race([work, new Promise<undefined>((done) => setTimeout(done, 3_000))])
 /** `count` charges, one every `seconds`. Gives the number of answers with each status, and the last answer. */
 async function calls(count: number, seconds: number) {
   const statuses: Record<number, number> = {}
@@ -253,12 +255,12 @@ describe('the fraud check on the SDK path', () => {
   const theCall = { idempotencyKey: 'the-same-call-0001', costCents: 5000 }
   const runJob = () => detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
   const twoMinutesPass = () => pg.exec(`UPDATE invocations SET created_at = created_at - interval '2 minutes'`)
-  const openChecks = async () => (await pg.query(`SELECT count(*)::int AS n FROM invocations WHERE metadata -> 'fraudCheck' IS NOT NULL`)).rows
+  const openChecks = async () => (await pg.query(`SELECT count(*)::int AS n FROM invocations WHERE metadata -> 'settlegridFraudCheck' IS NOT NULL`)).rows
 
   /** The charge is stored, and nothing after it: as if the server stopped there. */
   async function chargeAndStop(extra = {}) {
     holder.isStoreSilent = true
-    expect((await charge(extra)).status).toBe(200)
+    expect((await inTime(charge(extra)))?.status).toBe(200)
     holder.isStoreSilent = false
   }
   async function chargeWithoutStoringTheResult(extra = {}) {
@@ -304,6 +306,34 @@ describe('the fraud check on the SDK path', () => {
     expect(emails()).toBe(0)
   })
 
+  it.each([
+    ["the buyer's paid calls just before", 1, {}],
+    ['calls through the proxy', 0, { metadata: '{"proxy":true}' }],
+    ['free calls', 0, { cost: 0 }],
+    ['test calls', 0, { test: true }],
+    ["another buyer's calls", 0, { buyer: id(7) }],
+    ['later calls', 0, { ago: '71 hours' }],
+  ])('a late check of a high charge with a key that was new then: %s flag it %i times', async (_name, flagged, other) => {
+    const add = (count: number, { metadata = '{}', cost = 5, test = false, buyer = BUYER, ago = '72 hours 1 second' }) =>
+      pg.exec(`
+        INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents, is_test, metadata, created_at)
+        SELECT '${TOOL}', '${buyer}', '${KEY_ID}', 'search', ${cost}, ${test}, '${metadata}', now() - interval '${ago}' FROM generate_series(1, ${count})`)
+    await pg.exec(`UPDATE api_keys SET created_at = now() - interval '73 hours'`)
+    await add(45, other)
+    await add(1, { cost: 2000, ago: '72 hours', metadata: '{"settlegridFraudCheck":{"keyLastUsedAt":null}}' })
+    await runJob()
+    expect(await openChecks()).toEqual([{ n: 0 }])
+    expect(await books()).toMatchObject({ calls: 46, flagged })
+    expect([...holder.entries.keys()]).toEqual([]) // counted nothing
+  })
+
+  it('does its other work also if the open checks cannot be read', async () => {
+    await pg.exec('ALTER TABLE invocations RENAME COLUMN metadata TO hidden')
+    const reply = await runJob()
+    await pg.exec('ALTER TABLE invocations RENAME COLUMN hidden TO metadata')
+    expect(reply.status).toBe(200)
+  })
+
   it('tells the caller that the key checks are refused also while the result cannot be stored, and again for a repeat', async () => {
     await calls(100, 0.5) // the next one scores above 95
     holder.isResultStuck = true
@@ -314,7 +344,7 @@ describe('the fraud check on the SDK path', () => {
 
   it('tells the caller to check the key again if the fraud check has no result in time', async () => {
     holder.isStoreSilent = true
-    for (let i = 0; i < 2; i++) expect(await (await charge(theCall)).json()).toMatchObject({ success: true, rateLimited: true })
+    for (let i = 0; i < 2; i++) expect(await (await inTime(charge(theCall)))?.json()).toMatchObject({ success: true, rateLimited: true })
     expect(await books()).toMatchObject({ calls: 1 })
   })
 
@@ -322,7 +352,7 @@ describe('the fraud check on the SDK path', () => {
     await chargeAndStop()
     await twoMinutesPass()
     holder.silentCommand = 'get'
-    const reply = await Promise.race([runJob(), new Promise<undefined>((done) => setTimeout(done, 3_000))])
+    const reply = await inTime(runJob())
     expect(reply?.status).toBe(200)
     expect(await reply?.json()).toMatchObject({ toolsChecked: 1 })
   })
@@ -349,7 +379,7 @@ describe('the fraud check on the SDK path', () => {
 
   it('answers a charge while its store gives no answer, so the caller has no reason to send it again', async () => {
     holder.isStoreSilent = true
-    const reply = await Promise.race([charge(), new Promise<undefined>((done) => setTimeout(done, 3_000))])
+    const reply = await inTime(charge())
     expect(await books()).toEqual({ buyer: 9995, developer: 5, calls: 1, flagged: 0 })
     expect(reply?.status).toBe(200)
   }, 20_000)

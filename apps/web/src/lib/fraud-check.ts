@@ -9,12 +9,12 @@ import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
 
 /**
- * A call on the SDK path is checked for fraud after it is charged. The charge stores `fraudCheck` with the call, in
- * the same transaction, and storing the result removes it. So if the server stops in between, or the result can't be
+ * A call on the SDK path is checked for fraud after it is charged. The charge stores `settlegridFraudCheck` with the
+ * call, in the same transaction, and storing the result removes it. So if the server stops in between, or the result can't be
  * stored, the call still says that its check is open, and the anomaly detection job does it. Nothing here moves money.
  */
-export const openFraudCheck = (keyLastUsedAt: Date | null | undefined) => ({ fraudCheck: { keyLastUsedAt: keyLastUsedAt ?? null } })
-const isOpen = sql`${invocations.metadata} -> 'fraudCheck' IS NOT NULL`
+export const openFraudCheck = (keyLastUsedAt: Date | null | undefined) => ({ settlegridFraudCheck: { keyLastUsedAt: keyLastUsedAt ?? null } })
+const isOpen = sql`${invocations.metadata} -> 'settlegridFraudCheck' IS NOT NULL`
 const PER_RUN = 500
 
 interface Call {
@@ -33,7 +33,7 @@ export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons 
   }
   await db
     .update(invocations)
-    .set({ metadata: sql`${invocations.metadata} - 'fraudCheck'`, ...(flagged ? { isFlagged: true } : {}) })
+    .set({ metadata: sql`${invocations.metadata} - 'settlegridFraudCheck'`, ...(flagged ? { isFlagged: true } : {}) })
     .where(and(eq(invocations.id, call.id), isOpen))
 }
 
@@ -60,7 +60,7 @@ export async function doOpenFraudChecks(): Promise<number> {
       costCents: invocations.costCents,
       createdAt: invocations.createdAt,
       keyCreatedAt: apiKeys.createdAt,
-      keyLastUsedAt: sql<string | null>`${invocations.metadata} -> 'fraudCheck' ->> 'keyLastUsedAt'`,
+      keyLastUsedAt: sql<string | null>`${invocations.metadata} -> 'settlegridFraudCheck' ->> 'keyLastUsedAt'`,
     })
     .from(invocations)
     .innerJoin(tools, eq(tools.id, invocations.toolId))
@@ -82,7 +82,10 @@ export async function doOpenFraudChecks(): Promise<number> {
   return done
 }
 
-/** What the counters in Redis said, or would have said, when the call was made: from the buyer's stored paid calls. */
+/**
+ * The buyer's paid calls in the minute, the hour and the day up to this one, without those through the proxy, which has
+ * its own counters. A window of the counters in Redis starts with its first call, so they can say less than this.
+ */
 async function usageUpTo(id: string): Promise<Omit<PastUsage, 'at'>> {
   const prior = alias(invocations, 'prior')
   const within = (time: string) => sql`${prior.createdAt} > ${invocations.createdAt} - ${sql.raw(`interval '${time}'`)}`
@@ -103,6 +106,7 @@ async function usageUpTo(id: string): Promise<Omit<PastUsage, 'at'>> {
       within('24 hours'),
       sql`${prior.costCents} > 0`,
       eq(prior.isTest, false),
+      sql`${prior.metadata} ->> 'proxy' IS DISTINCT FROM 'true'`,
     ))
     .where(eq(invocations.id, id))
   return usage

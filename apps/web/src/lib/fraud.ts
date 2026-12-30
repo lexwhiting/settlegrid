@@ -31,7 +31,7 @@ export interface PastUsage {
   callsPerHour: number
   centsPerHour: number
   isDuplicate: boolean
-  /** Of the last 20 calls to the tool, the latest first */
+  /** Of the last 20 calls to the tool within 24 hours, the latest first */
   amounts: number[]
 }
 
