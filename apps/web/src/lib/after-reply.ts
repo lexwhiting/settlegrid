@@ -14,3 +14,9 @@ export function finishAfterReply(what: string, work: Promise<unknown>): void {
     /* not in a request scope (tests, scripts): the work still runs */
   }
 }
+
+/** Waits at most a second for work that must not hold up the reply. After that it gives `otherwise`, and the work goes on. */
+export function waitASecond<T>(what: string, work: Promise<T>, otherwise: T): Promise<T> {
+  finishAfterReply(what, work)
+  return Promise.race([work, new Promise<T>((done) => setTimeout(done, 1000, otherwise))])
+}

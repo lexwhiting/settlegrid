@@ -14,8 +14,10 @@ import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { suspiciousActivityEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
+import { finishAfterReply, waitASecond } from '@/lib/after-reply'
 import { publishedCallPriceCents } from '../general-credit'
 import { countInPeriod, leftInPeriodCents } from '../spending-limit'
+import { admitCheckedKey, forgetCheckedKey, givePlaceBack } from '../checked-key'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -55,21 +57,22 @@ export const POST = withCors(async function POST(request: NextRequest) {
   try {
     const ip = getClientIp(request.headers)
 
-    // ── Tiered rate limiting: look up developer tier for the tool ────────────
-    // First try flat rate limit as a fast guard
-    const rateLimit = await checkRateLimit(sdkLimiter, `sdk-meter:${ip}`)
-    if (!rateLimit.success) {
-      return errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
-    }
+    // One address can stand for a whole server, or several. The calls it reports have been
+    // answered already, so a charge with a key that passed the key check is not refused for this limit.
+    const { success: withinIpLimit } = await checkRateLimit(sdkLimiter, `sdk-meter:${ip}`)
+    const tooMany = () => errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
+    const refuse = (...reason: [string, number, string]) => (withinIpLimit ? errorResponse(...reason) : tooMany())
+    const rawKey = request.headers.get('x-api-key')
+    const place = withinIpLimit ? null : await admitCheckedKey(rawKey, ip)
+    if (!withinIpLimit && !place) return tooMany()
 
     const body = await parseBody(request, meterSchema)
 
     // ── Authenticate + bind: require the presented API key and verify it owns
     //    the (consumerId, toolId, keyId) the body claims, BEFORE any billing effect.
     //    Mirrors proxy/[slug] authenticateProxyRequest (hashApiKey -> active-key row). ──
-    const rawKey = request.headers.get('x-api-key')
     if (!rawKey || rawKey.length < 16) {
-      return errorResponse('API key required. Provide x-api-key header.', 401, 'API_KEY_REQUIRED')
+      return refuse('API key required. Provide x-api-key header.', 401, 'API_KEY_REQUIRED')
     }
     const [keyRow] = await db
       .select({
@@ -82,7 +85,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
       .where(inArray(apiKeys.keyHash, apiKeyHashCandidates(rawKey, 'live')))
       .limit(1)
     if (!keyRow || keyRow.status !== 'active') {
-      return errorResponse('Invalid API key.', 401, 'INVALID_API_KEY')
+      if (!withinIpLimit) await forgetCheckedKey(rawKey)
+      return refuse('Invalid API key.', 401, 'INVALID_API_KEY')
     }
     // Single generic 403 on any identity mismatch — does NOT leak which field was wrong.
     if (
@@ -90,7 +94,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
       keyRow.consumerId !== body.consumerId ||
       keyRow.toolId !== body.toolId
     ) {
-      return errorResponse('API key does not match the request.', 403, 'KEY_BINDING_MISMATCH')
+      return refuse('API key does not match the request.', 403, 'KEY_BINDING_MISMATCH')
     }
 
     // ── Look up developer tier for tiered rate limiting ─────────────────────
@@ -110,16 +114,13 @@ export const POST = withCors(async function POST(request: NextRequest) {
       return errorResponse('Tool not found.', 404, 'NOT_FOUND')
     }
 
-    // Apply tiered rate limit based on developer's plan
-    const tieredRl = await checkTieredRateLimit(
-      `sdk-meter:${body.consumerId}`,
-      toolDev.developerTier ?? 'free',
-      'sdk',
-      toolDev.developerIsFoundingMember
-    )
-    if (!tieredRl.success) {
-      return errorResponse('Too many requests for your plan tier.', 429, 'RATE_LIMIT_EXCEEDED')
+    // Counts a call towards the plan's limit, which /validate-key applies before the tool runs.
+    const isWithinPlan = async (...options: [] | [{ count: false }]) => {
+      const tier = toolDev.developerTier ?? 'free'
+      return (await checkTieredRateLimit(`sdk-meter:${body.consumerId}`, tier, 'sdk', toolDev.developerIsFoundingMember, ...options)).success
     }
+    // Nothing is lost when a call that costs nothing isn't recorded, so the limits hold for it.
+    const isFreeCallRefused = async () => !withinIpLimit || !(await isWithinPlan())
 
     // ── Test mode: skip all billing, record invocation with isTest=true ───────
     if (body.isTestKey) {
@@ -131,6 +132,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
         .limit(1)
 
       if (keyRecord?.isTestKey) {
+        if (await isFreeCallRefused()) return tooMany()
         // Record invocation but don't charge
         const [invocation] = await db
           .insert(invocations)
@@ -169,6 +171,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     // If costCents is 0, skip balance deduction but still record the invocation
     if (body.costCents === 0) {
+      if (await isFreeCallRefused()) return tooMany()
       const [invocation] = await db
         .insert(invocations)
         .values({
@@ -229,6 +232,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
         riskScore: fraudResult.riskScore,
         reasons: fraudResult.reasons,
       })
+      // The tool has answered, so this counts towards the plan's limit like a charged call.
+      await isWithinPlan()
       return errorResponse('Request blocked due to suspicious activity.', 429, 'FRAUD_DETECTED')
     }
 
@@ -323,7 +328,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
         const [first] = await tx.select().from(invocations).where(eq(invocations.id, id))
         if (first?.method !== body.method || first.costCents !== costCents) return 'KEY_REUSED' as const
         const stored = first.metadata as { remainingBalanceCents?: number } | null
-        return { id, remainingBalanceCents: stored?.remainingBalanceCents ?? 0, isFlagged: first.isFlagged }
+        return { id, remainingBalanceCents: stored?.remainingBalanceCents ?? 0, isFlagged: first.isFlagged, isRepeat: true }
       }
 
       if (held) {
@@ -370,25 +375,37 @@ export const POST = withCors(async function POST(request: NextRequest) {
           .where(and(eq(referrals.referralCode, body.referralCode), eq(referrals.status, 'active')))
       }
 
-      return { id, remainingBalanceCents, isFlagged: fraudResult.flagged }
+      return { id, remainingBalanceCents, isFlagged: fraudResult.flagged, isRepeat: false }
     }).catch((err: unknown) => {
       if (err instanceof ChargeRefused) return err.code
       throw err
     })
 
+    if (typeof charge === 'string') logger.warn('sdk.charge_refused', { toolId, consumerId, costCents, code: charge })
     if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
     if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
     if (charge === 'KEY_REUSED') {
       return errorResponse('This idempotency key was used for a different call.', 409, 'IDEMPOTENCY_KEY_REUSED')
     }
 
+    // The money has moved: whatever Redis does now must not hold up the reply, or the caller could send the charge again.
+    if (place && !charge.isRepeat) finishAfterReply('sdk.give_place_back', givePlaceBack(place))
+
+    // The call was answered before this request, so it is charged above the limit too. It is
+    // counted once it is charged: refused charges and repeats must not use up the limit.
+    const counting = charge.isRepeat ? isWithinPlan({ count: false }) : isWithinPlan()
+    const isLimitReached = !(await waitASecond('sdk.count_call', counting, true))
+
     // Nothing reads the balance and limit saved in Redis any more. Clear them, so an
     // earlier version (mid-deploy, or restored) starts again from the stored values.
-    await tryRedis(() =>
-      Promise.all([
-        invalidateBalanceCache(consumerId, toolId),
-        syncBudgetToRedis(consumerId, toolId, null, 0, null),
-      ]),
+    finishAfterReply(
+      'sdk.clear_saved_balance',
+      tryRedis(() =>
+        Promise.all([
+          invalidateBalanceCache(consumerId, toolId),
+          syncBudgetToRedis(consumerId, toolId, null, 0, null),
+        ]),
+      ),
     )
 
     // Fire-and-forget: mark tool as verified after first real invocation
@@ -400,6 +417,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
       costCents: body.costCents,
       invocationId: charge.id,
       isFlagged: charge.isFlagged || undefined,
+      // Tells the SDK to check the key again before it runs the next call.
+      ...(isLimitReached ? { rateLimited: true } : {}),
     })
   } catch (error) {
     return internalErrorResponse(error)

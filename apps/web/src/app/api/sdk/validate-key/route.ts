@@ -11,6 +11,7 @@ import { isIpBlocked, trackFailedAuth } from '@/lib/fraud'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { spendablePerCallCents } from '../general-credit'
 import { leftInPeriodCents } from '../spending-limit'
+import { rememberCheckedKey } from '../checked-key'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -102,9 +103,14 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     const tier = dev?.tier ?? 'free'
 
-    // Apply tiered rate limit
-    const tieredRl = await checkTieredRateLimit(`sdk-validate:${row.consumerId}`, tier, 'sdk', dev?.isFoundingMember)
-    if (!tieredRl.success) {
+    // Apply tiered rate limit, to key checks and to the calls that /sdk/meter counts.
+    // A buyer over the limit is refused here, before the tool runs.
+    const [checks, calls] = await Promise.all([
+      checkTieredRateLimit(`sdk-validate:${row.consumerId}`, tier, 'sdk', dev?.isFoundingMember),
+      checkTieredRateLimit(`sdk-meter:${row.consumerId}`, tier, 'sdk', dev?.isFoundingMember, { count: false }),
+      rememberCheckedKey(body.apiKey, row.consumerId),
+    ])
+    if (!checks.success || !calls.success) {
       return errorResponse('Too many requests for your plan tier.', 429, 'RATE_LIMIT_EXCEEDED')
     }
 

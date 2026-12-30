@@ -5,9 +5,12 @@ import { db } from '@/lib/db'
 import { tools, developers, consumerToolBalances, invocations, apiKeys } from '@/lib/db/schema'
 import { successResponse, errorResponse, internalErrorResponse, parseBody } from '@/lib/api'
 import { apiKeyHashCandidates } from '@/lib/crypto'
+import { finishAfterReply } from '@/lib/after-reply'
+import { logger } from '@/lib/logger'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { countInPeriod, leftInPeriodCents } from '../spending-limit'
+import { admitCheckedKey, forgetCheckedKey, givePlaceBack } from '../checked-key'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -29,19 +32,22 @@ const MAX_METADATA_BYTES = 1024
 export const POST = withCors(async function POST(request: NextRequest) {
   try {
     const ip = getClientIp(request.headers)
-    const rateLimit = await checkRateLimit(sdkLimiter, `sdk-meter-meta:${ip}`)
-    if (!rateLimit.success) {
-      return errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
-    }
+    // One address can stand for a whole server, or several. The calls it reports have been
+    // answered already, so a charge with a key that passed the key check is not refused for this limit.
+    const { success: withinIpLimit } = await checkRateLimit(sdkLimiter, `sdk-meter-meta:${ip}`)
+    const tooMany = () => errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
+    const refuse = (...reason: [string, number, string]) => (withinIpLimit ? errorResponse(...reason) : tooMany())
+    const rawKey = request.headers.get('x-api-key')
+    const place = withinIpLimit ? null : await admitCheckedKey(rawKey, ip)
+    if (!withinIpLimit && !place) return tooMany()
 
     const body = await parseBody(request, meterWithMetadataSchema)
 
     // ── Authenticate + bind: require the presented API key and verify it owns
     //    the (consumerId, toolId, keyId) the body claims, BEFORE any billing effect.
     //    Mirrors proxy/[slug] authenticateProxyRequest (hashApiKey -> active-key row). ──
-    const rawKey = request.headers.get('x-api-key')
     if (!rawKey || rawKey.length < 16) {
-      return errorResponse('API key required. Provide x-api-key header.', 401, 'API_KEY_REQUIRED')
+      return refuse('API key required. Provide x-api-key header.', 401, 'API_KEY_REQUIRED')
     }
     const [keyRow] = await db
       .select({
@@ -54,7 +60,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
       .where(inArray(apiKeys.keyHash, apiKeyHashCandidates(rawKey, 'live')))
       .limit(1)
     if (!keyRow || keyRow.status !== 'active') {
-      return errorResponse('Invalid API key.', 401, 'INVALID_API_KEY')
+      if (!withinIpLimit) await forgetCheckedKey(rawKey)
+      return refuse('Invalid API key.', 401, 'INVALID_API_KEY')
     }
     // Single generic 403 on any identity mismatch — does NOT leak which field was wrong.
     if (
@@ -62,7 +69,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
       keyRow.consumerId !== body.consumerId ||
       keyRow.toolId !== body.toolId
     ) {
-      return errorResponse('API key does not match the request.', 403, 'KEY_BINDING_MISMATCH')
+      return refuse('API key does not match the request.', 403, 'KEY_BINDING_MISMATCH')
     }
 
     // Validate metadata size if provided
@@ -79,6 +86,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     // If costCents is 0, skip balance deduction but still record the invocation
     if (body.costCents === 0) {
+      // Nothing is lost when a call that costs nothing isn't recorded, so the limit holds for it.
+      if (!withinIpLimit) return tooMany()
       const [invocation] = await db
         .insert(invocations)
         .values({
@@ -188,8 +197,11 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
       return { invocationId: invocation.id, remainingBalanceCents }
     })
+    if (typeof charge === 'string') logger.warn('sdk.charge_refused', { toolId, consumerId, costCents, code: charge })
     if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
     if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
+    // The money has moved: whatever Redis does now must not hold up the reply, or the caller could send the charge again.
+    if (place) finishAfterReply('sdk.give_place_back', givePlaceBack(place))
 
     return successResponse({
       success: true,
