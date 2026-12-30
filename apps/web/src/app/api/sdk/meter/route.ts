@@ -14,6 +14,7 @@ import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { suspiciousActivityEmail } from '@/lib/email'
 import { sendNotificationEmail } from '@/lib/notifications'
+import { finishAfterReply } from '@/lib/after-reply'
 import { publishedCallPriceCents } from '../general-credit'
 import { countInPeriod, leftInPeriodCents } from '../spending-limit'
 import { admitCheckedKey, forgetCheckedKey, givePlaceBack } from '../checked-key'
@@ -387,19 +388,25 @@ export const POST = withCors(async function POST(request: NextRequest) {
       return errorResponse('This idempotency key was used for a different call.', 409, 'IDEMPOTENCY_KEY_REUSED')
     }
 
-    if (place && !charge.isRepeat) await givePlaceBack(place)
+    // The money has moved: whatever Redis does now must not hold up the reply, or the caller could send the charge again.
+    if (place && !charge.isRepeat) finishAfterReply('sdk.give_place_back', givePlaceBack(place))
 
     // The call was answered before this request, so it is charged above the limit too. It is
     // counted once it is charged: refused charges and repeats must not use up the limit.
-    const isLimitReached = !(await (charge.isRepeat ? isWithinPlan({ count: false }) : isWithinPlan()))
+    const counting = charge.isRepeat ? isWithinPlan({ count: false }) : isWithinPlan()
+    finishAfterReply('sdk.count_call', counting)
+    const isLimitReached = !(await Promise.race([counting, new Promise((done) => setTimeout(done, 1000, true))]))
 
     // Nothing reads the balance and limit saved in Redis any more. Clear them, so an
     // earlier version (mid-deploy, or restored) starts again from the stored values.
-    await tryRedis(() =>
-      Promise.all([
-        invalidateBalanceCache(consumerId, toolId),
-        syncBudgetToRedis(consumerId, toolId, null, 0, null),
-      ]),
+    finishAfterReply(
+      'sdk.clear_saved_balance',
+      tryRedis(() =>
+        Promise.all([
+          invalidateBalanceCache(consumerId, toolId),
+          syncBudgetToRedis(consumerId, toolId, null, 0, null),
+        ]),
+      ),
     )
 
     // Fire-and-forget: mark tool as verified after first real invocation

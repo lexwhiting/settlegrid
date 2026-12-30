@@ -5,6 +5,7 @@ import { db } from '@/lib/db'
 import { tools, developers, consumerToolBalances, invocations, apiKeys } from '@/lib/db/schema'
 import { successResponse, errorResponse, internalErrorResponse, parseBody } from '@/lib/api'
 import { apiKeyHashCandidates } from '@/lib/crypto'
+import { finishAfterReply } from '@/lib/after-reply'
 import { logger } from '@/lib/logger'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
@@ -199,7 +200,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
     if (typeof charge === 'string') logger.warn('sdk.charge_refused', { toolId, consumerId, costCents, code: charge })
     if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
     if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
-    if (place) await givePlaceBack(place)
+    // The money has moved: whatever Redis does now must not hold up the reply, or the caller could send the charge again.
+    if (place) finishAfterReply('sdk.give_place_back', givePlaceBack(place))
 
     return successResponse({
       success: true,

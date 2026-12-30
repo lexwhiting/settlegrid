@@ -37,17 +37,21 @@ export const forgetCheckedKey = (key: string) => tryRedis(() => getRedis().del(c
 
 interface Place { holder: string; minute: string }
 
-/** Takes one of the buyer's places at this address for the request, or returns null if the key wasn't checked or none is left. */
+/**
+ * Takes one of the buyer's places at this address for the request, or returns null if the key wasn't checked, none is left, or
+ * Redis takes over a second: a charge that starts late can come after the caller gave up and sent it again.
+ */
 export async function admitCheckedKey(key: string | null, ip: string): Promise<Place | null> {
   if (!key || key.length < 16) return null
-  return tryRedis(async () => {
+  const admission = tryRedis(async () => {
     const buyer = await getRedis().get<string>(checked(key))
     if (!buyer) return null
     const holder = `${buyer}:${ip}`
     const minute = await getRedis().eval<[string, number], string | null>(TAKE_PLACE, [places(holder)], [randomUUID(), PLACES_PER_MINUTE])
     return minute ? { holder, minute } : null
   })
+  return Promise.race([admission, new Promise<null>((done) => setTimeout(done, 1000, null))])
 }
 
-/** Gives the place back to the minute it was taken in, for a request that made a new charge. */
+/** Gives the place back to the minute it was taken in, for a request that made a new charge. Don't wait for it before the reply. */
 export const givePlaceBack = ({ holder, minute }: Place) => tryRedis(() => getRedis().eval(GIVE_PLACE_BACK, [places(holder)], [minute]))

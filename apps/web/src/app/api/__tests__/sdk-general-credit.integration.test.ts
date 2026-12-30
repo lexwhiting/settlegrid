@@ -19,7 +19,7 @@ const holder = vi.hoisted(() => ({ db: null as unknown }))
 const redis = vi.hoisted(() => ({
   store: new Map<string, unknown>(),
   now: 0, // seconds; only the windows of places end
-  afterCommand: undefined as undefined | (() => unknown),
+  afterCommand: undefined as undefined | ((command: string) => unknown),
 }))
 // The scripts of checked-key.ts. The stand-in below does what they do on a real Redis server, and runs no other.
 const TAKE_PLACE =
@@ -40,7 +40,10 @@ vi.mock('@/lib/redis', () => {
     set: async (key: string, value: unknown) => void redis.store.set(key, value),
     incrby: async (key: string, by: number) => add(key, by),
     decrby: async (key: string, by: number) => add(key, -by),
-    del: async (key: string) => void redis.store.delete(key),
+    del: async (key: string) => {
+      redis.store.delete(key)
+      await redis.afterCommand?.('del')
+    },
     eval: async (script: string, [key]: string[], [window, limit]: [string, number]) => {
       if (script !== TAKE_PLACE && script !== GIVE_PLACE_BACK) throw new Error('unknown script')
       let places = redis.store.get(key) as { window: string; taken: number; ends: number } | undefined
@@ -52,7 +55,7 @@ vi.mock('@/lib/redis', () => {
         if (!places) redis.store.set(key, (places = { window, taken: 0, ends: redis.now + 60 }))
         result = places.taken < limit ? (places.taken++, places.window) : null
       }
-      await redis.afterCommand?.()
+      await redis.afterCommand?.(script)
       return result
     },
   }
@@ -774,6 +777,41 @@ describe('SDK charges above a rate limit', () => {
     endMinute()
     expect((await charge(5, {}, route)).status).toBe(200) // nobody has opened the next one
     expect(await takeAll()).toBe(1000)
+  }, 20_000)
+
+  it.each([
+    ['/sdk/meter', 'stalls', meter, () => new Promise<never>(() => {})],
+    ['/sdk/meter', 'fails', meter, () => Promise.reject(new Error('no Redis'))],
+    ['/sdk/meter-with-metadata', 'stalls', meterWithMetadata, () => new Promise<never>(() => {})],
+    ['/sdk/meter-with-metadata', 'fails', meterWithMetadata, () => Promise.reject(new Error('no Redis'))],
+  ])('%s: a caller that tries again without a reply charges once, if Redis %s after the charge', async (_name, what, route, outcome) => {
+    await setup({ tool: 100 })
+    await checkKey()
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
+    redis.afterCommand = (command) => (command === TAKE_PLACE ? undefined : outcome())
+    if (what === 'stalls') vi.mocked(checkTieredRateLimit).mockImplementation(outcome) // it takes a failure for "not reached"
+    const statuses: (number | undefined)[] = []
+    while (statuses.length < 3 && statuses.at(-1) !== 200) {
+      const reply = await Promise.race([charge(5, {}, route), new Promise<undefined>((done) => setTimeout(done, 2_500))])
+      statuses.push(reply?.status)
+    }
+    expect(await money()).toEqual({ tool: 95, general: 0, developer: 5, revenue: 5, calls: 1 })
+    expect(statuses).toEqual([200])
+  }, 20_000)
+
+  it.each([
+    ['/sdk/meter', meter],
+    ['/sdk/meter-with-metadata', meterWithMetadata],
+  ])('%s: above the address limit, a request that Redis answers too late is refused, not charged after the caller gave up', async (_name, route) => {
+    await setup({ tool: 100 })
+    await checkKey()
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
+    const before = await money()
+    redis.afterCommand = () => new Promise((done) => setTimeout(done, 1_500))
+    const sent = request('/api/sdk/meter', call)
+    expect([(await route(sent)).status, sent.bodyUsed]).toEqual([429, false])
+    await new Promise((done) => setTimeout(done, 700)) // Redis has answered now
+    expect(await money()).toEqual(before)
   }, 20_000)
 
   it('refuses what moves no money: free calls and test calls above a limit, and requests without a key', async () => {
