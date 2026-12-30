@@ -246,6 +246,8 @@ export async function runTransform(
   // permissions) would leave the target repo half-wrapped with no
   // package.json update.
   const actuallyChanged: TransformOutput['changedFiles'] = []
+  // Also with the files of an earlier run, which may have failed to write package.json.
+  const usesSdk = () => (input.dryRun ? changedFiles : actuallyChanged).length > 0 || skipped.some(({ reason }) => reason === 'already-wrapped')
   if (!input.dryRun) {
     for (const entry of changedFiles) {
       try {
@@ -260,17 +262,15 @@ export async function runTransform(
         skipped.push({ path: entry.path, reason: `write failed: ${msg}` })
       }
     }
-  }
-
-  const changed = input.dryRun ? changedFiles : actuallyChanged
-  // Nothing uses the SDK if no file was converted.
-  const addedDependencies: Record<string, string> = changed.length > 0 ? { '@settlegrid/mcp': SETTLEGRID_MCP_RANGE } : {}
-  // package.json update is best-effort: if it fails (read-only, etc.)
-  // we record the failure but still return the successful writes so
-  // the user knows what landed.
-  for (const [name, range] of input.dryRun ? [] : Object.entries(addedDependencies)) {
+    // package.json update is best-effort: if it fails (read-only, etc.)
+    // we record the failure but still return the successful writes so
+    // the user knows what landed.
     try {
-      await addPackageDependency(absRoot, name, range)
+      if (usesSdk()) await addPackageDependency(
+        absRoot,
+        '@settlegrid/mcp',
+        SETTLEGRID_MCP_RANGE,
+      )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       skipped.push({ path: 'package.json', reason: `write failed: ${msg}` })
@@ -278,9 +278,9 @@ export async function runTransform(
   }
 
   return {
-    changedFiles: changed,
+    changedFiles: input.dryRun ? changedFiles : actuallyChanged,
     skipped,
-    addedDependencies,
+    addedDependencies: usesSdk() ? { '@settlegrid/mcp': SETTLEGRID_MCP_RANGE } : {},
     envVarsRequired: [],
   }
 }

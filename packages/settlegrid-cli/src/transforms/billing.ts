@@ -12,8 +12,7 @@ type Argument = Parameters<JSCodeshift['callExpression']>[1][number]
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function buildBilledCall(j: JSCodeshift, handler: Argument, method: any, helper = 'billed') {
   const name = typeof method === 'string' ? j.literal(method) : method
-  const options = j.objectExpression([j.property('init', j.identifier('method'), name)])
-  return j.callExpression(j.identifier(helper), [handler, options])
+  return j.callExpression(j.identifier(helper), [handler, j.objectExpression([j.property('init', j.identifier('method'), name)])])
 }
 
 /** Whether the file has a variable, function or parameter with this name. */
@@ -25,17 +24,17 @@ export function usesName(j: JSCodeshift, root: Collection, name: string): boolea
 
 /** A CommonJS file: an `import` in it would be a syntax error. */
 function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean {
-  if (!/\.(jsx?|cts)$/.test(filename)) return /\.cjs$/.test(filename)
+  if (!/\.jsx?$/.test(filename)) return /\.c[jt]s$/.test(filename)
   const esm = [j.ImportDeclaration, j.ExportNamedDeclaration, j.ExportDefaultDeclaration, j.ExportAllDeclaration]
   if (esm.some((type) => root.find(type as typeof j.ImportDeclaration).length > 0)) return false
   return ['require', 'module', 'exports'].some((name) => usesName(j, root, name))
 }
 
 /**
- * Parse `source`, let `billHandlers` change its handlers, and add the helpers that it returns: `undefined` if it
- * changed nothing. A file that is already monetized, can't be parsed or has no handler to bill is returned as it is.
+ * Parse `source`, let `billHandlers` change its handlers, and add the helpers that it returns. A file that is
+ * already monetized, can't be parsed or has no handler to bill is returned as it is.
  */
-export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[] | undefined): string {
+export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[]): string {
   if (isAlreadyWrapped(source)) return source
   // The printer would join a `#!` line and the line after it.
   const shebang = /^#!.*\r?\n/.exec(source)?.[0] ?? ''
@@ -50,7 +49,7 @@ export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: 
     return source
   }
   const helpers = billHandlers(j, root)
-  if (!helpers) return source
+  if (helpers.length === 0) return source
   addBilling(j, root, code, ctx, helpers)
   return shebang + root.toSource({ quote: 'single' })
 }
@@ -74,7 +73,7 @@ function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: Codemod
   const body: ASTNode[] = root.get().node.program.body
   // Only the ones at the top: a later import can follow a route.
   const isImport = (statement: ASTNode) => commonJs
-    ? statement.type === 'VariableDeclaration' && j(statement).find(j.CallExpression, { callee: { name: 'require' } }).length > 0
+    ? /Import/.test(statement.type) || (statement.type === 'VariableDeclaration' && j(statement).find(j.CallExpression, { callee: { name: 'require' } }).length > 0)
     : statement.type === 'ImportDeclaration'
   const firstOther = body.findIndex((statement) => !isImport(statement))
   body.splice(firstOther < 0 ? body.length : firstOther, 0, ...added)

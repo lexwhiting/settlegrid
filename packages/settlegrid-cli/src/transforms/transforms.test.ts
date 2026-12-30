@@ -513,6 +513,8 @@ app.listen(3000)
     ["registered.update({ callback: run })", 'update'],
     ["server.setRequestHandler(z.object({ method: z.literal('tools/call') }), run)", 'setRequestHandler'],
     ["server.setRequestHandler(MyCallSchema, run)", 'setRequestHandler'],
+    ["import { CallToolRequestSchema } from './schemas.js'; server.setRequestHandler(CallToolRequestSchema, run)", 'setRequestHandler'],
+    ["const own = { CallToolRequestSchema: z.object({ method: z.literal('tools/list') }) }; server.setRequestHandler(own.CallToolRequestSchema, run)", 'setRequestHandler'],
     ["s.tool('x', run as any)", 'tool'],
     ["s.tool(...tool)", 'tool'],
     ["const a = new McpServer(info); on && a.registerTool(defs[i++].name, {}, run)", 'registerTool'],
@@ -532,14 +534,6 @@ app.listen(3000)
       billed: ["billed(run, { method: 'call-tool'"],
       reports: ['these look like tools but are not converted: setRequestHandler() (line 4)'],
     })
-  })
-
-  it.each([
-    ["const { z } = require('zod')", 'const { settlegrid } = require('],
-    ["import { z } from 'zod'", 'import { settlegrid } from '],
-  ])('add-mcp: a .cts file with %j loads the SDK the same way', (line, sdk) => {
-    const source = `${line}\nserver.setRequestHandler('tools/call', run)\n`
-    expect(addMcpTransform(source, { filename: 'a.cts', toolSlug: 'x' })).toContain(sdk)
   })
 
   it.each([

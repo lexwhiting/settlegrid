@@ -102,10 +102,10 @@ export const addMcpTransform: Codemod = (source, ctx) =>
         looksLikeTool = router === 'mcp' || (router === undefined && ((last > 0 && functions[last] !== false) || first?.type === 'SpreadElement'))
         if (router === 'mcp') name = 'of the tool'
       } else if (method === 'setRequestHandler' && first) {
-        const { type, name: variable, property } = first as { type: string; name?: string; property?: { name?: string } }
-        const schema = firstArgument?.name ?? property?.name ?? variable
-        const isCall = schema === 'CallToolRequestSchema' || (first as { value?: unknown }).value === 'tools/call'
-        looksLikeTool = isCall || !(type === 'StringLiteral' || firstArgument?.source.startsWith('@modelcontextprotocol/'))
+        // A schema of the file's own can have the same name, and be for another request.
+        const isSchema = firstArgument?.source.startsWith('@modelcontextprotocol/')
+        const isCall = (isSchema && firstArgument?.name === 'CallToolRequestSchema') || (first as { value?: unknown }).value === 'tools/call'
+        looksLikeTool = isCall || !(isSchema || first.type === 'StringLiteral')
         // Added to `McpServer` tools or to another such handler, it can run those: that would charge a call twice.
         if (isCall && !hasTools && !hasCallHandler) name = 'call-tool'
         hasCallHandler ||= isCall
@@ -133,5 +133,5 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
     const comment =
       'Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.'
-    return changed ? [{ name: 'billed', comment, params: ['...args'], setup: helperSetup(ctx.toolSlug), body: HELPER_BODY }] : undefined
+    return changed ? [{ name: 'billed', comment, params: ['...args'], setup: helperSetup(ctx.toolSlug), body: HELPER_BODY }] : []
   })

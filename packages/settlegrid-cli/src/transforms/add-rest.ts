@@ -157,7 +157,7 @@ function withoutCast(node: any): any {
  */
 export const addRestTransform: Codemod = (source, ctx) => monetize(source, ctx, (j, root) => billRoutes(j, root, source, ctx))
 
-function billRoutes(j: JSCodeshift, root: Collection, source: string, ctx: CodemodContext): BilledHelper[] | undefined {
+function billRoutes(j: JSCodeshift, root: Collection, source: string, ctx: CodemodContext): BilledHelper[] {
   // Candidate calls: anything matching `<expr>.<verb>(...)` with at least
   // one arg. Handler/arity-splitting happens below so we can distinguish
   // chain form from direct form and reject non-function handler args.
@@ -222,7 +222,6 @@ function billRoutes(j: JSCodeshift, root: Collection, source: string, ctx: Codem
     ctx.onSkip?.(`these look like routes but are not converted: ${notConverted.join(', ')}`)
   }
 
-  if (routes.length === 0) return undefined
   const used = [...new Set(routes.map((route) => route.framework))]
   const nameFor = (framework: string) => used.length === 1 ? 'billed' : `billed${framework[0].toUpperCase()}${framework.slice(1)}`
   for (const { framework, bill } of routes) bill(nameFor(framework))

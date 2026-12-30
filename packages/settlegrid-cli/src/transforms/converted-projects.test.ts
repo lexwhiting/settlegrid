@@ -8,7 +8,8 @@ import type { RepoType } from '../detect/index.js'
 import { runTransform } from './runner.js'
 
 // Converts small projects with `runTransform`, then runs each one in its own process and calls it.
-// SettleGrid's API is replaced by a stand-in inside that process, which prints the charges it is asked for.
+// SettleGrid's API is replaced by a stand-in inside that process, which prints the charges it is asked for,
+// and whom they are for, unless that is the buyer with the key `good`.
 // What a charge does to the balances is tested in apps/web (sdk-general-credit.integration.test.ts).
 
 const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -22,11 +23,11 @@ globalThis.fetch = async (url, init) => {
     const balanceCents = { good: 100, 'good-2': 100, 'no-credit': 0 }[JSON.parse(init.body).apiKey]
     return Response.json(balanceCents === undefined
       ? { valid: false }
-      : { valid: true, consumerId: 'c', toolId: 't', keyId: 'k', balanceCents })
+      : { valid: true, consumerId: 'buyer-' + JSON.parse(init.body).apiKey, toolId: 't', keyId: JSON.parse(init.body).apiKey, balanceCents })
   }
   if (pathname.endsWith('/meter')) {
-    const { method, costCents } = JSON.parse(init.body)
-    console.log('metered ' + method + ' ' + costCents)
+    const { method, costCents, consumerId, keyId } = JSON.parse(init.body)
+    console.log('metered ' + method + ' ' + costCents + (consumerId === 'buyer-good' && keyId === 'good' ? '' : ' to ' + consumerId + ' ' + keyId))
     return Response.json({ success: true, invocationId: 'i', costCents, remainingBalanceCents: 1 })
   }
   return Response.json({})
@@ -49,7 +50,7 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
   await fsp.writeFile(path.join(dir, 'calls.mts'), calls)
   const run = (args: string[]) => promisify(execFile)(process.execPath, args, { cwd: dir, timeout: 20_000 }).catch(({ message, stdout, stderr }) => ({ stdout: `${stdout}\n${message}`, stderr }))
   await fsp.writeFile(path.join(dir, 'lists.js'), project.source.includes('import express') ? LISTS : LISTS.replace('const [onlyErrors, empty, recovers]', '[exports.onlyErrors, exports.empty, exports.recovers]').replace('long.slice', 'exports.long.slice').replaceAll('export const ', 'exports.').replace('export ', ';'))
-  if (project.isTyped) expect(await run([require.resolve('typescript/bin/tsc'), ...'--noEmit --strict --noImplicitAny false --allowJs --skipLibCheck --target es2018 --module nodenext app.ts'.split(' ')])).toEqual({ stdout: '', stderr: '' })
+  if (project.isTyped) expect(await run([require.resolve('typescript/bin/tsc'), ...'--noEmit --strict --noImplicitAny false --allowJs --skipLibCheck --target es2018 --module nodenext'.split(' '), ...(project.file.endsWith('.cts') ? ['--verbatimModuleSyntax'] : []), project.file])).toEqual({ stdout: '', stderr: '' })
   const { stdout, stderr } = await run(['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts'])
   return [...stdout.trim().split('\n'), ...(stderr.match(/^SettleGrid: .*/gm) ?? [])]
 }
@@ -254,8 +255,19 @@ process.exit()
     expect(output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true echo fail'])
   }, 30_000)
 
-  it('Server over HTTP: takes the key from the x-api-key header', async () => {
-    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: SERVER }, `
+  it('Server in a .cts file with type imports: stays CommonJS', async () => {
+    const source = SERVER.replace(/import (.*) from (.*)/g, 'const $1 = require($2)').replace('export default', 'module.exports =').replace('(request)', '(request: CallToolRequest)').replaceAll('arguments.', 'arguments!.')
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.cts', source: `import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js'\n${source}`, isTyped: true }, calls.replace('./server.js', './server.cjs'))
+    expect(output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused'])
+  }, 30_000)
+
+  const keyOfItsOwn = "{ ...extra, _meta: { 'settlegrid-api-key': 'good-2' } }"
+  it.each([
+    ['the x-api-key header', () => ({ source: SERVER }), {}, ['metered call-tool 1']],
+    ['the key in _meta, if the header has another', () => ({ source: SERVER }), { _meta: { 'settlegrid-api-key': 'good-2' } }, ['metered call-tool 1 to buyer-good-2 good-2']],
+    ['the key of each call, if one runs another with a key of its own', () => ({ source: forward(keyOfItsOwn), others: { 'tools.ts': TOOLS } }), {}, ['metered echo 1 to buyer-good-2 good-2', 'metered call-tool 1']],
+  ])('Server over HTTP: charges %s', async (_what, files, meta, charges) => {
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', ...files() }, `
 import { createServer } from 'node:http'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import server from './server.js'
@@ -265,13 +277,13 @@ const http = createServer((req, res) => transport.handleRequest(req, res)).liste
   const response = await fetch('http://127.0.0.1:' + http.address().port, {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: 'Bearer app', 'x-api-key': 'good' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: 'hi' } } }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: 'hi' }, ...${JSON.stringify(meta)} } }),
   })
   console.log((await response.json()).result.content[0].text)
   process.exit()
 })
 `)
-    expect(output).toEqual(['metered call-tool 1', 'echo hi'])
+    expect(output).toEqual([...charges, 'echo hi'])
   }, 30_000)
 
   it('McpServer: bills registerTool() and tool() callbacks under the name of the tool', async () => {
@@ -313,7 +325,7 @@ export default app
   it.each([
     ['the same call', 'extra', once],
     ['a call without the key', '{ signal: extra.signal }', once],
-    ['a call with a key of its own', "{ ...extra, _meta: { 'settlegrid-api-key': 'good-2' } }", ['metered echo 1', ...once]],
+    ['a call with a key of its own', keyOfItsOwn, ['metered echo 1 to buyer-good-2 good-2', ...once]],
     ['another HTTP request without a key', '{ requestInfo: { headers: {} } }', ['refused', ...once.slice(2)]],
   ])('bills each caller once when a handler passes %s to a tool in another file', async (_what, extra, expected) => {
     const failing = "console.log((await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })).isError)\nprocess.exit()"
