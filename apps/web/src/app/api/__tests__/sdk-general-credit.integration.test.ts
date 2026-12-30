@@ -605,6 +605,76 @@ describe('the SDK, for a buyer with only general credit', () => {
   })
 })
 
+describe('the SDK, when the answer to a charge does not arrive', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  const credits = [
+    ['tool credit', { tool: 100, general: 40 }, { tool: 95, general: 40 }],
+    ['general credit', { general: 100 }, { tool: null, general: 95 }],
+  ] as const
+  // What becomes of the first request: `end` runs in its transaction after everything is written, and `lose` once it has replied.
+  const secondArrives = { now: () => {}, wait: Promise.resolve() }
+  const pause = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))
+  const overlap = () => Promise.race([secondArrives.wait.then(() => pause(100)), pause(4000)]) // 4 s: none arrived
+  const noAnswer = (signal: AbortSignal) => new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+  const failures = [
+    ['the connection drops after the charge is stored', async () => {}, async () => { throw new TypeError('fetch failed') }],
+    ['the reply takes longer than the timeout', async () => {}, noAnswer],
+    ['the first request is still charging when the second arrives', overlap, noAnswer],
+    ['the first request is undone while the second waits', () => overlap().then(() => { throw new Error('connection lost') }), noAnswer],
+  ] as const
+
+  it.each(failures.flatMap((failure) => credits.map((credit) => [...failure, ...credit] as const)))(
+    '%s: one debit and one credit (%#)',
+    async (_name, end, lose, _credit, before, after) => {
+      await setup(before)
+      secondArrives.wait = new Promise((done) => (secondArrives.now = done))
+      const db = holder.db as { transaction: (run: (tx: unknown) => Promise<unknown>) => Promise<unknown> }
+      const transaction = db.transaction.bind(db)
+      const bodies: string[] = []
+      const replies: Promise<Response>[] = []
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+        const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
+        if (url.endsWith('/validate-key')) return validateKey(req)
+        if (!url.endsWith('/meter')) return new Response('{}')
+        bodies.push(String(init.body))
+        if (bodies.length > 1) {
+          secondArrives.now()
+          replies.push(meter(req))
+          return (await replies[1]).clone()
+        }
+        const spy = vi.spyOn(db, 'transaction').mockImplementationOnce((run) =>
+          transaction(async (tx) => {
+            const result = await run(tx)
+            await end()
+            return result
+          }),
+        )
+        replies.push(meter(req).finally(() => spy.mockRestore()))
+        if (lose !== noAnswer) await replies[0]
+        return lose(init.signal as AbortSignal)
+      })
+      const tool = vi.fn(async () => 'result')
+      const sg = settlegrid.init({ toolSlug: 'my-tool', timeoutMs: 1000, pricing: { defaultCostCents: 5 } })
+
+      expect(await sg.wrap(tool)({}, { headers: { 'x-api-key': KEY } })).toBe('result')
+      const [first, second] = await Promise.all(replies)
+      expect(tool).toHaveBeenCalledTimes(1)
+      expect([bodies.length, bodies[1]]).toEqual([2, bodies[0]])
+      const once = { ...after, developer: 5, revenue: 5, calls: 1 }
+      expect(await money()).toEqual(once)
+      if (first.ok) expect(await second.json()).toEqual(await first.json())
+
+      const replay = await meter(request('/api/sdk/meter', JSON.parse(bodies[0])))
+      expect(replay.status).toBe(200)
+      expect(await money()).toEqual(once)
+    },
+  )
+})
+
 describe('SDK charges above a rate limit', () => {
   const REFUSED = { success: false, limit: 2, remaining: 0, reset: 0 }
   const ALLOWED = { ...REFUSED, success: true }
