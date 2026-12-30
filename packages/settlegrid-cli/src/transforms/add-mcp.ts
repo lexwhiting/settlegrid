@@ -1,5 +1,5 @@
-import type { MemberExpression } from 'jscodeshift'
-import { buildBilledCall, monetize } from './billing.js'
+import type { ASTPath, CallExpression, JSCodeshift, MemberExpression } from 'jscodeshift'
+import { buildBilledCall, monetize, usesName } from './billing.js'
 import { findMethodCalls } from './routers.js'
 import { looksLikeFunction } from './shared.js'
 import type { Codemod } from './runner.js'
@@ -9,28 +9,64 @@ import type { Codemod } from './runner.js'
  * `(args, extra)` or, for a tool without parameters, `(extra)`.
  */
 const HELPER_BODY = `    const extra = args[args.length - 1]
+    const metadata = extra?._meta ?? args[0]?.params?._meta
+    const header = extra?.requestInfo?.headers['x-api-key']
+    const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
+    const outer = running.getStore()
+    if (outer?.isRunning && outer.apiKey === (apiKey ?? outer.apiKey)) return handler(...args)
+    const call = { apiKey, isRunning: true }
     const failed = new Error('the tool reported an error')
     let result/*: any*/
     try {
       return await sg.wrap(async () => {
-        result = await handler(...args)
+        result = await running.run(call, () => handler(...args))
         // Don't charge for a failed call, or one the client gave up on.
         if (result?.isError || extra?.signal?.aborted) throw failed
         return result
       }, options)({}, {
-        metadata: extra?._meta ?? args[0]?.params?._meta,
-        headers: { 'x-api-key': extra?.requestInfo?.headers['x-api-key'] },
+        metadata,
+        headers: { 'x-api-key': header },
       })
     } catch (error) {
       if (error === failed) return result
       throw error
+    } finally {
+      call.isRunning = false
     }`
 
-/** Whether `node` can be evaluated twice: `'x'`, `NAME` or `tools.echo.name`, not `names[i++]`. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isPlain(node: any): boolean {
-  if (node?.type === 'MemberExpression') return !node.computed && isPlain(node.object)
-  return /^(Identifier|StringLiteral|ThisExpression)$/.test(node?.type)
+/**
+ * A handler can run a tool that another file registers, and both are billed. So the helpers of all files share
+ * the call that is running, and one that is run by it, with the same key or none, leaves the charge to it.
+ */
+const helperSetup = (toolSlug: string) => `  // Shared by all files, so that a call is charged once when its handler runs another billed one.
+  const shared/*: any*/ = globalThis
+  const running = (shared[Symbol.for(${JSON.stringify(`settlegrid.running:${toolSlug}`)})] ??= new CallStorage())
+`
+
+/**
+ * An expression for the name of the tool that `path` registers, which its billing options can use too. The code that
+ * gives the name must run once, and before the other arguments. So what is not a string or a `const` moves into a
+ * `const` before the statement. Gives undefined if there is no place for one.
+ */
+function toolName(j: JSCodeshift, path: ASTPath<CallExpression>) {
+  const args = path.node.arguments
+  const [first] = args
+  if (first.type === 'StringLiteral') return first
+  const bindings: ASTPath[] = first.type === 'Identifier' ? (path.scope?.lookup(first.name)?.getBindings()[first.name] ?? []) : []
+  const isConst = ({ parent }: ASTPath) => parent.node.type === 'VariableDeclarator' && parent.parent.node.kind === 'const'
+  if (bindings.length > 0 && bindings.every(isConst)) return first
+
+  // `server.tool(…)`, `return server.tool(…)` or `const x = server.tool(…)`, on a server that is found without running other code
+  const { type, declarations } = path.parent.node.type === 'VariableDeclarator' ? path.parent.parent.node : path.parent.node
+  const statement = /^(Expression|Return)Statement$/.test(type) ? path.parent : declarations?.length === 1 ? path.parent.parent : undefined
+  const body = statement?.parent.node.body
+  if (!Array.isArray(body) || !/^(this\.)?[\w$]+!?\.\w+$/.test(j(path.node.callee).toSource())) return undefined
+  const root = j(path.scope.getGlobalScope().path)
+  let name = 'toolName'
+  for (let i = 2; usesName(j, root, name); i++) name = `toolName${i}`
+  body.splice(body.indexOf(statement.node), 0, j.variableDeclaration('const', [j.variableDeclarator(j.identifier(name), first as never)]))
+  args[0] = j.identifier(name)
+  return j.identifier(name)
 }
 
 /**
@@ -62,11 +98,11 @@ export const addMcpTransform: Codemod = (source, ctx) =>
       const last = args.length - 1
       const isHandler = last > 0 && (functions[last] ?? looksLikeFunction(args[last]))
 
-      let name: unknown
+      let name: 'call-tool' | 'of the tool' | undefined
       let looksLikeTool = method === 'registerToolTask'
       if (method === 'tool' || method === 'registerTool') {
         looksLikeTool = router === 'mcp' || (router === undefined && ((last > 0 && functions[last] !== false) || first?.type === 'SpreadElement'))
-        if (router === 'mcp' && isPlain(first)) name = first
+        if (router === 'mcp') name = 'of the tool'
       } else if (method === 'setRequestHandler' && first) {
         const { type, name: variable, property } = first as { type: string; name?: string; property?: { name?: string } }
         const schema = firstArgument?.name ?? property?.name ?? variable
@@ -80,8 +116,10 @@ export const addMcpTransform: Codemod = (source, ctx) =>
         looksLikeTool = first?.type === 'ObjectExpression' && first.properties.some((property) => 'key' in property && (property.key as { name?: string }).name === 'callback' && 'value' in property && looksLikeFunction(property.value))
       }
 
-      if (name && isHandler && !args.some((argument) => argument.type === 'SpreadElement')) {
-        args[last] = buildBilledCall(j, args[last], name)
+      const canBill = name && isHandler && !args.some((argument) => argument.type === 'SpreadElement')
+      const billedAs = canBill && (name === 'call-tool' ? name : toolName(j, p))
+      if (billedAs) {
+        args[last] = buildBilledCall(j, args[last], billedAs)
         changed = true
       } else if (looksLikeTool) {
         report(p.node, `${method}()`)
@@ -97,5 +135,5 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
     const comment =
       'Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.'
-    return changed ? [{ name: 'billed', comment, params: ['...args'], body: HELPER_BODY }] : undefined
+    return changed ? [{ name: 'billed', comment, params: ['...args'], setup: helperSetup(ctx.toolSlug), body: HELPER_BODY }] : undefined
   })

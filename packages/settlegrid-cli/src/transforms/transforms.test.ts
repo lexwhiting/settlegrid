@@ -491,7 +491,10 @@ app.listen(3000)
 
   it.each([
     ["const a = new McpServer(info); a['registerTool']('x', {}, run)", "billed(run, { method: 'x'"],
-    ["export const add = (s: McpServer) => s!.tool(NAME, run)", 'billed(run, { method: NAME'],
+    ["const NAME = 'x'; export const add = (s: McpServer) => { s!.tool(NAME, run) }", 'billed(run, { method: NAME'],
+    ["export const add = (s: McpServer) => { s.tool(NAME, run) }", 'billed(run, { method: toolName'],
+    ["export const add = (s: McpServer) => { return s.tool(tools.x.name, run) }", 'billed(run, { method: toolName'],
+    ["const toolName = 1; const a = new McpServer(info); a.tool(names[i++], run)", 'billed(run, { method: toolName2'],
     ["class A { server = new McpServer(info); init() { this.server?.tool('x', run) } }", "billed(run, { method: 'x'"],
     ["server.setRequestHandler(Call, run)", "billed(run, { method: 'call-tool'"],
     ["server.setRequestHandler('tools/call', run)", "billed(run, { method: 'call-tool'"],
@@ -503,14 +506,16 @@ app.listen(3000)
     ["server.tool('x', run)", 'tool'],
     ["class A extends McpServer { add() { this.tool('x', run) } }", 'tool'],
     ["const a = new McpServer(info); a.tool(...tool)", 'tool'],
-    ["const a = new McpServer(info); a.tool(names[i++], run)", 'tool'],
+    ["export const add = (s: McpServer) => s.tool(NAME, run)", 'tool'],
+    ["const a = new McpServer(info); if (on) a.tool(tools.x.name, run)", 'tool'],
+    ["const a = new McpServer(info); f(g(), a.tool(names[i++], run))", 'tool'],
     ["const a = new McpServer(info); a.experimental.tasks.registerToolTask('x', {}, run)", 'registerToolTask'],
     ["registered.update({ callback: run })", 'update'],
     ["server.setRequestHandler(z.object({ method: z.literal('tools/call') }), run)", 'setRequestHandler'],
     ["server.setRequestHandler(MyCallSchema, run)", 'setRequestHandler'],
     ["s.tool('x', run as any)", 'tool'],
     ["s.tool(...tool)", 'tool'],
-    ["const a = new McpServer(info); a.registerTool(defs[i++].name, {}, run)", 'registerTool'],
+    ["const a = new McpServer(info); on && a.registerTool(defs[i++].name, {}, run)", 'registerTool'],
   ])('add-mcp: lists what it does not convert in %j', (source, method) => {
     expect(mcp(source)).toEqual({ billed: [], reports: [`these look like tools but are not converted: ${method}() (line 3)`] })
   })
@@ -535,6 +540,14 @@ app.listen(3000)
   ])('add-mcp: a .cts file with %j loads the SDK the same way', (line, sdk) => {
     const source = `${line}\nserver.setRequestHandler('tools/call', run)\n`
     expect(addMcpTransform(source, { filename: 'a.cts', toolSlug: 'x' })).toContain(sdk)
+  })
+
+  it.each([
+    ["import { AsyncLocalStorage } from 'node:async_hooks'", 'a.ts', "import { AsyncLocalStorage as CallStorage } from 'node:async_hooks'"],
+    ["const { AsyncLocalStorage } = require('node:async_hooks')", 'a.cjs', "const { AsyncLocalStorage: CallStorage } = require('node:async_hooks')"],
+  ])('add-mcp: converts a file with its own %j', (line, filename, added) => {
+    const source = `${line}\nserver.setRequestHandler('tools/call', run)\n`
+    expect(addMcpTransform(source, { filename, toolSlug: 'x' })).toContain(added)
   })
 
   it('add-mcp: lists a method that is passed on', () => {

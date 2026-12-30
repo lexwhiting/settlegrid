@@ -17,7 +17,7 @@ export function buildBilledCall(j: JSCodeshift, handler: Argument, method: any, 
 }
 
 /** Whether the file has a variable, function or parameter with this name. */
-function usesName(j: JSCodeshift, root: Collection, name: string): boolean {
+export function usesName(j: JSCodeshift, root: Collection, name: string): boolean {
   const isPropertyName = ({ node, parent: { node: parent } }: ASTPath) =>
     (parent.property === node || parent.key === node) && !parent.computed && !parent.shorthand
   return root.find(j.Identifier, { name }).some((path) => !isPropertyName(path))
@@ -58,14 +58,18 @@ export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: 
 /** Add the SDK import, `const sg = settlegrid.init(…)` and the helpers after the imports at the top, in reach of every handler. */
 function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: CodemodContext, helpers: BilledHelper[]): void {
   const original = j(code) // declaring one of its names again would stop the file from loading
-  const imported = helpers.some((helper) => helper.body.includes('SettleGridError')) ? ['SettleGridError', 'settlegrid'] : ['settlegrid']
-  for (const name of [...imported, 'sg', ...helpers.map((helper) => helper.name)]) {
+  const commonJs = isCommonJs(j, root, ctx.filename)
+  const uses = (name: string) => helpers.some((helper) => `${helper.setup}${helper.body}`.includes(name))
+  const imported = uses('SettleGridError') ? ['SettleGridError', 'settlegrid'] : ['settlegrid']
+  const imports = [[SETTLEGRID_MCP_IMPORT, ...imported]]
+  // Under a name of its own: a server may well use `AsyncLocalStorage` itself.
+  if (uses('CallStorage')) imports.unshift(['node:async_hooks', commonJs ? 'AsyncLocalStorage: CallStorage' : 'AsyncLocalStorage as CallStorage'])
+  for (const name of [...imported, ...(uses('CallStorage') ? ['CallStorage'] : []), 'sg', ...helpers.map((helper) => helper.name)]) {
     if (usesName(j, original, name)) throw new Error(`the file already uses the name "${name}"`)
   }
-  const commonJs = isCommonJs(j, root, ctx.filename)
-  const [start, end] = commonJs ? ['const', `= require('${SETTLEGRID_MCP_IMPORT}')`] : ['import', `from '${SETTLEGRID_MCP_IMPORT}'`]
+  const load = ([from, ...names]: string[]) => (commonJs ? `const { ${names.join(', ')} } = require('${from}')` : `import { ${names.join(', ')} } from '${from}'`)
   const parse = (statements: string) => j(statements).get().node.program.body
-  const added = [...parse(`${start} { ${imported.join(', ')} } ${end}`), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
+  const added = [...parse(imports.map(load).join('\n')), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
 
   const body: ASTNode[] = root.get().node.program.body
   // Only the ones at the top: a later import can follow a route.

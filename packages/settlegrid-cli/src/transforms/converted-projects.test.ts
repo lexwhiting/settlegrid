@@ -19,7 +19,7 @@ globalThis.fetch = async (url, init) => {
   const { hostname, pathname } = new URL(String(url))
   if (hostname === '127.0.0.1') return real(url, init)
   if (pathname.endsWith('/validate-key')) {
-    const balanceCents = { good: 100, 'no-credit': 0 }[JSON.parse(init.body).apiKey]
+    const balanceCents = { good: 100, 'good-2': 100, 'no-credit': 0 }[JSON.parse(init.body).apiKey]
     return Response.json(balanceCents === undefined
       ? { valid: false }
       : { valid: true, consumerId: 'c', toolId: 't', keyId: 'k', balanceCents })
@@ -33,16 +33,17 @@ globalThis.fetch = async (url, init) => {
 }
 `
 
-type Project = { type?: RepoType; file: string; source: string; isTyped?: boolean }
+type Project = { type?: RepoType; file: string; source: string; others?: Record<string, string>; isTyped?: boolean }
 /** Convert `source`, run `calls` against it and return what was printed, line by line. */
 async function convertAndRun(project: Project, calls: string): Promise<string[]> {
   const dir = await fsp.mkdtemp(path.join(packageDir, '.tmp-converted-')) // here, it finds the workspace's own dependencies
   onTestFinished(() => fsp.rm(dir, { recursive: true, force: true }))
   await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 'sample', type: project.file.endsWith('.ts') ? 'module' : 'commonjs' }))
-  await fsp.writeFile(path.join(dir, project.file), project.source)
+  const files = { ...project.others, [project.file]: project.source }
+  for (const [name, source] of Object.entries(files)) await fsp.writeFile(path.join(dir, name), source)
   const detect = { type: project.type ?? 'rest-api', confidence: 1, language: 'ts' as const, entryPoints: [], reasons: [] }
   const { changedFiles } = await runTransform({ rootDir: dir, detect, dryRun: false })
-  expect(changedFiles.map((file) => file.path)).toEqual([project.file])
+  expect(changedFiles.map((file) => file.path).sort()).toEqual(Object.keys(files).sort())
 
   await fsp.writeFile(path.join(dir, 'stand-in.mjs'), STAND_IN)
   await fsp.writeFile(path.join(dir, 'calls.mts'), calls)
@@ -294,5 +295,58 @@ export default app
       'metered echo 1', 'echo hi', 'refused', 'refused', 'refused',
       'metered ping 1', 'pong', 'refused', 'refused', 'refused',
     ])
+  }, 30_000)
+
+  // The handler for all calls is in one file, and the tool it runs in another
+  const TOOLS = `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { z } from 'zod'
+export const app = new McpServer({ name: 'x', version: '1.0.0' })
+app.registerTool('echo', { inputSchema: { text: z.string() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }], isError: text === 'fail' }))
+`
+  const forward = (extra: string) => `import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { app } from './tools.js'
+const run = (app.server as any)._requestHandlers.get('tools/call')
+app.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => run(request, ${extra}))
+export default app
+`
+  it.each([
+    ['the same call', 'extra'],
+    ['a call without the key', '{ signal: extra.signal }'],
+  ])('charges once when a handler passes %s to a tool in another file', async (_what, extra) => {
+    const failing = "console.log((await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })).isError)\nprocess.exit()"
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: forward(extra), others: { 'tools.ts': TOOLS } }, calls.replace('process.exit()', failing))
+    expect(output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true'])
+  }, 30_000)
+
+  it('charges both when a handler runs a tool in another file with its own key', async () => {
+    const extra = "{ ...extra, _meta: { 'settlegrid-api-key': 'good-2' } }"
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: forward(extra), others: { 'tools.ts': TOOLS } }, calls)
+    expect(output.slice(0, 4)).toEqual(['echo', 'metered echo 1', 'metered call-tool 1', 'echo hi'])
+  }, 30_000)
+
+  it('charges for a result that the MCP SDK rejects after the handler is done', async () => {
+    const source = `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { z } from 'zod'
+const app = new McpServer({ name: 'x', version: '1.0.0' })
+app.registerTool('add', { outputSchema: { sum: z.number() } }, async () => ({ content: [], structuredContent: { sum: 'three' } } as any))
+export default app
+`
+    expect(await convertAndRun({ type: 'mcp-server', file: 'server.ts', source }, calls)).toEqual(['add', 'metered add 1', 'refused', 'refused', 'refused', 'refused'])
+  }, 30_000)
+
+  it('registers and bills a tool under one name, which is read once and before the other arguments', async () => {
+    const source = `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+const app = new McpServer({ name: 'x', version: '1.0.0' })
+let reads = 0
+const definition = { get name() { return 'read-' + ++reads } }
+let current = 'first'
+const config = () => { current = 'second'; return {} }
+const run = async () => ({ content: [{ type: 'text' as const, text: 'ran' }] })
+app.tool(definition.name, run)
+app.registerTool(current, config(), run)
+export default app
+`
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source }, calls)
+    expect(output.filter((line) => line !== 'refused')).toEqual(['read-1,first', 'metered read-1 1', 'ran', 'metered first 1', 'ran'])
   }, 30_000)
 })
