@@ -7,7 +7,7 @@ import { logger } from '@/lib/logger'
 import { verifyCronAuth } from '@/lib/cron-auth'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { hasFeature } from '@/lib/tier-config'
-import { storeWaitingFlags } from '@/lib/fraud-flags'
+import { doOpenFraudChecks } from '@/lib/fraud-check'
 import { waitASecond } from '@/lib/after-reply'
 import { notifyDeveloper } from '@/lib/notifications'
 import { baseEmailTemplate } from '@/lib/email'
@@ -56,9 +56,8 @@ export async function GET(request: NextRequest) {
       return errorResponse('Unauthorized', 401, 'UNAUTHORIZED')
     }
 
-    // Calls that the fraud check flagged, but whose flag could not be stored at the time
-    const flagsStored = await waitASecond('cron.anomaly.store_fraud_flags', storeWaitingFlags(), 0)
-    if (flagsStored > 0) logger.info('cron.anomaly.fraud_flags_stored', { flagsStored })
+    // Charged calls whose fraud check was cut off. The rest of this job doesn't wait for more than a second.
+    await waitASecond('cron.anomaly.open_fraud_checks', doOpenFraudChecks().then((done) => done > 0 && logger.info('cron.anomaly.fraud_checks_done', { done })), undefined)
 
     // ── Get all active tools ─────────────────────────────────────────────
     const activeTools = await db

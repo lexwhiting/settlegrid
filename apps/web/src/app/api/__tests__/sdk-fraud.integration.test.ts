@@ -10,9 +10,18 @@ import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
 
-const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, silentCommand: '', sendsTwice: false, entries: new Map<string, { value: unknown; until: number }>() }))
+const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, isResultStuck: false, silentCommand: '', sendsTwice: false, entries: new Map<string, { value: unknown; until: number }>() }))
 
-vi.mock('@/lib/db', () => ({ get db() { return holder.db } }))
+vi.mock('@/lib/db', () => ({
+  get db() {
+    const db = holder.db as ReturnType<typeof drizzle>
+    const stuck = { set: () => ({ where: () => new Promise(() => {}) }) }
+    return new Proxy(db, {
+      get: (target, name) =>
+        name === 'update' ? (table: Parameters<typeof db.update>[0]) => (holder.isResultStuck && table === invocations ? stuck : target.update(table)) : Reflect.get(target, name, target),
+    })
+  },
+}))
 vi.mock('@/lib/redis', () => {
   const { entries } = holder
   const read = (key: string) => {
@@ -46,9 +55,6 @@ vi.mock('@/lib/redis', () => {
       return 1
     },
     sadd: (key: string, member: string) => change<Set<string>>(key, (set = new Set()) => set.add(member)).size,
-    srem: (key: string, ...members: string[]) => members.filter((member) => (read(key)?.value as Set<string> | undefined)?.delete(member)).length,
-    sismember: (key: string, member: string) => ((read(key)?.value as Set<string> | undefined)?.has(member) ? 1 : 0),
-    srandmember: (key: string, count: number) => [...((read(key)?.value as Set<string> | undefined) ?? [])].slice(0, count),
     scard: (key: string) => (read(key)?.value as Set<string>).size,
     lpush: (key: string, item: number) => change<number[]>(key, (list = []) => [item, ...list]).length,
     ltrim: (key: string, from: number, to: number) => void change<number[]>(key, (list = []) => list.slice(from, to + 1)),
@@ -100,6 +106,7 @@ import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
 import { POST as meter } from '@/app/api/sdk/meter/route'
 import { POST as proxy } from '@/app/api/proxy/[slug]/route'
 import { GET as detectAnomalies } from '@/app/api/cron/anomaly-detection/route'
+import { invocations } from '@/lib/db/schema'
 import { safeFetch } from '@/lib/safe-egress'
 import { sendNotificationEmail } from '@/lib/notifications'
 
@@ -134,7 +141,7 @@ afterAll(() => pg?.close())
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: START })
   holder.entries.clear()
-  holder.isStoreDown = holder.isStoreSilent = holder.sendsTwice = false
+  holder.isStoreDown = holder.isStoreSilent = holder.isResultStuck = holder.sendsTwice = false
   holder.silentCommand = ''
   vi.mocked(sendNotificationEmail).mockClear()
   await pg.exec(`
@@ -243,43 +250,81 @@ describe('the fraud check on the SDK path', () => {
     expect(emails()).toBe(1)
   }, 20_000)
 
-  const theCall = { idempotencyKey: 'the-same-call-0001' }
-  it.each([
-    ['a repeat of the call', () => charge(theCall)],
-    ['the scheduled job', () => detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))],
-  ])('%s stores a flag that could not be stored after the charge', async (_name, recover) => {
-    await calls(50, 0.5)
+  const theCall = { idempotencyKey: 'the-same-call-0001', costCents: 5000 }
+  const runJob = () => detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
+  const twoMinutesPass = () => pg.exec(`UPDATE invocations SET created_at = created_at - interval '2 minutes'`)
+  const openChecks = async () => (await pg.query(`SELECT count(*)::int AS n FROM invocations WHERE metadata -> 'fraudCheck' IS NOT NULL`)).rows
+
+  /** The charge is stored, and nothing after it: as if the server stopped there. */
+  async function chargeAndStop(extra = {}) {
+    holder.isStoreSilent = true
+    expect((await charge(extra)).status).toBe(200)
+    holder.isStoreSilent = false
+  }
+  async function chargeWithoutStoringTheResult(extra = {}) {
     await pg.exec(`
       CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
-      CREATE TRIGGER refuse BEFORE UPDATE OF is_flagged ON invocations EXECUTE FUNCTION refuse();
+      CREATE TRIGGER refuse BEFORE UPDATE ON invocations EXECUTE FUNCTION refuse();
     `)
-    try {
-      expect((await charge(theCall)).status).toBe(200)
-      expect((await charge(theCall)).status).toBe(200)
-      expect(await books()).toMatchObject({ calls: 51, flagged: 0 })
-    } finally {
-      await pg.exec('DROP FUNCTION refuse CASCADE')
-    }
-    expect((await recover()).status).toBe(200)
-    expect(await books()).toEqual({ buyer: 10000 - 51 * 5, developer: 51 * 5, calls: 51, flagged: 1 })
-    expect(holder.entries.get('fraud:flags-to-store')?.value).toEqual(new Set())
+    expect((await charge(extra)).status).toBe(200)
+    await pg.exec('DROP FUNCTION refuse CASCADE')
+  }
+  it.each([
+    ['the server stops right after the charge', chargeAndStop],
+    ['the result cannot be stored', chargeWithoutStoringTheResult],
+  ])('if %s, the scheduled job checks the call as of then, and no money moves again', async (_name, cutOff) => {
+    await calls(50, 0.5)
+    await cutOff(theCall)
+    vi.mocked(sendNotificationEmail).mockClear()
+    holder.entries.delete(`fraud:warned:${BUYER}`)
+    const counted = holder.entries.get(`fraud:rate:${BUYER}`)?.value
+    const charged = { buyer: 10000 - 50 * 5 - 5000, developer: 50 * 5 + 5000, calls: 51 }
+    expect(await books()).toEqual({ ...charged, flagged: 0 })
+    expect(await openChecks()).toEqual([{ n: 1 }])
+
+    await twoMinutesPass()
+    vi.setSystemTime(Date.now() + 6 * 3600_000)
+    expect((await charge(theCall)).status).toBe(200)
+    for (let i = 0; i < 2; i++) expect((await runJob()).status).toBe(200)
+    expect(await books()).toEqual({ ...charged, flagged: 1 })
+    expect(await openChecks()).toEqual([{ n: 0 }])
+    expect(emails()).toBe(1)
+    expect(holder.entries.get(`fraud:rate:${BUYER}`)?.value).toBe(counted)
+    expect((await checkKey()).status).toBe(200)
   })
 
-  it.each(['sadd', 'srem'])('stores the flag and refuses the key check also if its store gives no answer to %s', async (command) => {
+  it('does not flag an ordinary call whose check was cut off, and leaves one alone that may still be at work', async () => {
+    await chargeAndStop()
+    await runJob()
+    expect(await openChecks()).toEqual([{ n: 1 }])
+    await twoMinutesPass()
+    await runJob()
+    expect(await openChecks()).toEqual([{ n: 0 }])
+    expect(await books()).toMatchObject({ calls: 1, flagged: 0 })
+    expect(emails()).toBe(0)
+  })
+
+  it('tells the caller that the key checks are refused also while the result cannot be stored, and again for a repeat', async () => {
     await calls(100, 0.5) // the next one scores above 95
-    expect((await checkKey()).status).toBe(200)
-    holder.silentCommand = command
-    expect((await charge()).status).toBe(200)
-    expect(await books()).toMatchObject({ calls: 101, flagged: 51 })
+    holder.isResultStuck = true
+    for (let i = 0; i < 2; i++) expect(await (await charge(theCall)).json()).toMatchObject({ success: true, rateLimited: true })
+    expect(await openChecks()).toEqual([{ n: 1 }])
     expect((await checkKey()).status).toBe(429)
   })
 
-  it('lets the scheduled job do its other work if the store gives no answer', async () => {
-    holder.silentCommand = 'srandmember'
-    const job = detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
-    const reply = await Promise.race([job, new Promise<undefined>((done) => setTimeout(done, 3_000))])
+  it('tells the caller to check the key again if the fraud check has no result in time', async () => {
+    holder.isStoreSilent = true
+    for (let i = 0; i < 2; i++) expect(await (await charge(theCall)).json()).toMatchObject({ success: true, rateLimited: true })
+    expect(await books()).toMatchObject({ calls: 1 })
+  })
+
+  it('lets the scheduled job do its other work if an open check gets no answer', async () => {
+    await chargeAndStop()
+    await twoMinutesPass()
+    holder.silentCommand = 'get'
+    const reply = await Promise.race([runJob(), new Promise<undefined>((done) => setTimeout(done, 3_000))])
     expect(reply?.status).toBe(200)
-    expect(await reply?.json()).toMatchObject({ toolsChecked: 0 })
+    expect(await reply?.json()).toMatchObject({ toolsChecked: 1 })
   })
 
   it('tells the caller again, when a charge is repeated, that the key checks are refused', async () => {

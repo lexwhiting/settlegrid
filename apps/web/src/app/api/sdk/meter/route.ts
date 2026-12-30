@@ -9,12 +9,10 @@ import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
 import { invalidateBalanceCache, syncBudgetToRedis } from '@/lib/metering'
 import { tryRedis } from '@/lib/redis'
-import { areKeyChecksRefused, claimDailyWarning, detectFraud, refuseKeyChecks } from '@/lib/fraud'
-import { flagCharge, storeFlagIfWaiting } from '@/lib/fraud-flags'
+import { areKeyChecksRefused, detectFraud, refuseKeyChecks } from '@/lib/fraud'
+import { closeFraudCheck, openFraudCheck } from '@/lib/fraud-check'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
-import { suspiciousActivityEmail } from '@/lib/email'
-import { sendNotificationEmail } from '@/lib/notifications'
 import { finishAfterReply, waitASecond } from '@/lib/after-reply'
 import { publishedCallPriceCents } from '../general-credit'
 import { countInPeriod, leftInPeriodCents } from '../spending-limit'
@@ -260,6 +258,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
             ...(fromTool ? {} : { collectedFrom: 'global' }),
             // For the reply to a repeat of this call.
             ...(body.idempotencyKey ? { remainingBalanceCents } : {}),
+            ...openFraudCheck(keyInfo?.lastUsedAt),
           },
         })
         .onConflictDoNothing({ target: invocations.id })
@@ -341,76 +340,31 @@ export const POST = withCors(async function POST(request: NextRequest) {
     // a charge, cost nothing to send, so they must not count against the buyer.
     const scoreCall = async () => {
       const fraudResult = await detectFraud({
-        consumerId: body.consumerId,
-        toolId: body.toolId,
-        costCents: body.costCents,
+        consumerId,
+        toolId,
+        costCents,
         ip,
         keyId: body.keyId,
         keyCreatedAt: keyInfo?.createdAt ? new Date(keyInfo.createdAt) : undefined,
         keyLastUsedAt: keyInfo?.lastUsedAt ? new Date(keyInfo.lastUsedAt) : null,
         method: body.method,
       })
-
       if (fraudResult.flagged) charge.isFlagged = true
-      const flagging = fraudResult.flagged ? flagCharge(charge.id) : undefined
+      const call = { id: charge.id, consumerId, toolId, developerId: toolDev.developerId, costCents }
+      // The reply doesn't wait for this: it must not keep the refusal below from the caller.
+      finishAfterReply('sdk.close_fraud_check', closeFraudCheck(call, fraudResult))
 
       // If risk score > 95, refuse the buyer's next key checks, before the tool runs
       const isSuspicious = fraudResult.riskScore > 95
       if (isSuspicious) {
-        logger.warn('fraud.key_checks_refused', {
-          consumerId: body.consumerId,
-          toolId: body.toolId,
-          costCents: body.costCents,
-          ip,
-          riskScore: fraudResult.riskScore,
-          reasons: fraudResult.reasons,
-        })
-        await refuseKeyChecks(body.consumerId)
+        logger.warn('fraud.key_checks_refused', { ...call, ip, riskScore: fraudResult.riskScore, reasons: fraudResult.reasons })
+        await refuseKeyChecks(consumerId)
       }
-
-      // If risk score > 80, log warning but allow + notify consumer, once a day
-      if (fraudResult.riskScore > 80) {
-        logger.warn('fraud.flagged', {
-          consumerId: body.consumerId,
-          toolId: body.toolId,
-          costCents: body.costCents,
-          ip,
-          riskScore: fraudResult.riskScore,
-          reasons: fraudResult.reasons,
-        })
-
-        // Notify the consumer about suspicious activity after the reply (critical — not subject to preferences)
-        const warning = claimDailyWarning(body.consumerId)
-          .then((isFirstToday) =>
-            isFirstToday
-              ? db.select({ email: consumers.email }).from(consumers).where(eq(consumers.id, body.consumerId)).limit(1)
-              : []
-          )
-          .then(async ([consumer]) => {
-            if (consumer?.email) {
-              const tmpl = suspiciousActivityEmail(consumer.email, fraudResult.reasons, fraudResult.riskScore)
-              await sendNotificationEmail({
-                developerId: toolDev.developerId,
-                eventKey: 'suspicious_activity',
-                email: consumer.email,
-                subject: tmpl.subject,
-                html: tmpl.html,
-                critical: true,
-              })
-            }
-          })
-        finishAfterReply('sdk.fraud_warning', warning)
-      }
-      await flagging
       return isSuspicious
     }
     // A repeat gets the same answer without raising the score: the caller may have missed the first one.
-    const lookAgain = async () => {
-      const [isRefused, wasWaiting] = await Promise.all([areKeyChecksRefused(consumerId), storeFlagIfWaiting(charge.id)])
-      if (wasWaiting) charge.isFlagged = true
-      return isRefused
-    }
-    const scoring = waitASecond('sdk.fraud_check', charge.isRepeat ? lookAgain() : scoreCall(), false)
+    // If there is no answer in time, the caller checks the key again, which costs it one request.
+    const scoring = waitASecond('sdk.fraud_check', charge.isRepeat ? areKeyChecksRefused(consumerId) : scoreCall(), true)
     const [isWithinLimit, isSuspicious] = await Promise.all([counting, scoring])
 
     // Nothing reads the balance and limit saved in Redis any more. Clear them, so an
