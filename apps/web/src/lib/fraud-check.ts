@@ -76,7 +76,7 @@ export async function doOpenFraudChecks(): Promise<number> {
       await closeFraudCheck(call, await detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, past }))
       done++
     } catch (err) {
-      logger.error('fraud.open_check_failed', { invocationId: call.id }, err)
+      logger.error('fraud.open_check_failed', { callId: call.id }, err)
     }
   }
   return done
