@@ -118,7 +118,16 @@ interface ResilienceContext {
   rateLimiter: TokenBucketRateLimiter
   circuitBreaker: CircuitBreaker
   maxRetries: number
+  /**
+   * The request charges money for a call that the tool has answered already. Holding it back
+   * would only leave the call unpaid, so neither the limiter nor the breaker applies,
+   * and whatever can pass is retried: the idempotency key makes that safe.
+   */
+  isCharge?: boolean
 }
+
+/** The longest that one charge waits between its tries, in total. Its caller waits for the tool's result meanwhile. */
+const MAX_CHARGE_WAIT_MS = 10_000
 
 async function apiCall<T>(
   config: NormalizedConfig,
@@ -128,12 +137,12 @@ async function apiCall<T>(
   extraHeaders?: Record<string, string>,
 ): Promise<T> {
   // Pre-flight: rate limiter
-  if (resilience && !resilience.rateLimiter.tryConsume()) {
+  if (resilience && !resilience.isCharge && !resilience.rateLimiter.tryConsume()) {
     throw new RateLimitedError(resilience.rateLimiter.msPerToken)
   }
 
   // Pre-flight: circuit breaker
-  if (resilience && !resilience.circuitBreaker.canExecute()) {
+  if (resilience && !resilience.isCharge && !resilience.circuitBreaker.canExecute()) {
     throw new SettleGridUnavailableError(
       'Circuit breaker is open — too many consecutive API failures. Retry after cooldown period.',
     )
@@ -145,7 +154,28 @@ async function apiCall<T>(
   // at the end of the loop stays unreachable.
   const maxAttempts = resilience ? Math.max(1, resilience.maxRetries + 1) : 1
 
+  const isCharge = resilience?.isCharge ?? false
+  let hasTimedOut = false
+  let waitLeftMs = isCharge ? MAX_CHARGE_WAIT_MS : Infinity
+
+  // A charge counts once for the breaker, by its last try. Its tries would open the breaker for all buyers
+  // if each counted, and one that is answered between two failures would hide that the charge failed.
+  let chargeOutcome: 'recordSuccess' | 'recordFailure' | undefined
+  const record = (outcome: 'recordSuccess' | 'recordFailure') => {
+    if (isCharge) chargeOutcome = outcome
+    else resilience?.circuitBreaker[outcome]()
+  }
+  /** Waits for the next try. Gives false if there is none, or if it would come too late. */
+  const waitForRetry = async (attempt: number, ms: number) => {
+    if (attempt >= maxAttempts - 1 || ms > waitLeftMs) return false
+    waitLeftMs -= ms
+    chargeOutcome = undefined
+    await sleep(ms)
+    return true
+  }
+
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const backoffMs = 1000 * Math.pow(2, attempt) // 1s, 2s, 4s
     const url = `${config.apiUrl}/api/sdk${path}`
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), config.timeoutMs)
@@ -159,17 +189,14 @@ async function apiCall<T>(
       })
 
       if (!response.ok) {
-        // 5xx with retries remaining: record failure and backoff
-        if (response.status >= 500 && resilience && attempt < maxAttempts - 1) {
-          resilience.circuitBreaker.recordFailure()
-          const delayMs = 1000 * Math.pow(2, attempt) // 1s, 2s, 4s
-          await new Promise<void>(r => setTimeout(r, delayMs))
-          continue
-        }
-
-        // 5xx on final attempt: record failure then fall through to error mapping
-        if (response.status >= 500 && resilience) {
-          resilience.circuitBreaker.recordFailure()
+        // 5xx: record failure and backoff. After the last try, fall through to error mapping.
+        // Any other answer shows that the API is up. Without that, a probe that is
+        // answered with a 4xx would leave the breaker half-open for good.
+        if (response.status >= 500) {
+          record('recordFailure')
+          if (await waitForRetry(attempt, backoffMs)) continue
+        } else {
+          record('recordSuccess')
         }
 
         // Parse error body if possible — swallow parse failures so a
@@ -254,6 +281,9 @@ async function apiCall<T>(
             }
             // Matches the P1.SDK3 spec wording:
             //   "pass to RateLimitedError(retryAfterSeconds)"
+            const isStated = header !== null || data.retryAfterSeconds !== undefined
+            const waitMs = Math.max(backoffMs, isStated ? retryAfterSeconds * 1000 : 0)
+            if (isCharge && data.code !== 'FRAUD_DETECTED' && (await waitForRetry(attempt, waitMs))) continue
             throw RateLimitedError.fromSeconds(retryAfterSeconds)
           }
           default:
@@ -264,9 +294,7 @@ async function apiCall<T>(
       }
 
       // Success: record in circuit breaker
-      if (resilience) {
-        resilience.circuitBreaker.recordSuccess()
-      }
+      record('recordSuccess')
 
       // Successful response: handle empty body and JSON parse failures
       // explicitly. `response.json()` throws SyntaxError on an empty body,
@@ -288,7 +316,12 @@ async function apiCall<T>(
       }
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
-        if (resilience) resilience.circuitBreaker.recordFailure()
+        record('recordFailure')
+        // Once only: each further try could keep the caller waiting for the full timeout again.
+        if (isCharge && !hasTimedOut) {
+          hasTimedOut = true
+          if (await waitForRetry(attempt, backoffMs)) continue
+        }
         throw new TimeoutError(config.timeoutMs)
       }
       // Re-throw any of our typed errors as-is (don't wrap them in
@@ -296,18 +329,22 @@ async function apiCall<T>(
       if (error instanceof SettleGridError) {
         throw error
       }
-      if (resilience) resilience.circuitBreaker.recordFailure()
+      record('recordFailure')
+      if (isCharge && (await waitForRetry(attempt, backoffMs))) continue
       throw new NetworkError(
         error instanceof Error ? error.message : 'Unknown network error',
       )
     } finally {
       clearTimeout(timeout)
+      if (chargeOutcome) resilience?.circuitBreaker[chargeOutcome]()
     }
   }
 
   // Unreachable when maxAttempts >= 1, but TypeScript needs a return path
   throw new SettleGridUnavailableError('All retry attempts exhausted')
 }
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 /**
  * Internal exports — exposed for unit testing only, NOT part of the
@@ -437,7 +474,13 @@ export function createMiddleware(
       latencyMs,
       // One value for this call, repeated on every retry, so it is charged once.
       idempotencyKey: randomUUID(),
-    }, resilience, { 'X-Api-Key': apiKey })
+    }, resilience && { ...resilience, isCharge: context.costCents > 0 }, { 'X-Api-Key': apiKey }).catch((error: unknown) => {
+      if (context.costCents > 0) cache.invalidate(apiKey)
+      throw error
+    })
+    // Calls that can't be charged have to be refused before the tool runs. So after a
+    // failed charge, and at the plan's limit, the next call checks the key again.
+    if (result?.rateLimited) cache.invalidate(apiKey)
 
     // P4.1 — fire `first_billed_call` once per (toolSlug, consumerId)
     // per process. Fire-and-forget; the helper handles dedupe and
