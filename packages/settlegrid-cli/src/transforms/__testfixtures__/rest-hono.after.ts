@@ -36,7 +36,7 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
       if (started || !(error instanceof SettleGridError)) throw error
       const refusal = c.json({ error: error.message }, error.statusCode)
       // Middleware may have set these for the route's own answer.
-      for (const name of ['cache-control', 'content-encoding', 'content-length', 'etag']) refusal.headers.delete(name)
+      for (const name of [...refusal.headers.keys()]) if (/^(.*cache-control|surrogate-control|content-(?!security|type).*|etag|expires|last-modified)$/.test(name)) refusal.headers.delete(name)
       c.res = undefined // or Hono keeps an answer that middleware already set, or copies its headers
       c.res = refusal
       return refusal

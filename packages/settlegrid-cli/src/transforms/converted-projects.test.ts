@@ -61,7 +61,7 @@ const call = async (path, key) => {
   const response = await request(path, { headers: { authorization: 'Bearer app', connection: 'close', ...(key && { 'x-api-key': key }) } }).catch(() => new Response('cut off'))
   const isRefusal = [401, 402].includes(response.status)
   const { error } = isRefusal ? await response.json().catch(() => ({})) : {}
-  const isForRoute = response.headers.get('cache-control')?.includes('public') || response.headers.get('etag') === 'x'
+  const isForRoute = !response.headers.get('content-type')?.startsWith('application/json') || JSON.stringify([...response.headers]).includes('for-route')
   const answer = isRefusal && (!error || isForRoute) ? 'wrong refusal' : response.status
   console.log(path + ' ' + (response.ok ? await response.text().catch(() => 'cut off') : answer))
   await new Promise((done) => setTimeout(done, 50)) // time for a charge that should not be made
@@ -80,7 +80,7 @@ ${exported} async (path, init) => {
 const EXPRESS_ROUTES = `
 app.use('/items', (req, res, next) => {
   if (!req.headers['x-api-key']) res.setHeader('content-encoding', 'gzip')
-  res.set({ 'cache-control': 'public, max-age=3600', etag: 'x' })
+  res.type('image/png').set(Object.fromEntries(['cache-control', 'cdn-cache-control', 'surrogate-control', 'content-disposition', 'etag', 'expires', 'last-modified'].map((name) => [name, 'for-route'])))
   next()
 })
 app.get('/items/:id', async (req, res) => { res.json({ id: req.params.id }) })
@@ -153,7 +153,7 @@ describe('converted REST projects', () => {
 const app = new Hono()
 for (const path of ['/items/*', '/early/*']) app.use(path, async (c, next) => { // like CORS middleware, sets a header first
   c.res.headers.set('x-app', 'yes')
-  if (!c.req.header('x-api-key')) c.header('content-length', '2')
+  if (!c.req.header('x-api-key')) for (const [name, value] of [['content-length', '2'], ['content-type', 'image/png'], ['last-modified', 'for-route']]) c.header(name, value)
   await next()
   const { status, headers } = c.res
   if ([401, 402].includes(status) && (!headers.has('x-app') || headers.has('content-length'))) console.log('wrong headers')
