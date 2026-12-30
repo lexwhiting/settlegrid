@@ -45,9 +45,10 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
 
   await fsp.writeFile(path.join(dir, 'stand-in.mjs'), STAND_IN)
   await fsp.writeFile(path.join(dir, 'calls.mts'), calls)
+  const run = (args: string[]) => promisify(execFile)(process.execPath, args, { cwd: dir, timeout: 20_000 }).catch(({ message, stdout, stderr }) => ({ stdout: `${stdout}\n${message}`, stderr }))
   await fsp.writeFile(path.join(dir, 'lists.js'), project.source.includes('import express') ? LISTS : LISTS.replace('const [onlyErrors, empty]', '[exports.onlyErrors, exports.empty]').replace('long.slice', 'exports.long.slice').replaceAll('export const ', 'exports.').replace('export ', ';'))
-  if (project.isTyped) await promisify(execFile)(process.execPath, [require.resolve('typescript/bin/tsc'), ...'--noEmit --strict --noImplicitAny false --allowJs --skipLibCheck --target es2018 --module nodenext app.ts'.split(' ')], { cwd: dir })
-  const { stdout, stderr } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts'], { cwd: dir, timeout: 20_000 })
+  if (project.isTyped) expect(await run([require.resolve('typescript/bin/tsc'), ...'--noEmit --strict --noImplicitAny false --allowJs --skipLibCheck --target es2018 --module nodenext app.ts'.split(' ')])).toEqual({ stdout: '', stderr: '' })
+  const { stdout, stderr } = await run(['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts'])
   return [...stdout.trim().split('\n'), ...(stderr.match(/^SettleGrid: .*/gm) ?? [])]
 }
 
@@ -147,8 +148,7 @@ describe('converted REST projects', () => {
   const check = async (project: Project, charged: Record<string, string>, free: Record<string, string>, others: { refused?: Record<string, string[]>; logged?: string[] } = {}) => {
     const { refused = {}, logged = [] } = others
     const calls = callAll(Object.keys({ ...charged, ...free }), Object.keys(refused))
-    const refusals = Object.entries(refused).flatMap(([route, answers]) => answers.map((answer) => `${route} ${answer}`))
-    expect((await convertAndRun(project, calls)).sort()).toEqual([...printed(charged, free), ...refusals, ...logged].sort())
+    expect((await convertAndRun(project, calls)).sort()).toEqual([...printed(charged, free), ...Object.entries(refused).flatMap(([route, answers]) => answers.map((answer) => `${route} ${answer}`)), ...logged].sort())
   }
 
   it.each([
