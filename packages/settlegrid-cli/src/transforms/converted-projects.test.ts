@@ -46,7 +46,7 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
   await fsp.writeFile(path.join(dir, 'stand-in.mjs'), STAND_IN)
   await fsp.writeFile(path.join(dir, 'calls.mts'), calls)
   const run = (args: string[]) => promisify(execFile)(process.execPath, args, { cwd: dir, timeout: 20_000 }).catch(({ message, stdout, stderr }) => ({ stdout: `${stdout}\n${message}`, stderr }))
-  await fsp.writeFile(path.join(dir, 'lists.js'), project.source.includes('import express') ? LISTS : LISTS.replace('const [onlyErrors, empty]', '[exports.onlyErrors, exports.empty]').replace('long.slice', 'exports.long.slice').replaceAll('export const ', 'exports.').replace('export ', ';'))
+  await fsp.writeFile(path.join(dir, 'lists.js'), project.source.includes('import express') ? LISTS : LISTS.replace('const [onlyErrors, empty, recovers]', '[exports.onlyErrors, exports.empty, exports.recovers]').replace('long.slice', 'exports.long.slice').replaceAll('export const ', 'exports.').replace('export ', ';'))
   if (project.isTyped) expect(await run([require.resolve('typescript/bin/tsc'), ...'--noEmit --strict --noImplicitAny false --allowJs --skipLibCheck --target es2018 --module nodenext app.ts'.split(' ')])).toEqual({ stdout: '', stderr: '' })
   const { stdout, stderr } = await run(['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts'])
   return [...stdout.trim().split('\n'), ...(stderr.match(/^SettleGrid: .*/gm) ?? [])]
@@ -58,8 +58,7 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
  */
 const callAll = (paths: string[], alsoRefused: string[]) => `
 import { request } from './app.js'
-const call = async (path, key) => {
-  // The app's own token must not be taken for the caller's key
+const call = async (path, key) => { // the app's own token must not be taken for the caller's key
   const response = await request(path, { headers: { authorization: 'Bearer app', connection: 'close', ...(key && { 'x-api-key': key }) } }).catch(() => new Response('cut off'))
   const isRefusal = [401, 402].includes(response.status)
   const { error } = isRefusal ? await response.json().catch(() => ({})) : {}
@@ -83,12 +82,13 @@ ${exported} async (path, init) => {
 const LISTS = `const allow = (req, res, next) => next()
 export const short = [allow, (req, res) => { res.send('short') }]
 export const long = [allow, [allow, (req, res) => { res.send('long') }], (error, req, res, next) => next(error), (error, req, res, next) => next(error)]
-export const [onlyErrors, empty] = [long.slice(2), []]
+export const [onlyErrors, empty, recovers] = [long.slice(2), [], [(req, res) => { req.path === '/list-file' ? res.sendFile('/no/such/file') : res.render('none.tpl') }, (error, req, res, next) => { res.end('local') }]]
 `
 const EXPRESS_ROUTES = `
 app.get('/short', lists.short)
 app.route('/long').get(lists.long)
 app.get('/free', (req, res) => { res.send('free') }, lists.onlyErrors)
+app.engine('tpl', () => {}); app.get(['/list-file', '/list-view'], lists.recovers)
 app.route('/open').get((req, res) => { res.send('open') }, lists.empty)
 app.use('/items', (req, res, next) => {
   if (req.headers['x-api-key'] !== 'good') res.set({ 'content-encoding': 'gzip', 'transfer-encoding': 'chunked', trailer: 'for-route' })
@@ -134,7 +134,7 @@ app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(
 `
 const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/short': 'short', '/long': 'long', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/free': 'free', '/open': 'open', '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
+const EXPRESS_FREE = { '/list-file': '500', '/list-view': '500', '/free': 'free', '/open': 'open', '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [

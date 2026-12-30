@@ -30,14 +30,14 @@ function billed<H extends ((...args: any[]) => any) | any[]>(handler: H, options
           req[charged] = req[charged] || served
           return served ? resolve() : reject(new Error('not served'))
         }
-        // The handler failed (res.sendFile() and res.render() call req.next), or left the request to another route: don't charge.
-        const passOn = (...args: unknown[]) => {
+        // The handler failed, or left the request to another route: don't charge. res.sendFile() and res.render() call req.next, which skips the rest of the route.
+        const passTo = (to: any) => (...args: unknown[]) => {
           settle((!args[0] || args[0] === 'route' || args[0] === 'router') && ended)
           req.next = outerNext
-          next(...args)
+          to(...args)
         }
-        const outerNext = req.next
-        req.next = passOn
+        const [outerNext, passOn] = [req.next, passTo(next)]
+        req.next = passTo(outerNext)
         let [answered, ended] = [false, false] // by the handler: not headers alone, an empty write, or what middleware sent before
         const watch = (send: any, isEnd: boolean) => (...args: any[]) => {
           const [isOpen, sent] = [!res.writableEnded && !res.destroyed && !req.socket?.destroyed, send.apply(res, args)]
