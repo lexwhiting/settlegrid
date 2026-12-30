@@ -28,6 +28,7 @@ beforeEach(() => {
   })
 })
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -79,9 +80,12 @@ describe.each([
       },
     ],
   ])('logs one line with only the code when %s puts the key and line breaks in its error', async (_from, code, answer) => {
+    vi.useFakeTimers()
     const stderr = vi.spyOn(console, 'error').mockImplementation(() => {})
     answerCharge(answer)
-    expect(await run()).toBe('result')
+    const reply = run()
+    await vi.advanceTimersByTimeAsync(10_000) // a failed request is tried again for 7 seconds
+    expect(await reply).toBe('result')
     expect(stderr.mock.calls).toEqual([[expect.stringMatching(new RegExp(`^.* was not confirmed \\(${code}\\)\\.$`))]])
     expect(String(stderr.mock.calls[0])).not.toMatch(/[\r\n]|sg_live_|forged/)
   })
