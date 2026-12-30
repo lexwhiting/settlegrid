@@ -292,17 +292,19 @@ function routePathOf(path: Path, depth = 0): Path | undefined {
   return isRoute ? (path.get('arguments.0') as Path) : undefined
 }
 
-/** Whether `path`, an expression, is a function. `undefined` if the file doesn't show it. */
-function isFunction(path: Path, depth = 0): boolean | undefined {
+type FunctionNode = { params: unknown[] }
+
+/** The function that `path`, an expression, is. `false` if it is something else, `undefined` if the file doesn't show it. */
+function functionOf(path: Path, depth = 0): FunctionNode | false | undefined {
   const { node, scope } = path
   if (depth > 20) return undefined
-  if (/^TS.*(Expression|Assertion)$/.test(node.type)) return isFunction(path.get('expression') as Path, depth + 1)
-  if (/^(ArrowFunctionExpression|FunctionDeclaration|FunctionExpression)$/.test(node.type)) return true
+  if (/^TS.*(Expression|Assertion)$/.test(node.type)) return functionOf(path.get('expression') as Path, depth + 1)
+  if (/^(ArrowFunctionExpression|FunctionDeclaration|FunctionExpression)$/.test(node.type)) return node as unknown as FunctionNode
   if (/^(Array|Binary|Object)Expression$|Literal$/.test(node.type)) return false
   const binding = node.type === 'Identifier' ? scope.getBinding(node.name) : undefined
-  if (binding?.constant && binding.path.isFunctionDeclaration()) return true
+  if (binding?.constant && binding.path.isFunctionDeclaration()) return binding.path.node
   const value = onlyValueOf(binding)
-  return value && isFunction(value, depth + 1)
+  return value && functionOf(value, depth + 1)
 }
 
 export interface MethodCall {
@@ -310,8 +312,8 @@ export interface MethodCall {
   router: RouterStatus
   /** The path argument, if the object comes from `app.route('/x')`. */
   routePath: unknown
-  /** For each argument, whether it is a function. */
-  functions: Array<boolean | undefined>
+  /** For each argument, the function it is. */
+  functions: Array<FunctionNode | false | undefined>
 }
 
 /** Every `object.method(argument)` call in a parsed file. */
@@ -332,7 +334,7 @@ export function findMethodCalls(file: unknown): Map<unknown, MethodCall> {
       const callee = calleeOf(path)
       if (!isMember(callee.node)) return
       const object = callee.get('object') as Path
-      const functions = (path.get('arguments') as Path[]).map((argument) => isFunction(argument))
+      const functions = (path.get('arguments') as Path[]).map((argument) => functionOf(argument))
       calls.set(path.node, { router: routerOf(object), routePath: routePathOf(object)?.node, functions })
     },
   } as never)

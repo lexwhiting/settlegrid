@@ -61,7 +61,7 @@ export type Codemod = (source: string, ctx: CodemodContext) => string
  */
 export function isAlreadyWrapped(source: string): boolean {
   return (
-    /from\s+['"]@settlegrid\/mcp(?:\/[^'"]*)?['"]/.test(source) ||
+    /(?:from\s+|require\s*\(\s*)['"]@settlegrid\/mcp(?:\/[^'"]*)?['"]/.test(source) ||
     /settlegrid\s*\.\s*init\s*\(/.test(source)
   )
 }
