@@ -62,7 +62,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
     const tooMany = () => errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
     const refuse = (...reason: [string, number, string]) => (withinIpLimit ? errorResponse(...reason) : tooMany())
     const rawKey = request.headers.get('x-api-key')
-    if (!withinIpLimit && !(await admitCheckedKey(rawKey))) return tooMany()
+    const place = withinIpLimit ? null : await admitCheckedKey(rawKey)
+    if (!withinIpLimit && !place) return tooMany()
 
     const body = await parseBody(request, meterSchema)
 
@@ -386,7 +387,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
       return errorResponse('This idempotency key was used for a different call.', 409, 'IDEMPOTENCY_KEY_REUSED')
     }
 
-    if (!withinIpLimit && !charge.isRepeat) await givePlaceBack(rawKey)
+    if (place && !charge.isRepeat) await givePlaceBack(rawKey, place)
 
     // The call was answered before this request, so it is charged above the limit too. It is
     // counted once it is charged: refused charges and repeats must not use up the limit.

@@ -16,7 +16,16 @@ import postgres from 'postgres'
 import { NextRequest } from 'next/server'
 
 const holder = vi.hoisted(() => ({ db: null as unknown }))
-const redis = vi.hoisted(() => ({ store: new Map<string, unknown>() }))
+const redis = vi.hoisted(() => ({
+  store: new Map<string, unknown>(),
+  now: 0, // seconds; only the windows of places end
+  afterCommand: undefined as undefined | (() => unknown),
+}))
+// The scripts of checked-key.ts. The stand-in below does what they do on a real Redis server, and runs no other.
+const TAKE_PLACE =
+  "local window = redis.call('hget', KEYS[1], 'window') if not window then window = ARGV[1] redis.call('hset', KEYS[1], 'window', window, 'taken', 0) redis.call('expire', KEYS[1], 60) end if tonumber(redis.call('hget', KEYS[1], 'taken')) >= tonumber(ARGV[2]) then return false end redis.call('hincrby', KEYS[1], 'taken', 1) return window"
+const GIVE_PLACE_BACK =
+  "if redis.call('hget', KEYS[1], 'window') == ARGV[1] then redis.call('hincrby', KEYS[1], 'taken', -1) end return 1"
 
 vi.mock('@/lib/db', () => ({ get db() { return holder.db } }))
 vi.mock('@/lib/redis', () => {
@@ -32,13 +41,19 @@ vi.mock('@/lib/redis', () => {
     incrby: async (key: string, by: number) => add(key, by),
     decrby: async (key: string, by: number) => add(key, -by),
     del: async (key: string) => void redis.store.delete(key),
-    pipeline: () => {
-      const results: number[] = []
-      return {
-        incrby: (key: string, by: number) => results.push(add(key, by)),
-        expire: () => results.push(1),
-        exec: async () => results,
+    eval: async (script: string, [key]: string[], [window, limit]: [string, number]) => {
+      if (script !== TAKE_PLACE && script !== GIVE_PLACE_BACK) throw new Error('unknown script')
+      let places = redis.store.get(key) as { window: string; taken: number; ends: number } | undefined
+      if (places && places.ends <= redis.now) places = undefined
+      let result: unknown = 1
+      if (script === GIVE_PLACE_BACK) {
+        if (places?.window === window) places.taken--
+      } else {
+        if (!places) redis.store.set(key, (places = { window, taken: 0, ends: redis.now + 60 }))
+        result = places.taken < limit ? (places.taken++, places.window) : null
       }
+      await redis.afterCommand?.()
+      return result
     },
   }
   return { getRedis: () => client, tryRedis: async (fn: () => Promise<unknown>) => fn() }
@@ -65,6 +80,7 @@ import { POST as meter } from '@/app/api/sdk/meter/route'
 import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/route'
 import { checkBudget, deductCreditsRedis, incrementPeriodSpend, recordInvocationAsync } from '@/lib/metering'
 import { publishedCallPriceCents } from '@/app/api/sdk/general-credit'
+import { admitCheckedKey } from '@/app/api/sdk/checked-key'
 import { detectFraud } from '@/lib/fraud'
 import { checkRateLimit, checkTieredRateLimit } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
@@ -153,6 +169,7 @@ afterAll(async () => {
 async function setup(opts: { tool?: number | null; general?: number; pricing?: unknown; limit?: number }) {
   const { tool = null, general = 0, pricing = PRICE, limit = null } = opts
   redis.store.clear()
+  redis.afterCommand = undefined
   await pg.exec('TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations, referrals')
   await pg.exec(`
     INSERT INTO developers (id) VALUES ('${DEV}');
@@ -700,11 +717,46 @@ describe('SDK charges above a rate limit', () => {
     query.mockRestore()
     await checkKey() // makes no room
     expect(await send(call)).toEqual([429, false])
-    const places = [...redis.store.keys()].find((key) => key.includes('places'))!
-    expect(redis.store.get(places)).toBe(1000) // the refused requests took none
-    redis.store.delete(places) // expires after a minute
+    redis.now += 60
     expect(await send(call)).toEqual([200, true])
     expect(await money()).toMatchObject({ tool: 70, developer: 30, calls: 6 })
+  }, 20_000)
+
+  it.each([
+    ['/sdk/meter', meter],
+    ['/sdk/meter-with-metadata', meterWithMetadata],
+  ])('%s: a request that is still running when its minute ends makes no extra room in the next one', async (_name, route) => {
+    await setup({ tool: 1000 })
+    await checkKey()
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
+    const takeAll = async () => {
+      let taken = 0
+      while (taken < 1100 && (await admitCheckedKey(KEY))) taken++
+      return taken
+    }
+    /** Ends the minute after the next command, when `then` runs before the request goes on. */
+    const endMinute = (then?: () => unknown) => {
+      redis.afterCommand = async () => {
+        redis.afterCommand = undefined
+        redis.now += 60
+        await then?.()
+      }
+    }
+    expect(await takeAll()).toBe(1000)
+    endMinute()
+    const atTheEnd = await Promise.all(Array.from({ length: 20 }, () => charge(5, {}, route)))
+    expect(atTheEnd.map(({ status }) => status).sort()).toEqual([...Array(19).fill(200), 429]) // one came before the end
+    expect(await takeAll()).toBe(1000) // the 19 charges gave theirs back
+
+    redis.now += 60
+    endMinute(() => admitCheckedKey(KEY)) // another request opens the next minute
+    expect((await charge(5, {}, route)).status).toBe(200)
+    expect(await takeAll()).toBe(999)
+
+    redis.now += 60
+    endMinute()
+    expect((await charge(5, {}, route)).status).toBe(200) // nobody has opened the next one
+    expect(await takeAll()).toBe(1000)
   }, 20_000)
 
   it('refuses what moves no money: free calls and test calls above a limit, and requests without a key', async () => {
