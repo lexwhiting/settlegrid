@@ -8,8 +8,12 @@ import { buildSettlegridInitStatement, SETTLEGRID_MCP_IMPORT } from './shared.js
 
 type Argument = Parameters<JSCodeshift['callExpression']>[1][number]
 
-export function buildBilledCall(j: JSCodeshift, handler: Argument, method: string, helper = 'billed') {
-  return j.callExpression(j.identifier(helper), [handler, j.objectExpression([j.property('init', j.identifier('method'), j.literal(method))])])
+/** Build `billed(handler, { method })`. `method` is a name or an expression. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function buildBilledCall(j: JSCodeshift, handler: Argument, method: any, helper = 'billed') {
+  const name = typeof method === 'string' ? j.literal(method) : method
+  const options = j.objectExpression([j.property('init', j.identifier('method'), name)])
+  return j.callExpression(j.identifier(helper), [handler, options])
 }
 
 /** Whether the file has a variable, function or parameter with this name. */
@@ -21,42 +25,47 @@ function usesName(j: JSCodeshift, root: Collection, name: string): boolean {
 
 /** A CommonJS file: an `import` in it would be a syntax error. */
 function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean {
-  if (!/\.jsx?$/.test(filename)) return /\.cjs$/.test(filename)
+  if (!/\.(jsx?|cts)$/.test(filename)) return /\.cjs$/.test(filename)
   const esm = [j.ImportDeclaration, j.ExportNamedDeclaration, j.ExportDefaultDeclaration, j.ExportAllDeclaration]
   if (esm.some((type) => root.find(type as typeof j.ImportDeclaration).length > 0)) return false
   return ['require', 'module', 'exports'].some((name) => usesName(j, root, name))
 }
 
 /**
- * Parse `source`, let `billHandlers` change its handlers, and add the helpers that it returns. A file that is
- * already monetized, can't be parsed or has no handler to bill is returned as it is.
+ * Parse `source`, let `billHandlers` change its handlers, and add the helpers that it returns: `undefined` if it
+ * changed nothing. A file that is already monetized, can't be parsed or has no handler to bill is returned as it is.
  */
-export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[]): string {
+export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[] | undefined): string {
   if (isAlreadyWrapped(source)) return source
-  const j = jscodeshift.withParser('tsx')
+  // The printer would join a `#!` line and the line after it.
+  const shebang = /^#!.*\r?\n/.exec(source)?.[0] ?? ''
+  const code = source.slice(shebang.length)
+  // `<string>value` is a cast in a .ts file, and JSX in every other kind of file.
+  const j = jscodeshift.withParser(/\.[mc]?ts$/.test(ctx.filename) ? 'ts' : 'tsx')
   let root: Collection
   try {
-    root = j(source)
+    root = j(code)
   } catch {
     // Unparseable TS/JS — don't break the run because of one file.
     return source
   }
   const helpers = billHandlers(j, root)
-  if (helpers.length === 0) return source
-  addBilling(j, root, source, ctx, helpers)
-  return root.toSource({ quote: 'single' })
+  if (!helpers) return source
+  addBilling(j, root, code, ctx, helpers)
+  return shebang + root.toSource({ quote: 'single' })
 }
 
 /** Add the SDK import, `const sg = settlegrid.init(…)` and the helpers after the imports at the top, in reach of every handler. */
 function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: CodemodContext, helpers: BilledHelper[]): void {
   const original = j(code) // declaring one of its names again would stop the file from loading
-  for (const name of ['SettleGridError', 'settlegrid', 'sg', ...helpers.map((helper) => helper.name)]) {
+  const imported = helpers.some((helper) => helper.body.includes('SettleGridError')) ? ['SettleGridError', 'settlegrid'] : ['settlegrid']
+  for (const name of [...imported, 'sg', ...helpers.map((helper) => helper.name)]) {
     if (usesName(j, original, name)) throw new Error(`the file already uses the name "${name}"`)
   }
   const commonJs = isCommonJs(j, root, ctx.filename)
   const [start, end] = commonJs ? ['const', `= require('${SETTLEGRID_MCP_IMPORT}')`] : ['import', `from '${SETTLEGRID_MCP_IMPORT}'`]
   const parse = (statements: string) => j(statements).get().node.program.body
-  const added = [...parse(`${start} { SettleGridError, settlegrid } ${end}`), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
+  const added = [...parse(`${start} { ${imported.join(', ')} } ${end}`), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
 
   const body: ASTNode[] = root.get().node.program.body
   // Only the ones at the top: a later import can follow a route.

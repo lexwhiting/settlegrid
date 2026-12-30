@@ -25,14 +25,14 @@ function billed<H extends ((...args: any[]) => any) | any[]>(handler: H, options
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
       await sg.wrap(() => new Promise<void>((resolve, reject) => {
-        const settle = (ok: boolean) => {
-          served = served ?? (ok && res.statusCode < 400 && !req[charged])
-          req[charged] = req[charged] || served
-          return served ? resolve() : reject(new Error('not served'))
+        const settle = (ok: boolean, isFinal = true) => {
+          if (isFinal || !ok) served = served ?? (ok && res.statusCode < 400 && (req[charged] ?? settle) === settle)
+          if (served ?? ok) req[charged] = req[charged] ?? settle
+          return served === undefined ? undefined : served ? resolve() : reject(new Error('not served'))
         }
         // The handler failed, or left the request to another route: don't charge. res.sendFile() and res.render() call req.next, which skips the rest of the route.
         const passTo = (to: any) => (...args: unknown[]) => {
-          settle((!args[0] || args[0] === 'route' || args[0] === 'router') && ended)
+          settle((!args[0] || args[0] === 'route' || args[0] === 'router') && ended, res.headersSent)
           req.next = outerNext
           to(...args)
         }

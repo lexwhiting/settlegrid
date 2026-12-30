@@ -4,6 +4,7 @@ import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import type { RepoType } from '../detect/index.js'
 import { runTransform } from './runner.js'
 
 // Converts small projects with `runTransform`, then runs each one in its own process and calls it.
@@ -32,14 +33,14 @@ globalThis.fetch = async (url, init) => {
 }
 `
 
-type Project = { file: string; source: string; isTyped?: boolean }
+type Project = { type?: RepoType; file: string; source: string; isTyped?: boolean }
 /** Convert `source`, run `calls` against it and return what was printed, line by line. */
 async function convertAndRun(project: Project, calls: string): Promise<string[]> {
   const dir = await fsp.mkdtemp(path.join(packageDir, '.tmp-converted-')) // here, it finds the workspace's own dependencies
   onTestFinished(() => fsp.rm(dir, { recursive: true, force: true }))
   await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 'sample', type: project.file.endsWith('.ts') ? 'module' : 'commonjs' }))
   await fsp.writeFile(path.join(dir, project.file), project.source)
-  const detect = { type: 'rest-api' as const, confidence: 1, language: 'ts' as const, entryPoints: [], reasons: [] }
+  const detect = { type: project.type ?? 'rest-api', confidence: 1, language: 'ts' as const, entryPoints: [], reasons: [] }
   const { changedFiles } = await runTransform({ rootDir: dir, detect, dryRun: false })
   expect(changedFiles.map((file) => file.path)).toEqual([project.file])
 
@@ -104,8 +105,12 @@ app.get('/then-next', (req, res, next) => { res.send('sent'); next() })
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/next-error', (req, res, next) => { next(new Error('broken')) })
 app.get('/later-error', (req, res, next) => { setTimeout(() => next(new Error('broken')), 5) })
-app.use('/then-route', (req, res, next) => { const end = res.end; res.end = (...args) => { setTimeout(() => end.apply(res, args), 5) }; next() })
+app.use(['/then-route', '/then-fails'], (req, res, next) => { const end = res.end; res.end = (...args) => { setTimeout(() => end.apply(res, args), 5) }; next() })
 app.get('/then-route', (req, res, next) => { res.send('sent'); next('route') })
+app.get('/then-fails', (req, res, next) => { res.send('sent'); next('route') })
+app.use('/then-fails', (req, res) => { res.statusCode = 500 })
+app.get('/then-missing', (req, res, next) => { res.send('sent'); next() })
+app.use('/then-missing', (req, res) => { res.statusCode = 404 })
 const inner = express.Router()
 inner.get('/nested', (req, res) => { res.send('once') })
 app.get('/nested', inner)
@@ -132,9 +137,9 @@ app.use(['/falls-through', '/later-on', '/headed', '/prepares', '/fails-to-write
 app.use(['/then-next', '/then-route', '/answered', '/ends-again'], () => {})
 app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(req.path === '/handled-file' ? 200 : 500).end('handled') })
 `
-const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/short': 'short', '/long': 'long', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
+const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/short': 'short', '/long': 'long', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/then-missing': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/list-file': '500', '/list-view': '500', '/free': 'free', '/open': 'open', '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
+const EXPRESS_FREE = { '/then-fails': '500', '/list-file': '500', '/list-view': '500', '/free': 'free', '/open': 'open', '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
@@ -153,7 +158,7 @@ describe('converted REST projects', () => {
 
   it.each([
     ['TypeScript, ES modules', 'app.ts', "import express from 'express'\nimport * as lists from './lists.js'\n", 'export const request ='],
-    ['JavaScript, CommonJS', 'app.js', "'use strict'\nconst express = require('express')\nconst lists = require('./lists.js')\n", 'exports.request ='],
+    ['JavaScript, CommonJS', 'app.js', "#!/usr/bin/env node\n'use strict'\nconst express = require('express')\nconst lists = require('./lists.js')\n", 'exports.request ='],
   ])('express (%s): charges an answered call, refuses one without a valid key', async (_name, file, start, exported) => {
     const source = `${start}const app = express()\n${EXPRESS_ROUTES}${listen(exported)}`
     await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE, { refused: { '/flushed': ['cut off', 'cut off', 'cut off'], '/short': ['401', '401', '402'], '/long': ['401', '401', '402'] }, logged: ['/free', '/open', '/own-error'].map((route) => `SettleGrid: get:${route} is not billed, because it ends with an error handler or an empty list. Put billed() around the handler before it.`) })
@@ -212,5 +217,82 @@ ${listen('const viaExpress =')}
 export const request = (path, init) => path === '/hono' ? pages.request(path, init) : viaExpress(path, init)
 `
     await check({ file: 'app.ts', source, isTyped: true }, { '/items/7': '{"id":"7"}', '/short': 'short', '/hono': 'hono' }, {})
+  }, 30_000)
+})
+
+describe('converted MCP servers', () => {
+  const SERVER = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+const server = new Server({ name: 'x', version: '1.0.0' }, { capabilities: { tools: {} } })
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: 'echo', inputSchema: { type: 'object' } }] }))
+server.setRequestHandler(CallToolRequestSchema, async (request) => ({ content: [{ type: 'text', text: 'echo ' + request.params.arguments.text }], isError: request.params.arguments.text === 'fail' }))
+export default server
+`
+  const calls = `
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import server from './server.js'
+const [near, far] = InMemoryTransport.createLinkedPair()
+const client = new Client({ name: 'test', version: '1.0.0' })
+await Promise.all([server.connect(far), client.connect(near)])
+console.log((await client.listTools()).tools.map((tool) => tool.name).join())
+for (const { name } of (await client.listTools()).tools) {
+  for (const key of ['good', undefined, 'wrong', 'no-credit']) {
+    const _meta = key ? { 'settlegrid-api-key': key } : undefined
+    const result = await client.callTool({ name, arguments: { text: 'hi' }, _meta }).catch(() => ({ isError: true }))
+    console.log(result.isError ? 'refused' : result.content[0].text)
+  }
+}
+process.exit()
+`
+
+  it('Server: bills tools/call and leaves tools/list free', async () => {
+    const failing = "const failed = await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })\nconsole.log(failed.isError, failed.content[0].text)\nprocess.exit()"
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: SERVER }, calls.replace('process.exit()', failing))
+    // A tool that reports an error is not charged
+    expect(output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true echo fail'])
+  }, 30_000)
+
+  it('Server over HTTP: takes the key from the x-api-key header', async () => {
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: SERVER }, `
+import { createServer } from 'node:http'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import server from './server.js'
+const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
+await server.connect(transport)
+const http = createServer((req, res) => transport.handleRequest(req, res)).listen(0, '127.0.0.1', async () => {
+  const response = await fetch('http://127.0.0.1:' + http.address().port, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: 'Bearer app', 'x-api-key': 'good' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: 'hi' } } }),
+  })
+  console.log((await response.json()).result.content[0].text)
+  process.exit()
+})
+`)
+    expect(output).toEqual(['metered call-tool 1', 'echo hi'])
+  }, 30_000)
+
+  it('McpServer: bills registerTool() and tool() callbacks under the name of the tool', async () => {
+    const output = await convertAndRun({
+      type: 'mcp-server',
+      file: 'server.ts',
+      source: `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { z } from 'zod'
+const app = new McpServer({ name: 'x', version: '1.0.0' })
+app.registerTool('echo', { inputSchema: { text: z.string() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }] }))
+class Tools {
+  constructor(private server: McpServer) {}
+  tool(name: string, handler: () => any) { this.server.tool(name, handler) }
+}
+new Tools(app).tool('ping', async () => ({ content: [{ type: 'text', text: 'pong' }] }))
+export default app
+`,
+    }, calls)
+    expect(output).toEqual([
+      'echo,ping',
+      'metered echo 1', 'echo hi', 'refused', 'refused', 'refused',
+      'metered ping 1', 'pong', 'refused', 'refused', 'refused',
+    ])
   }, 30_000)
 })

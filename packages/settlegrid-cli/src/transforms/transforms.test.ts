@@ -206,9 +206,9 @@ describe('codemod hostile-review regression guards', () => {
     // registers handlers here must still get `const sg = …` hoisted
     // above the first `sg.wrap(…)` reference.
     const before = `import { server } from './setup.js'
-import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
+server.setRequestHandler(CallToolRequestSchema, async () => ({ content: [] }))
 `
     const after = addMcpTransform(before, {
       filename: 'handlers.ts',
@@ -224,10 +224,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
   it('add-mcp: matches `new namespace.Server()` namespace-import callees', () => {
     // Repro for Finding 7 ("MCP namespace constructors not matched").
     const before = `import * as sdk from '@modelcontextprotocol/sdk/server/index.js'
-import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 
 const server = new sdk.Server({ name: 'ns', version: '0.0.0' })
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
+server.setRequestHandler(CallToolRequestSchema, async () => ({ content: [] }))
 `
     const after = addMcpTransform(before, {
       filename: 'ns.ts',
@@ -244,15 +244,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
 import * as schemas from '@modelcontextprotocol/sdk/types.js'
 
 const server = new Server({ name: 'mem', version: '0.0.0' })
-server.setRequestHandler(schemas.ListToolsRequestSchema, async () => ({ tools: [] }))
+server.setRequestHandler(schemas.CallToolRequestSchema, async () => ({ content: [] }))
 `
     const after = addMcpTransform(before, {
       filename: 'mem.ts',
       toolSlug: 'mem-sample',
     })
-    // Both "list-tools" kebab output and NOT the raw identifier.
-    expect(after).toContain("method: 'list-tools'")
-    expect(after).not.toContain("method: 'ListToolsRequestSchema'")
+    // Both "call-tool" kebab output and NOT the raw identifier.
+    expect(after).toContain("method: 'call-tool'")
+    expect(after).not.toContain("method: 'CallToolRequestSchema'")
   })
 
   it('add-rest: does NOT wrap non-function handler args (looksLikeFunction guard)', () => {
@@ -474,6 +474,82 @@ app.listen(3000)
     run(() => app, { init: () => ({ wrap }) }, () => {}, true)
     app.get.mock.lastCall?.at(-1)({ headers: {} }, {})
     expect(wrap).toHaveBeenCalledWith(expect.any(Function), { method: 'get:/things' })
+  })
+
+  it('add-rest: converts a .ts file with a `<type>value` cast', () => {
+    const before = "import express from 'express'\nconst port = <string>process.env.PORT\nconst app = express()\napp.get('/things', handler)\n"
+    const after = addRestTransform(before, { filename: 'app.ts', toolSlug: 'x' })
+    expect(after).toContain("app.get('/things', billed(handler, {")
+  })
+
+  const MCP = "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'; import { CallToolRequestSchema as Call, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'; "
+  const mcp = (source: string) => {
+    const reports: string[] = []
+    const after = addMcpTransform(`#!/usr/bin/env node\n${MCP}\n${source}`, { filename: 'a.ts', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })
+    return { billed: after.match(/billed\(\w+, \{\s+method: [^\n]+/g)?.map((call) => call.replace(/\s+/g, ' ')) ?? [], reports }
+  }
+
+  it.each([
+    ["const a = new McpServer(info); a['registerTool']('x', {}, run)", "billed(run, { method: 'x'"],
+    ["export const add = (s: McpServer) => s!.tool(NAME, run)", 'billed(run, { method: NAME'],
+    ["class A { server = new McpServer(info); init() { this.server?.tool('x', run) } }", "billed(run, { method: 'x'"],
+    ["server.setRequestHandler(Call, run)", "billed(run, { method: 'call-tool'"],
+    ["server.setRequestHandler('tools/call', run)", "billed(run, { method: 'call-tool'"],
+  ])('add-mcp: bills the tool in %j', (source, billed) => {
+    expect(mcp(source)).toEqual({ billed: [billed], reports: [] })
+  })
+
+  it.each([
+    ["server.tool('x', run)", 'tool'],
+    ["class A extends McpServer { add() { this.tool('x', run) } }", 'tool'],
+    ["const a = new McpServer(info); a.tool(...tool)", 'tool'],
+    ["const a = new McpServer(info); a.tool(names[i++], run)", 'tool'],
+    ["const a = new McpServer(info); a.experimental.tasks.registerToolTask('x', {}, run)", 'registerToolTask'],
+    ["registered.update({ callback: run })", 'update'],
+    ["server.setRequestHandler(z.object({ method: z.literal('tools/call') }), run)", 'setRequestHandler'],
+    ["server.setRequestHandler(MyCallSchema, run)", 'setRequestHandler'],
+    ["s.tool('x', run as any)", 'tool'],
+    ["s.tool(...tool)", 'tool'],
+    ["const a = new McpServer(info); a.registerTool(defs[i++].name, {}, run)", 'registerTool'],
+  ])('add-mcp: lists what it does not convert in %j', (source, method) => {
+    expect(mcp(source)).toEqual({ billed: [], reports: [`these look like tools but are not converted: ${method}() (line 3)`] })
+  })
+
+  it('add-mcp: bills a tool once when its server also has a handler for all calls', () => {
+    expect(mcp("const a = new McpServer(info); a.tool('x', run)\na.server.setRequestHandler(Call, log)")).toEqual({
+      billed: ["billed(run, { method: 'x'"],
+      reports: ['these look like tools but are not converted: setRequestHandler() (line 4)'],
+    })
+  })
+
+  it('add-mcp: bills a call once when a second handler can run the first', () => {
+    expect(mcp("server.setRequestHandler(Call, run)\nserver.setRequestHandler(Call, log)")).toEqual({
+      billed: ["billed(run, { method: 'call-tool'"],
+      reports: ['these look like tools but are not converted: setRequestHandler() (line 4)'],
+    })
+  })
+
+  it.each([
+    ["const { z } = require('zod')", 'const { settlegrid } = require('],
+    ["import { z } from 'zod'", 'import { settlegrid } from '],
+  ])('add-mcp: a .cts file with %j loads the SDK the same way', (line, sdk) => {
+    const source = `${line}\nserver.setRequestHandler('tools/call', run)\n`
+    expect(addMcpTransform(source, { filename: 'a.cts', toolSlug: 'x' })).toContain(sdk)
+  })
+
+  it('add-mcp: lists a method that is passed on', () => {
+    expect(mcp('const add = server.registerTool.bind(server)\nserver.tool.call(server, x)').reports.join()).toContain('registerTool (line 3), tool (line 4)')
+  })
+
+  it('add-mcp: leaves other calls alone', () => {
+    expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x'); program.tool('x', 'text'); expect(server.registerTool).toHaveBeenCalled()")).toEqual({ billed: [], reports: [] })
+  })
+
+  it('add-rest: reports the right line in a file that starts with `#!`', () => {
+    const reports: string[] = []
+    const before = "#!/usr/bin/env node\nexport default (app) => app.get('/things', handler)\n"
+    expect(addRestTransform(before, { filename: 'app.js', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })).toBe(before)
+    expect(reports.join()).toContain('get /things (line 2)')
   })
 
   it('stops instead of declaring a name the file already uses', () => {

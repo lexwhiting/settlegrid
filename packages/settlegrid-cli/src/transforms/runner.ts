@@ -191,7 +191,7 @@ export async function runTransform(
       changedFiles,
       skipped,
       addedDependencies: {},
-      envVarsRequired: ['SETTLEGRID_API_KEY'],
+      envVarsRequired: [],
     }
   }
 
@@ -201,7 +201,7 @@ export async function runTransform(
   // included because the glob covers all JS/TS family files.
   let files: string[]
   try {
-    files = await fg(['**/*.{ts,tsx,js,jsx,mjs,cjs}'], {
+    files = await fg(['**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}'], {
       cwd: absRoot,
       onlyFiles: true,
       ignore: IGNORE_GLOBS,
@@ -260,15 +260,17 @@ export async function runTransform(
         skipped.push({ path: entry.path, reason: `write failed: ${msg}` })
       }
     }
-    // package.json update is best-effort: if it fails (read-only, etc.)
-    // we record the failure but still return the successful writes so
-    // the user knows what landed.
+  }
+
+  const changed = input.dryRun ? changedFiles : actuallyChanged
+  // Nothing uses the SDK if no file was converted.
+  const addedDependencies: Record<string, string> = changed.length > 0 ? { '@settlegrid/mcp': SETTLEGRID_MCP_RANGE } : {}
+  // package.json update is best-effort: if it fails (read-only, etc.)
+  // we record the failure but still return the successful writes so
+  // the user knows what landed.
+  for (const [name, range] of input.dryRun ? [] : Object.entries(addedDependencies)) {
     try {
-      await addPackageDependency(
-        absRoot,
-        '@settlegrid/mcp',
-        SETTLEGRID_MCP_RANGE,
-      )
+      await addPackageDependency(absRoot, name, range)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       skipped.push({ path: 'package.json', reason: `write failed: ${msg}` })
@@ -276,9 +278,9 @@ export async function runTransform(
   }
 
   return {
-    changedFiles: input.dryRun ? changedFiles : actuallyChanged,
+    changedFiles: changed,
     skipped,
-    addedDependencies: { '@settlegrid/mcp': SETTLEGRID_MCP_RANGE },
-    envVarsRequired: ['SETTLEGRID_API_KEY'],
+    addedDependencies,
+    envVarsRequired: [],
   }
 }

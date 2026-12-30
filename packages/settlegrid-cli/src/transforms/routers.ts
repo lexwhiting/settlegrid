@@ -14,14 +14,14 @@ const traverse = (babelTraverse as unknown as { default?: typeof babelTraverse }
 
 export type RestFramework = 'express' | 'fastify' | 'hono' | 'koa'
 
-/** The framework of a router, `null` for what is certainly not one, `undefined` if the file doesn't show it. */
-export type RouterStatus = RestFramework | null | undefined
+/** What `object.method()` is called on: a router, an `McpServer`, `null` for what is certainly neither, `undefined` if the file doesn't show it. */
+export type RouterStatus = RestFramework | 'mcp' | null | undefined
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Path = NodePath<any>
 
 /** The exports of each package that create a router, and those that are the type of one. */
-const PACKAGES: Record<string, { framework: RestFramework; creators: string[]; types: string[] }> = {
+const PACKAGES: Record<string, { framework: RestFramework | 'mcp'; creators: string[]; types: string[] }> = {
   express: { framework: 'express', creators: ['default', 'Router'], types: ['Application', 'Express', 'IRouter', 'Router'] },
   'express-promise-router': { framework: 'express', creators: ['default'], types: [] },
   fastify: { framework: 'fastify', creators: ['default', 'fastify'], types: ['FastifyInstance'] },
@@ -31,6 +31,8 @@ const PACKAGES: Record<string, { framework: RestFramework; creators: string[]; t
   '@hono/zod-openapi': { framework: 'hono', creators: ['OpenAPIHono'], types: ['OpenAPIHono'] },
   '@koa/router': { framework: 'koa', creators: ['default', 'Router'], types: ['default', 'Router'] },
   'koa-router': { framework: 'koa', creators: ['default'], types: ['default'] },
+  '@modelcontextprotocol/sdk/server/mcp.js': { framework: 'mcp', creators: ['McpServer'], types: ['McpServer'] },
+  '@modelcontextprotocol/sdk/server/mcp': { framework: 'mcp', creators: ['McpServer'], types: ['McpServer'] },
 }
 
 /** Packages that call routes instead of serving them: `axios.post('/x', body)`. */
@@ -196,6 +198,8 @@ function fieldStatus(path: Path): RouterStatus {
   const parameters = ((constructor?.get('params') ?? []) as Path[]).filter((p) => p.node.type === 'TSParameterProperty')
   const field = members.find((member) => member.isClassProperty() && !member.node.static && keyName(member.node) === name)
   const parameter = parameters.map((p) => p.get('parameter') as Path).find((p) => p.node.name === name)
+  // `server = new McpServer()` gives the field that type. Agents built on Cloudflare's `McpAgent` are written like this.
+  if (field?.node.value && routerOf(field.get('value') as Path) === 'mcp') return 'mcp'
   return typeStatus((field ?? parameter ?? path) as Path)
 }
 
@@ -308,12 +312,15 @@ function functionOf(path: Path, depth = 0): FunctionNode | false | undefined {
 }
 
 export interface MethodCall {
+  method: string | undefined
   /** Whether the object that the method is called on is a router. */
   router: RouterStatus
   /** The path argument, if the object comes from `app.route('/x')`. */
   routePath: unknown
   /** For each argument, the function it is. */
   functions: Array<FunctionNode | false | undefined>
+  /** The package export that the first argument stands for. */
+  firstArgument: Export | undefined
 }
 
 /** Every `object.method(argument)` call in a parsed file. */
@@ -334,8 +341,14 @@ export function findMethodCalls(file: unknown): Map<unknown, MethodCall> {
       const callee = calleeOf(path)
       if (!isMember(callee.node)) return
       const object = callee.get('object') as Path
-      const functions = (path.get('arguments') as Path[]).map((argument) => functionOf(argument))
-      calls.set(path.node, { router: routerOf(object), routePath: routePathOf(object)?.node, functions })
+      const args = path.get('arguments') as Path[]
+      calls.set(path.node, {
+        method: keyName(callee.node),
+        router: routerOf(object),
+        routePath: routePathOf(object)?.node,
+        functions: args.map((argument) => functionOf(argument)),
+        firstArgument: args[0] && exportOf(args[0]),
+      })
     },
   } as never)
   return calls

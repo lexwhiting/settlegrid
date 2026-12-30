@@ -46,14 +46,14 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'takes' | 'setup'
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
       await sg.wrap(() => new Promise/*:: <void>*/((resolve, reject) => {
-        const settle = (ok/*: boolean*/) => {
-          served = served ?? (ok && res.statusCode < 400 && !req[charged])
-          req[charged] = req[charged] || served
-          return served ? resolve() : reject(new Error('not served'))
+        const settle = (ok/*: boolean*/, isFinal = true) => {
+          if (isFinal || !ok) served = served ?? (ok && res.statusCode < 400 && (req[charged] ?? settle) === settle)
+          if (served ?? ok) req[charged] = req[charged] ?? settle
+          return served === undefined ? undefined : served ? resolve() : reject(new Error('not served'))
         }
         // The handler failed, or left the request to another route: don't charge. res.sendFile() and res.render() call req.next, which skips the rest of the route.
         const passTo = (to/*: any*/) => (...args/*: unknown[]*/) => {
-          settle((!args[0] || args[0] === 'route' || args[0] === 'router') && ended)
+          settle((!args[0] || args[0] === 'route' || args[0] === 'router') && ended, res.headersSent)
           req.next = outerNext
           to(...args)
         }
@@ -155,9 +155,9 @@ function withoutCast(node: any): any {
  * and so is a route whose handler can't be told, or that is on a Fastify or Koa router.
  * Files with no route registrations are returned unchanged.
  */
-export const addRestTransform: Codemod = (source, ctx) => monetize(source, ctx, (j, root) => billRoutes(j, root, ctx))
+export const addRestTransform: Codemod = (source, ctx) => monetize(source, ctx, (j, root) => billRoutes(j, root, source, ctx))
 
-function billRoutes(j: JSCodeshift, root: Collection, ctx: CodemodContext): BilledHelper[] {
+function billRoutes(j: JSCodeshift, root: Collection, source: string, ctx: CodemodContext): BilledHelper[] | undefined {
   // Candidate calls: anything matching `<expr>.<verb>(...)` with at least
   // one arg. Handler/arity-splitting happens below so we can distinguish
   // chain form from direct form and reject non-function handler args.
@@ -200,14 +200,16 @@ function billRoutes(j: JSCodeshift, root: Collection, ctx: CodemodContext): Bill
     // An object or a string in the handler's place is not a handler.
     const isHandler = functions[args.length - 1] ?? looksLikeFunction(withoutCast(handler))
 
-    if (!router || router === 'fastify' || router === 'koa' || !isHandler || isUnclear || isErrorHandler || (args.length === 1 && !isChain)) {
+    if (!router || router === 'mcp' || router === 'fastify' || router === 'koa' || !isHandler || isUnclear || isErrorHandler || (args.length === 1 && !isChain)) {
       // On a router, `app.get('setting')` is no route, any other call can be one.
       // On something the file doesn't show, only a path with a function is
       // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
       const looksLikeRoute = router
         ? args.length > 1 || isChain || isHandler
         : router === undefined && isHandler && literalPath?.startsWith('/') && (args.length > 1 || isChain)
-      if (looksLikeRoute) notConverted.push(`${verb} ${(!isUnclear && literalPath) || '(path not found)'} (line ${p.node.loc?.start.line})`)
+      // `monetize` parses the file without its `#!` line.
+      const line = (p.node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0)
+      if (looksLikeRoute) notConverted.push(`${verb} ${(!isUnclear && literalPath) || '(path not found)'} (line ${line})`)
       return
     }
 
@@ -220,6 +222,7 @@ function billRoutes(j: JSCodeshift, root: Collection, ctx: CodemodContext): Bill
     ctx.onSkip?.(`these look like routes but are not converted: ${notConverted.join(', ')}`)
   }
 
+  if (routes.length === 0) return undefined
   const used = [...new Set(routes.map((route) => route.framework))]
   const nameFor = (framework: string) => used.length === 1 ? 'billed' : `billed${framework[0].toUpperCase()}${framework.slice(1)}`
   for (const { framework, bill } of routes) bill(nameFor(framework))
