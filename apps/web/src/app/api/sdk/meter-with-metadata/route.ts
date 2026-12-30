@@ -9,7 +9,7 @@ import { logger } from '@/lib/logger'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { countInPeriod, leftInPeriodCents } from '../spending-limit'
-import { forgetCheckedKey, isCheckedKey } from '../checked-key'
+import { admitCheckedKey, forgetCheckedKey, givePlaceBack } from '../checked-key'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -37,7 +37,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     const tooMany = () => errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
     const refuse = (...reason: [string, number, string]) => (withinIpLimit ? errorResponse(...reason) : tooMany())
     const rawKey = request.headers.get('x-api-key')
-    if (!withinIpLimit && !(await isCheckedKey(rawKey))) return tooMany()
+    if (!withinIpLimit && !(await admitCheckedKey(rawKey))) return tooMany()
 
     const body = await parseBody(request, meterWithMetadataSchema)
 
@@ -198,6 +198,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     if (typeof charge === 'string') logger.warn('sdk.charge_refused', { toolId, consumerId, costCents, code: charge })
     if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
     if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
+    if (!withinIpLimit) await givePlaceBack(rawKey)
 
     return successResponse({
       success: true,

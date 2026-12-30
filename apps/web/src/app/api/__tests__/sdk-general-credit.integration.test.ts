@@ -32,6 +32,14 @@ vi.mock('@/lib/redis', () => {
     incrby: async (key: string, by: number) => add(key, by),
     decrby: async (key: string, by: number) => add(key, -by),
     del: async (key: string) => void redis.store.delete(key),
+    pipeline: () => {
+      const results: number[] = []
+      return {
+        incrby: (key: string, by: number) => results.push(add(key, by)),
+        expire: () => results.push(1),
+        exec: async () => results,
+      }
+    },
   }
   return { getRedis: () => client, tryRedis: async (fn: () => Promise<unknown>) => fn() }
 })
@@ -564,6 +572,7 @@ describe('SDK charges above a rate limit', () => {
     vi.mocked(checkRateLimit).mockResolvedValue(ALLOWED)
     vi.mocked(checkTieredRateLimit).mockReset().mockResolvedValue(ALLOWED)
   })
+  const call = { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents: 5 }
   const checkKey = () => validateKey(request('/api/sdk/validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
   /** A plan limit of two calls. Like the real one, a refused request isn't counted. */
   const limitToTwoCalls = () => {
@@ -633,10 +642,9 @@ describe('SDK charges above a rate limit', () => {
   ])('%s: above the address limit, keys that did not pass the key check reach neither the body nor the database', async (_name, route) => {
     await setup({ tool: 100 })
     const attempt = async (key: string) => {
-      const sent = request('/api/sdk/meter', { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents: 5 })
+      const sent = request('/api/sdk/meter', call)
       sent.headers.set('x-api-key', key)
-      const { status } = await route(sent)
-      return [status, sent.bodyUsed]
+      return [(await route(sent)).status, sent.bodyUsed]
     }
     const query = vi.spyOn(PGlite.prototype, 'query')
     const queries = async (keys: string[], expected: [number, boolean]) => {
@@ -660,6 +668,44 @@ describe('SDK charges above a rate limit', () => {
     query.mockRestore()
     expect(await money()).toMatchObject({ tool: 100, developer: 0, calls: 0 })
   })
+
+  it.each([
+    ['/sdk/meter', meter],
+    ['/sdk/meter-with-metadata', meterWithMetadata],
+  ])('%s: above the address limit, a valid key has room for 1,000 requests a minute that make no charge', async (_name, route) => {
+    await setup({ tool: 100 })
+    await checkKey()
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
+    const send = async (body: unknown) => {
+      const sent = request('/api/sdk/meter', body)
+      return [(await route(sent)).status, sent.bodyUsed]
+    }
+    const uncharged: [unknown, number][] = [
+      [{ ...call, consumerId: OTHER_BUYER }, 429], // another buyer
+      [{ ...call, toolId: OTHER_BUYER }, 429], // another tool
+      [{ ...call, costCents: 0 }, 429],
+      [{ ...call, costCents: 500 }, 402], // more than the buyer has
+      [{ ...call, costCents: 'five' }, 422],
+    ]
+    for (let i = 0; i < 999; i++) {
+      const [body, status] = uncharged[i % uncharged.length]
+      expect(await send(body)).toEqual([status, true])
+    }
+    for (let i = 0; i < 5; i++) expect(await send(call)).toEqual([200, true]) // charges take no room
+    expect(await send(uncharged[0][0])).toEqual([429, true]) // the 1,000th
+
+    const query = vi.spyOn(PGlite.prototype, 'query')
+    for (const [body] of [...uncharged, ...uncharged]) expect(await send(body)).toEqual([429, false])
+    expect(query).not.toHaveBeenCalled()
+    query.mockRestore()
+    await checkKey() // makes no room
+    expect(await send(call)).toEqual([429, false])
+    const places = [...redis.store.keys()].find((key) => key.includes('places'))!
+    expect(redis.store.get(places)).toBe(1000) // the refused requests took none
+    redis.store.delete(places) // expires after a minute
+    expect(await send(call)).toEqual([200, true])
+    expect(await money()).toMatchObject({ tool: 70, developer: 30, calls: 6 })
+  }, 20_000)
 
   it('refuses what moves no money: free calls and test calls above a limit, and requests without a key', async () => {
     await setup({ tool: 100 })
