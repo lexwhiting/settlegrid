@@ -359,7 +359,7 @@ app.listen(3000)
     ["const app = express(); function failed(error, req, res, next) {} app.route('/x').get(run, failed)", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); app.get('/x', { handler })", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x)", [], 'get /x'],
-    // Fastify's routes are reported, with a handler, options or both
+    // Fastify takes a handler, or options with the handler inside
     ["import Fastify from 'fastify'; const app = Fastify(); app.get(PATH, handler)", [], 'get (path not found)'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { ...base, handler }; app.get('/x', x)", [], 'get /x'],
     ["import Fastify from 'fastify'; const app = Fastify(); const x = { handler }; app.get('/x', x as any)", [], 'get /x'],
@@ -370,7 +370,6 @@ app.listen(3000)
     ["import { app } from './app.js'; app.route(PREFIX, other).get('/x', handler)", [], 'get /x'],
     ["import { app } from './app.js'; app.route({ url: '/y' }).get('/x', handler)", [], 'get /x'],
     ["const app = express(); app?.route('/x').get(handler)", ['get:/x'], ''],
-    // Koa's routes are reported, with the right path
     ["import Router from '@koa/router'; new Router().get('user', '/x', handler)", [], 'get /x'],
     ["import Router from '@koa/router'; new Router().get('/user', '/x', handler)", [], 'get /x'],
     ["import Router from '@koa/router'; new Router().get('/user', `/${x}`, handler)", [], 'get (path not found)'],
@@ -380,7 +379,7 @@ app.listen(3000)
     ["import Router from '@koa/router'; new Router().get('/x', auth, handler)", [], 'get /x'],
     ["const app = express(); app.get('*path', auth, handler)", ['get:*path'], ''],
     ["const app = express(); app['get']('/x', handler)", ['get:/x'], ''],
-    // An addition to an imported type doesn't hide it. Fastify's routes are reported
+    // An addition to an imported type doesn't hide it
     [
       "import type { FastifyInstance } from 'fastify'; declare module 'fastify' { interface FastifyInstance { db: Db } } export default (app: FastifyInstance) => { app.get('/x', async () => 1) }",
       [],

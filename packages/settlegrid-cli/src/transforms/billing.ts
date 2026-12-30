@@ -8,10 +8,8 @@ import { buildSettlegridInitStatement, SETTLEGRID_MCP_IMPORT } from './shared.js
 
 type Argument = Parameters<JSCodeshift['callExpression']>[1][number]
 
-/** Build `billed(handler, { method })`. */
 export function buildBilledCall(j: JSCodeshift, handler: Argument, method: string, helper = 'billed') {
-  const options = j.objectExpression([j.property('init', j.identifier('method'), j.literal(method))])
-  return j.callExpression(j.identifier(helper), [handler, options])
+  return j.callExpression(j.identifier(helper), [handler, j.objectExpression([j.property('init', j.identifier('method'), j.literal(method))])])
 }
 
 /** Whether the file has a variable, function or parameter with this name. */
@@ -74,17 +72,18 @@ export interface BilledHelper {
   name: string
   comment: string
   params: string[]
+  takes?: string // the handler's type
   setup?: string // runs before the function is made
   body: string
 }
 
 /** TypeScript files get the types that keep the handler's own type, so its parameters stay inferred. */
-function helperSource(filename: string, { name, comment, params, setup = '', body }: BilledHelper): string {
+function helperSource(filename: string, { name, comment, params, takes = '(...args: any[]) => any', setup = '', body }: BilledHelper): string {
   const typescript = /\.[mc]?tsx?$/.test(filename)
   const list = params.map((param) => (typescript ? `${param}: any${param.startsWith('...') ? '[]' : ''}` : param)).join(', ')
   const fill = (code: string) => code.replace(/\/\*:(:?) (.*?)\*\//g, (_match, generic, type) => (typescript ? (generic ? type : `: ${type}`) : '')).replaceAll('billed(', `${name}(`)
   const signature = typescript
-    ? `${name}<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H`
+    ? `${name}<H extends ${takes}>(handler: H, options: { method: string }): H`
     : `${name}(handler, options)`
   const [open, close] = typescript ? ['(', ') as H'] : ['', '']
   return `// ${comment}

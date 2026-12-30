@@ -21,10 +21,7 @@ const REST_METHODS = new Set([
   'all',
 ])
 
-/**
- * Fastify and Koa send the answer after the handler is done, and can still fail to. `billed()` can't follow that
- * reliably, so their routes are reported.
- */
+/** Fastify and Koa answer after the handler is done, and can still fail to. `billed()` can't follow that, so their routes are reported. */
 type Converted = Exclude<RestFramework, 'fastify' | 'koa'>
 
 /**
@@ -32,17 +29,19 @@ type Converted = Exclude<RestFramework, 'fastify' | 'koa'>
  * is charged if the handler answers it without an error status (400 or above).
  * Only `x-api-key` is passed on: `authorization` can hold the app's own token.
  */
-const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>> = {
+const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'takes' | 'setup' | 'body'>> = {
   express: {
+    takes: '((...args: any[]) => any) | any[]',
     setup: `  // Express runs a list in turn, and calls a function with four parameters only after an error: bill the last of the others.
-  const list/*: any*/ = Array.isArray(handler) && handler
-  if (list) return list.flat(Infinity).map((one/*: any*/, _at/*: number*/, all/*: any[]*/) => one === all.filter((other) => other.length < 4).pop() ? billed(one, options) : one)
-  if (handler.length > 3) return (console.warn('SettleGrid: ' + options.method + ' is not billed, because it ends with an error handler. Put billed() around the handler before it.'), handler)
+  const all = ([handler]/*::  as any*/).flat(Infinity)
+  const run = all.filter((one/*: any*/) => one.length < 4).pop()
+  if (!run) return (console.warn('SettleGrid: ' + options.method + ' is not billed, because it ends with an error handler or an empty list. Put billed() around the handler before it.'), handler)
+  if (Array.isArray(handler)) return all.map((one/*: any*/) => one === run ? billed(one, options) : one)
 `,
     params: ['req', 'res', 'next'],
     body: `    // Another billed route answered this request, and then passed it on: don't charge again.
     const charged = Symbol.for('settlegrid.charged')
-    if (req[charged]) return (async () => handler(req, res, next))().catch(next)
+    if (req[charged]) return (async () => run(req, res, next))().catch(next)
     let served/*: boolean | undefined*/
     try {
       // The call is over when the response is, not when the handler returns: it may still wait for a callback.
@@ -68,7 +67,7 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
         }
         Object.assign(res, { write: watch(res.write, false), end: watch(res.end, true) })
         for (const event of ['finish', 'close']) res.on(event, () => queueMicrotask(() => settle(answered)))
-        new Promise((done) => done(handler(req, res, passOn))).catch((error) => passOn(error || new Error('Rejected promise')))
+        new Promise((done) => done(run(req, res, passOn))).catch((error) => passOn(error || new Error('Rejected promise')))
       }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
     } catch (error) {
       if (served === false) return

@@ -32,11 +32,10 @@ globalThis.fetch = async (url, init) => {
 }
 `
 
-type Project = { file: string; source: string }
+type Project = { file: string; source: string; isTyped?: boolean }
 /** Convert `source`, run `calls` against it and return what was printed, line by line. */
 async function convertAndRun(project: Project, calls: string): Promise<string[]> {
-  // Inside the package, so that the project finds the workspace's own dependencies
-  const dir = await fsp.mkdtemp(path.join(packageDir, '.tmp-converted-'))
+  const dir = await fsp.mkdtemp(path.join(packageDir, '.tmp-converted-')) // here, it finds the workspace's own dependencies
   onTestFinished(() => fsp.rm(dir, { recursive: true, force: true }))
   await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 'sample', type: project.file.endsWith('.ts') ? 'module' : 'commonjs' }))
   await fsp.writeFile(path.join(dir, project.file), project.source)
@@ -46,7 +45,8 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
 
   await fsp.writeFile(path.join(dir, 'stand-in.mjs'), STAND_IN)
   await fsp.writeFile(path.join(dir, 'calls.mts'), calls)
-  await fsp.writeFile(path.join(dir, 'lists.js'), project.source.includes('import express') ? LISTS : LISTS.replaceAll('export const ', 'exports.'))
+  await fsp.writeFile(path.join(dir, 'lists.js'), project.source.includes('import express') ? LISTS : LISTS.replace('const [onlyErrors, empty]', '[exports.onlyErrors, exports.empty]').replace('long.slice', 'exports.long.slice').replaceAll('export const ', 'exports.').replace('export ', ';'))
+  if (project.isTyped) await promisify(execFile)(process.execPath, [require.resolve('typescript/bin/tsc'), ...'--noEmit --strict --noImplicitAny false --allowJs --skipLibCheck --target es2018 --module nodenext app.ts'.split(' ')], { cwd: dir })
   const { stdout, stderr } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts'], { cwd: dir, timeout: 20_000 })
   return [...stdout.trim().split('\n'), ...(stderr.match(/^SettleGrid: .*/gm) ?? [])]
 }
@@ -74,7 +74,7 @@ process.exit()
 const listen = (exported: string) => `const server = app.listen(0, '127.0.0.1')
 ${exported} async (path, init) => {
   if (!server.listening) await new Promise((done) => server.on('listening', done))
-  return fetch('http://127.0.0.1:' + server.address().port + path, init)
+  return fetch('http://127.0.0.1:' + Object(server.address()).port + path, init)
 }
 `
 
@@ -82,10 +82,13 @@ ${exported} async (path, init) => {
 const LISTS = `const allow = (req, res, next) => next()
 export const short = [allow, (req, res) => { res.send('short') }]
 export const long = [allow, [allow, (req, res) => { res.send('long') }], (error, req, res, next) => next(error), (error, req, res, next) => next(error)]
+export const [onlyErrors, empty] = [long.slice(2), []]
 `
 const EXPRESS_ROUTES = `
 app.get('/short', lists.short)
 app.route('/long').get(lists.long)
+app.get('/free', (req, res) => { res.send('free') }, lists.onlyErrors)
+app.route('/open').get((req, res) => { res.send('open') }, lists.empty)
 app.use('/items', (req, res, next) => {
   if (req.headers['x-api-key'] !== 'good') res.set({ 'content-encoding': 'gzip', 'transfer-encoding': 'chunked', trailer: 'for-route' })
   res.type('image/png').set(Object.fromEntries(['cache-control', 'cdn-cache-control', 'surrogate-control', 'content-disposition', 'etag', 'expires', 'last-modified'].map((name) => [name, 'for-route'])))
@@ -130,7 +133,7 @@ app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(
 `
 const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/short': 'short', '/long': 'long', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
+const EXPRESS_FREE = { '/free': 'free', '/open': 'open', '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
@@ -153,7 +156,7 @@ describe('converted REST projects', () => {
     ['JavaScript, CommonJS', 'app.js', "'use strict'\nconst express = require('express')\nconst lists = require('./lists.js')\n", 'exports.request ='],
   ])('express (%s): charges an answered call, refuses one without a valid key', async (_name, file, start, exported) => {
     const source = `${start}const app = express()\n${EXPRESS_ROUTES}${listen(exported)}`
-    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE, { refused: { '/flushed': ['cut off', 'cut off', 'cut off'], '/short': ['401', '401', '402'], '/long': ['401', '401', '402'] }, logged: ['SettleGrid: get:/own-error is not billed, because it ends with an error handler. Put billed() around the handler before it.'] })
+    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE, { refused: { '/flushed': ['cut off', 'cut off', 'cut off'], '/short': ['401', '401', '402'], '/long': ['401', '401', '402'] }, logged: ['/free', '/open', '/own-error'].map((route) => `SettleGrid: get:${route} is not billed, because it ends with an error handler or an empty list. Put billed() around the handler before it.`) })
   }, 30_000)
 
   it('hono: charges an answered call, refuses one without a valid key', async () => {
@@ -196,16 +199,18 @@ export const request = (path, init) => app.request(path, init)
     })
   }, 30_000)
 
-  it('two frameworks in one file: each route gets the code for its own framework', async () => {
+  it('two frameworks in one TypeScript file, which still compiles: each route gets the code for its own framework', async () => {
     const source = `import express from 'express'
 import { Hono } from 'hono'
+import { short } from './lists.js'
 const app = express()
+app.get('/short', short)
 const pages = new Hono()
 app.get('/items/:id', (req, res) => { res.json({ id: req.params.id }) })
 pages.get('/hono', (c) => c.text('hono'))
 ${listen('const viaExpress =')}
 export const request = (path, init) => path === '/hono' ? pages.request(path, init) : viaExpress(path, init)
 `
-    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/hono': 'hono' }, {})
+    await check({ file: 'app.ts', source, isTyped: true }, { '/items/7': '{"id":"7"}', '/short': 'short', '/hono': 'hono' }, {})
   }, 30_000)
 })
