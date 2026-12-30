@@ -140,6 +140,19 @@ it('goes on answering other buyers after three charges that failed', async () =>
 })
 
 it.each([
+  ['stops', 'ends with a failure', [503, 429, 503, 503], 'SERVER_ERROR', 1],
+  ['allows', 'ends with an answer', [503, 503, 503, 429], 2, 2],
+  ['allows', 'succeeds', [503, 429, 503, 200], 2, 2],
+])('the circuit breaker %s the next key check after a charge that %s: %j', async (_verb, _end, codes, expected, checks) => {
+  const call = tool({ circuitBreakerThreshold: 1 })
+  onCharge = () => (requests.length < 5 && codes[requests.length - 1] !== 200 ? status(codes[requests.length - 1])() : accept())
+  expect(await outcome(call)).toBe(1)
+  expect(requests).toHaveLength(4)
+  expect(await outcome(() => call('b'), 20)).toBe(expected)
+  expect(keyChecks).toBe(checks)
+})
+
+it.each([
   ['a network error', unreachable],
   ['a 503', status(503)],
   ['a 429', status(429)],

@@ -15,7 +15,7 @@ All notable changes to `@settlegrid/mcp`.
 - **The key is checked again after a charge that failed**, and after one whose answer says that the buyer
   has reached the plan's limit (`rateLimited: true`), instead of using the cached key check. So while
   SettleGrid can't be reached, a paid tool refuses a buyer after the first charge that fails.
-- **The tries of one charge count as one failure** for the circuit breaker, instead of one each.
+- **A charge counts once for the circuit breaker**, by how its last try ended, instead of once for each try.
 - **The circuit breaker closes again after an outage.** If the first request after its pause was
   answered with a 4xx, for example because of a rate limit, it stayed open until the tool was restarted, and
   every key check was refused.

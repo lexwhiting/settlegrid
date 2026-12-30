@@ -156,18 +156,20 @@ async function apiCall<T>(
 
   const isCharge = resilience?.isCharge ?? false
   let hasTimedOut = false
-  let hasFailed = false
   let waitLeftMs = isCharge ? MAX_CHARGE_WAIT_MS : Infinity
 
-  // The tries of one charge count as one failure. They would open the breaker for all buyers otherwise.
-  const recordFailure = () => {
-    if (!isCharge || !hasFailed) resilience?.circuitBreaker.recordFailure()
-    hasFailed = true
+  // A charge counts once for the breaker, by its last try. Its tries would open the breaker for all buyers
+  // if each counted, and one that is answered between two failures would hide that the charge failed.
+  let chargeOutcome: 'recordSuccess' | 'recordFailure' | undefined
+  const record = (outcome: 'recordSuccess' | 'recordFailure') => {
+    if (isCharge) chargeOutcome = outcome
+    else resilience?.circuitBreaker[outcome]()
   }
   /** Waits for the next try. Gives false if there is none, or if it would come too late. */
   const waitForRetry = async (attempt: number, ms: number) => {
     if (attempt >= maxAttempts - 1 || ms > waitLeftMs) return false
     waitLeftMs -= ms
+    chargeOutcome = undefined
     await sleep(ms)
     return true
   }
@@ -191,10 +193,10 @@ async function apiCall<T>(
         // Any other answer shows that the API is up. Without that, a probe that is
         // answered with a 4xx would leave the breaker half-open for good.
         if (response.status >= 500) {
-          recordFailure()
+          record('recordFailure')
           if (await waitForRetry(attempt, backoffMs)) continue
         } else {
-          resilience?.circuitBreaker.recordSuccess()
+          record('recordSuccess')
         }
 
         // Parse error body if possible — swallow parse failures so a
@@ -292,9 +294,7 @@ async function apiCall<T>(
       }
 
       // Success: record in circuit breaker
-      if (resilience) {
-        resilience.circuitBreaker.recordSuccess()
-      }
+      record('recordSuccess')
 
       // Successful response: handle empty body and JSON parse failures
       // explicitly. `response.json()` throws SyntaxError on an empty body,
@@ -316,7 +316,7 @@ async function apiCall<T>(
       }
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
-        recordFailure()
+        record('recordFailure')
         // Once only: each further try could keep the caller waiting for the full timeout again.
         if (isCharge && !hasTimedOut) {
           hasTimedOut = true
@@ -329,13 +329,14 @@ async function apiCall<T>(
       if (error instanceof SettleGridError) {
         throw error
       }
-      recordFailure()
+      record('recordFailure')
       if (isCharge && (await waitForRetry(attempt, backoffMs))) continue
       throw new NetworkError(
         error instanceof Error ? error.message : 'Unknown network error',
       )
     } finally {
       clearTimeout(timeout)
+      if (chargeOutcome) resilience?.circuitBreaker[chargeOutcome]()
     }
   }
 
