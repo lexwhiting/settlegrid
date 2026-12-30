@@ -29,19 +29,19 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
         }
         // The handler failed (res.sendFile() and res.render() call req.next), or left the request to another route: don't charge.
         const passOn = (...args: unknown[]) => {
-          settle((!args[0] || args[0] === 'route' || args[0] === 'router') && answered)
+          settle((!args[0] || args[0] === 'route' || args[0] === 'router') && ended)
           req.next = outerNext
           next(...args)
         }
         const outerNext = req.next
         req.next = passOn
-        let answered = false // by the handler: headers alone don't count, nor what middleware sent before
-        const watch = (send: any) => (...args: any[]) => {
-          const [isOpen, sent] = [!res.writableEnded, send.apply(res, args)]
-          answered = answered || isOpen
+        let [answered, ended] = [false, false] // by the handler: not headers alone, an empty write, or what middleware sent before
+        const watch = (send: any, isEnd: boolean) => (...args: any[]) => {
+          const [isOpen, sent] = [!res.writableEnded && !res.destroyed && !req.socket?.destroyed, send.apply(res, args)]
+          if (isOpen && (isEnd || args[0].length > 0)) [answered, ended] = [true, ended || isEnd]
           return sent
         }
-        Object.assign(res, { write: watch(res.write), end: watch(res.end) })
+        Object.assign(res, { write: watch(res.write, false), end: watch(res.end, true) })
         for (const event of ['finish', 'close']) res.on(event, () => queueMicrotask(() => settle(answered)))
         new Promise((done) => done(handler(req, res, passOn))).catch((error) => passOn(error || new Error('Rejected promise')))
       }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })

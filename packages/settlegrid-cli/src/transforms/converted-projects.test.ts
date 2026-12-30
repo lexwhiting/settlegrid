@@ -92,6 +92,7 @@ app.get('/then-next', (req, res, next) => { res.send('sent'); next() })
 app.get('/throws', async () => { throw new Error('broken') })
 app.get('/next-error', (req, res, next) => { next(new Error('broken')) })
 app.get('/later-error', (req, res, next) => { setTimeout(() => next(new Error('broken')), 5) })
+app.use('/then-route', (req, res, next) => { const end = res.end; res.end = (...args) => { setTimeout(() => end.apply(res, args), 5) }; next() })
 app.get('/then-route', (req, res, next) => { res.send('sent'); next('route') })
 const inner = express.Router()
 inner.get('/nested', (req, res) => { res.send('once') })
@@ -109,16 +110,19 @@ app.use('/prepares-cut', (req, res) => { res.destroy() })
 app.use(['/answered', '/ends-again'], (req, res, next) => { res.end('by middleware'); next() })
 app.get('/ends-again', (req, res, next) => { res.end(); next() })
 app.get('/fails-to-write', (req, res, next) => { try { res.write({}) } catch { next() } })
+app.get(['/writes-nothing', '/writes-part'], (req, res, next) => { res.write(req.path === '/writes-part' ? 'part, ' : ''); next() })
+app.get('/writes-nothing-cut', (req, res) => { res.write(''); setTimeout(() => res.destroy(), 5) })
+app.get(['/destroyed', '/disconnected'], (req, res, next) => { (req.path === '/destroyed' ? res : req.socket).destroy(); res.write('x', () => {}); next() })
 app.get('/cut-off', (req, res) => { res.write('paid'); setTimeout(() => res.destroy(), 5) })
 app.get(['/falls-through', '/headed', '/answered', '/flushed'], (req, res, next) => { next() })
 app.get('/flushed', (req, res) => { res.end('paid') })
-app.use(['/falls-through', '/later-on', '/headed', '/prepares', '/fails-to-write'], (req, res) => { res.end('fell through') })
+app.use(['/falls-through', '/later-on', '/headed', '/prepares', '/fails-to-write', '/writes-nothing', '/writes-part'], (req, res) => { res.end('fell through') })
 app.use(['/then-next', '/then-route', '/answered', '/ends-again'], () => {})
 app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(req.path === '/handled-file' ? 200 : 500).end('handled') })
 `
 const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
-const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
+const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
 
 /** What `callAll` prints when only the routes in `charged` are charged. */
 const printed = (charged: Record<string, string>, free: Record<string, string>) => [
