@@ -336,7 +336,8 @@ export async function claimDailyWarning(consumerId: string): Promise<boolean> {
     // The client sends a command again if its answer is lost, so this call may have set the key itself.
     return (await getRedis().get<string>(key)) === id
   })
-  return claimed ?? incrMemoryCount(key, WARNED_SECONDS * 1000) === 1
+  // This server remembers its own warnings too, so that it doesn't send a second one when the store fails or comes back.
+  return (claimed ?? true) && incrMemoryCount(key, WARNED_SECONDS * 1000) === 1
 }
 
 // ── Signal 7 helpers: Failed Auth Tracking ──────────────────────────────────

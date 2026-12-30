@@ -113,7 +113,7 @@ import { sendNotificationEmail } from '@/lib/notifications'
 const id = (n: number) => `${n}0000000-0000-4000-8000-000000000001`
 const [DEV, TOOL, BUYER, KEY_ID] = [1, 2, 3, 4].map(id)
 const KEY = 'sg_live_fraud_check_test_key'
-const START = new Date('2026-01-05T10:00:00Z').getTime()
+let start = new Date('2026-01-05T10:00:00Z').getTime()
 let pg: PGlite
 
 beforeAll(async () => {
@@ -139,7 +139,8 @@ beforeAll(async () => {
 afterAll(() => pg?.close())
 
 beforeEach(async () => {
-  vi.useFakeTimers({ toFake: ['Date'], now: START })
+  start += 7 * 24 * 3600_000 // later than what the server remembers of the last test
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
   holder.entries.clear()
   holder.isStoreDown = holder.isStoreSilent = holder.isResultStuck = holder.sendsTwice = false
   holder.silentCommand = ''
@@ -235,21 +236,32 @@ describe('the fraud check on the SDK path', () => {
 
   it('sends the buyer one warning a day', async () => {
     await calls(110, 0.5)
-    vi.setSystemTime(START + 3 * 3600_000)
+    vi.setSystemTime(start + 3 * 3600_000)
     await calls(110, 0.5)
     expect(emails()).toBe(1)
-    vi.setSystemTime(START + 25 * 3600_000)
+    vi.setSystemTime(start + 25 * 3600_000)
     await calls(110, 0.5)
     expect(emails()).toBe(2)
   }, 20_000)
 
   it('sends the warning also if the answer to its claim is lost', async () => {
-    await calls(105, 0.5)
-    vi.mocked(sendNotificationEmail).mockClear()
-    holder.entries.delete(`fraud:warned:${BUYER}`)
+    await calls(100, 0.5)
+    expect(emails()).toBe(0)
     holder.sendsTwice = true
     await calls(5, 0.5)
     expect(emails()).toBe(1)
+  }, 20_000)
+
+  it.each([
+    ['fails first and then works', true],
+    ['works first and then fails', false],
+  ])('sends the buyer one warning a day if its store %s', async (_name, failsFirst) => {
+    for (const isStoreDown of [failsFirst, !failsFirst]) {
+      holder.isStoreDown = isStoreDown
+      await calls(110, 0.5)
+      expect(emails()).toBe(1)
+      vi.setSystemTime(Date.now() + 3600_000)
+    }
   }, 20_000)
 
   const theCall = { idempotencyKey: 'the-same-call-0001', costCents: 5000 }
@@ -263,11 +275,13 @@ describe('the fraud check on the SDK path', () => {
     expect((await inTime(charge(extra)))?.status).toBe(200)
     holder.isStoreSilent = false
   }
-  async function chargeWithoutStoringTheResult(extra = {}) {
-    await pg.exec(`
+  const refuseUpdates = (which = '') =>
+    pg.exec(`
       CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
-      CREATE TRIGGER refuse BEFORE UPDATE ON invocations EXECUTE FUNCTION refuse();
+      CREATE TRIGGER refuse BEFORE UPDATE ON invocations FOR EACH ROW ${which} EXECUTE FUNCTION refuse();
     `)
+  async function chargeWithoutStoringTheResult(extra = {}) {
+    await refuseUpdates()
     expect((await charge(extra)).status).toBe(200)
     await pg.exec('DROP FUNCTION refuse CASCADE')
   }
@@ -278,14 +292,13 @@ describe('the fraud check on the SDK path', () => {
     await calls(50, 0.5)
     await cutOff(theCall)
     vi.mocked(sendNotificationEmail).mockClear()
-    holder.entries.delete(`fraud:warned:${BUYER}`)
     const counted = holder.entries.get(`fraud:rate:${BUYER}`)?.value
     const charged = { buyer: 10000 - 50 * 5 - 5000, developer: 50 * 5 + 5000, calls: 51 }
     expect(await books()).toEqual({ ...charged, flagged: 0 })
     expect(await openChecks()).toEqual([{ n: 1 }])
 
     await twoMinutesPass()
-    vi.setSystemTime(Date.now() + 6 * 3600_000)
+    vi.setSystemTime(Date.now() + 25 * 3600_000)
     expect((await charge(theCall)).status).toBe(200)
     for (let i = 0; i < 2; i++) expect((await runJob()).status).toBe(200)
     expect(await books()).toEqual({ ...charged, flagged: 1 })
@@ -306,6 +319,23 @@ describe('the fraud check on the SDK path', () => {
     expect(emails()).toBe(0)
   })
 
+  const open = '{"settlegridFraudCheck":{"keyLastUsedAt":null}}'
+  const add = (count: number, { metadata = '{}', cost = 5, test = false, buyer = BUYER, ago = '72 hours 1 second' }) =>
+    pg.exec(`
+      INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents, is_test, metadata, created_at)
+      SELECT '${TOOL}', '${buyer}', '${KEY_ID}', 'search', ${cost}, ${test}, '${metadata}', now() - interval '${ago}' FROM generate_series(1, ${count})`)
+
+  it('gets to every open check, however old, also past more than a batch of them that fails', async () => {
+    await add(101, { cost: 7, ago: '40 days', metadata: open })
+    await add(101, { cost: 6, ago: '8 days', metadata: open })
+    await refuseUpdates('WHEN (OLD.cost_cents = 7)')
+    await runJob()
+    await vi.waitFor(async () => expect(await openChecks()).toEqual([{ n: 101 }]), 10_000)
+    await pg.exec('DROP FUNCTION refuse CASCADE')
+    await runJob()
+    await vi.waitFor(async () => expect(await openChecks()).toEqual([{ n: 0 }]), 10_000)
+  }, 30_000)
+
   it.each([
     ["the buyer's paid calls just before", 1, {}],
     ['calls through the proxy', 0, { metadata: '{"proxy":true}' }],
@@ -314,13 +344,9 @@ describe('the fraud check on the SDK path', () => {
     ["another buyer's calls", 0, { buyer: id(7) }],
     ['later calls', 0, { ago: '71 hours' }],
   ])('a late check of a high charge with a key that was new then: %s flag it %i times', async (_name, flagged, other) => {
-    const add = (count: number, { metadata = '{}', cost = 5, test = false, buyer = BUYER, ago = '72 hours 1 second' }) =>
-      pg.exec(`
-        INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents, is_test, metadata, created_at)
-        SELECT '${TOOL}', '${buyer}', '${KEY_ID}', 'search', ${cost}, ${test}, '${metadata}', now() - interval '${ago}' FROM generate_series(1, ${count})`)
     await pg.exec(`UPDATE api_keys SET created_at = now() - interval '73 hours'`)
     await add(45, other)
-    await add(1, { cost: 2000, ago: '72 hours', metadata: '{"settlegridFraudCheck":{"keyLastUsedAt":null}}' })
+    await add(1, { cost: 2000, ago: '72 hours', metadata: open })
     await runJob()
     expect(await openChecks()).toEqual([{ n: 0 }])
     expect(await books()).toMatchObject({ calls: 46, flagged })
@@ -384,18 +410,24 @@ describe('the fraud check on the SDK path', () => {
     expect(reply?.status).toBe(200)
   }, 20_000)
 
-  it('the SDK refuses such a buyer before the tool runs, and no money moves', async () => {
+  it.each([
+    ['a new SDK instance refuses such a buyer', false, 1],
+    ['one that has saved the key check refuses such a buyer after one more charged call', true, 2],
+  ])('%s before the tool runs, and no money moves', async (_name, isReused, runs) => {
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       const path = url.split('/api/sdk/')[1]
       return path === 'validate-key' ? checkKey() : path === 'meter' ? meter(new NextRequest(url, init as never)) : new Response('{}')
     })
     const tool = vi.fn(async () => 'result')
-    const call = () => settlegrid.init({ toolSlug: 'my-tool', pricing: { defaultCostCents: 5 } }).wrap(tool)({}, { headers: { 'x-api-key': KEY } })
+    const wrap = () => settlegrid.init({ toolSlug: 'my-tool', pricing: { defaultCostCents: 5 } }).wrap(tool)
+    const saved = wrap()
+    const call = () => (isReused ? saved : wrap())({}, { headers: { 'x-api-key': KEY } })
     expect(await call()).toBe('result')
     await calls(110, 0.5)
+    if (isReused) expect(await call()).toBe('result')
     const before = await books()
     await expect(call()).rejects.toBeInstanceOf(RateLimitedError)
-    expect(tool).toHaveBeenCalledTimes(1)
+    expect(tool).toHaveBeenCalledTimes(runs)
     expect(await books()).toEqual(before)
   })
 })
