@@ -34,8 +34,10 @@ type Converted = Exclude<RestFramework, 'fastify' | 'koa'>
  */
 const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>> = {
   express: {
-    setup: `  // Express calls a function with four parameters only after an error, and tells it by their number.
-  if (handler.length > 3) return handler
+    setup: `  // Express runs a list in turn, and calls a function with four parameters only after an error: bill the last of the others.
+  const list/*: any*/ = Array.isArray(handler) && handler
+  if (list) return list.flat(Infinity).map((one/*: any*/, _at/*: number*/, all/*: any[]*/) => one === all.filter((other) => other.length < 4).pop() ? billed(one, options) : one)
+  if (handler.length > 3) return (console.warn('SettleGrid: ' + options.method + ' is not billed, because it ends with an error handler. Put billed() around the handler before it.'), handler)
 `,
     params: ['req', 'res', 'next'],
     body: `    // Another billed route answered this request, and then passed it on: don't charge again.
@@ -73,7 +75,7 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
       if (res.headersSent || !(error instanceof SettleGridError)) next(error)
       else {
         // Middleware may have set these for the route's own answer.
-        for (const name of res.getHeaderNames()) if (/^(.*cache-control|surrogate-control|content-(?!security).*|etag|expires|last-modified)$/.test(name)) res.removeHeader(name)
+        for (const name of res.getHeaderNames()) if (/^(.*cache-control|surrogate-control|content-(?!security).*|etag|expires|last-modified|trailer|transfer-encoding)$/.test(name)) res.removeHeader(name)
         res.status(error.statusCode).json({ error: error.message })
       }
     }`,
@@ -102,7 +104,7 @@ const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'setup' | 'body'>
       if (started || !(error instanceof SettleGridError)) throw error
       const refusal = c.json({ error: error.message }, error.statusCode)
       // Middleware may have set these for the route's own answer.
-      for (const name of [...refusal.headers.keys()]) if (/^(.*cache-control|surrogate-control|content-(?!security|type).*|etag|expires|last-modified)$/.test(name)) refusal.headers.delete(name)
+      for (const name of [...refusal.headers.keys()]) if (/^(.*cache-control|surrogate-control|content-(?!security|type).*|etag|expires|last-modified|trailer|transfer-encoding)$/.test(name)) refusal.headers.delete(name)
       c.res = undefined // or Hono keeps an answer that middleware already set, or copies its headers
       c.res = refusal
       return refusal

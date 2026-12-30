@@ -46,8 +46,9 @@ async function convertAndRun(project: Project, calls: string): Promise<string[]>
 
   await fsp.writeFile(path.join(dir, 'stand-in.mjs'), STAND_IN)
   await fsp.writeFile(path.join(dir, 'calls.mts'), calls)
-  const { stdout } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts'], { cwd: dir, timeout: 20_000 })
-  return stdout.trim().split('\n')
+  await fsp.writeFile(path.join(dir, 'lists.js'), project.source.includes('import express') ? LISTS : LISTS.replaceAll('export const ', 'exports.'))
+  const { stdout, stderr } = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts'], { cwd: dir, timeout: 20_000 })
+  return [...stdout.trim().split('\n'), ...(stderr.match(/^SettleGrid: .*/gm) ?? [])]
 }
 
 /**
@@ -77,9 +78,16 @@ ${exported} async (path, init) => {
 }
 `
 
+/** Handler lists in a file of their own, so the converted file doesn't show that they are lists. */
+const LISTS = `const allow = (req, res, next) => next()
+export const short = [allow, (req, res) => { res.send('short') }]
+export const long = [allow, [allow, (req, res) => { res.send('long') }], (error, req, res, next) => next(error), (error, req, res, next) => next(error)]
+`
 const EXPRESS_ROUTES = `
+app.get('/short', lists.short)
+app.route('/long').get(lists.long)
 app.use('/items', (req, res, next) => {
-  if (!req.headers['x-api-key']) res.setHeader('content-encoding', 'gzip')
+  if (req.headers['x-api-key'] !== 'good') res.set({ 'content-encoding': 'gzip', 'transfer-encoding': 'chunked', trailer: 'for-route' })
   res.type('image/png').set(Object.fromEntries(['cache-control', 'cdn-cache-control', 'surrogate-control', 'content-disposition', 'etag', 'expires', 'last-modified'].map((name) => [name, 'for-route'])))
   next()
 })
@@ -120,7 +128,7 @@ app.use(['/falls-through', '/later-on', '/headed', '/prepares', '/fails-to-write
 app.use(['/then-next', '/then-route', '/answered', '/ends-again'], () => {})
 app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(req.path === '/handled-file' ? 200 : 500).end('handled') })
 `
-const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
+const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/short': 'short', '/long': 'long', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
 const EXPRESS_FREE = { '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
 
@@ -141,11 +149,11 @@ describe('converted REST projects', () => {
   }
 
   it.each([
-    ['TypeScript, ES modules', 'app.ts', "import express from 'express'\n", 'export const request ='],
-    ['JavaScript, CommonJS', 'app.js', "'use strict'\nconst express = require('express')\n", 'exports.request ='],
+    ['TypeScript, ES modules', 'app.ts', "import express from 'express'\nimport * as lists from './lists.js'\n", 'export const request ='],
+    ['JavaScript, CommonJS', 'app.js', "'use strict'\nconst express = require('express')\nconst lists = require('./lists.js')\n", 'exports.request ='],
   ])('express (%s): charges an answered call, refuses one without a valid key', async (_name, file, start, exported) => {
     const source = `${start}const app = express()\n${EXPRESS_ROUTES}${listen(exported)}`
-    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE, { refused: { '/flushed': ['cut off', 'cut off', 'cut off'] } })
+    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE, { refused: { '/flushed': ['cut off', 'cut off', 'cut off'], '/short': ['401', '401', '402'], '/long': ['401', '401', '402'] }, logged: ['SettleGrid: get:/own-error is not billed, because it ends with an error handler. Put billed() around the handler before it.'] })
   }, 30_000)
 
   it('hono: charges an answered call, refuses one without a valid key', async () => {
