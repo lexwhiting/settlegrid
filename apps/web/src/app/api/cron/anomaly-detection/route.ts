@@ -7,6 +7,7 @@ import { logger } from '@/lib/logger'
 import { verifyCronAuth } from '@/lib/cron-auth'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { hasFeature } from '@/lib/tier-config'
+import { storeWaitingFlags } from '@/lib/fraud-flags'
 import { notifyDeveloper } from '@/lib/notifications'
 import { baseEmailTemplate } from '@/lib/email'
 
@@ -53,6 +54,10 @@ export async function GET(request: NextRequest) {
     if (auth === 'unauthorized') {
       return errorResponse('Unauthorized', 401, 'UNAUTHORIZED')
     }
+
+    // Calls that the fraud check flagged, but whose flag could not be stored at the time
+    const flagsStored = await storeWaitingFlags()
+    if (flagsStored > 0) logger.info('cron.anomaly.fraud_flags_stored', { flagsStored })
 
     // ── Get all active tools ─────────────────────────────────────────────
     const activeTools = await db

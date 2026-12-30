@@ -1,6 +1,7 @@
 /**
  * What the fraud check does to charges on the SDK path. Runs the real validate-key and
- * meter routes on pglite with the real fraud check, one case each with the real proxy and SDK.
+ * meter routes on pglite with the real fraud check, one case each with the real proxy, SDK and
+ * anomaly detection job.
  * Redis is a stand-in that expires keys by the faked clock. Rate limits, key hashing,
  * email and logging are faked.
  */
@@ -45,6 +46,9 @@ vi.mock('@/lib/redis', () => {
       return 1
     },
     sadd: (key: string, member: string) => change<Set<string>>(key, (set = new Set()) => set.add(member)).size,
+    srem: (key: string, ...members: string[]) => members.filter((member) => (read(key)?.value as Set<string> | undefined)?.delete(member)).length,
+    sismember: (key: string, member: string) => ((read(key)?.value as Set<string> | undefined)?.has(member) ? 1 : 0),
+    srandmember: (key: string, count: number) => [...((read(key)?.value as Set<string> | undefined) ?? [])].slice(0, count),
     scard: (key: string) => (read(key)?.value as Set<string>).size,
     lpush: (key: string, item: number) => change<number[]>(key, (list = []) => [item, ...list]).length,
     ltrim: (key: string, from: number, to: number) => void change<number[]>(key, (list = []) => list.slice(from, to + 1)),
@@ -80,12 +84,14 @@ vi.mock('@/lib/redis', () => {
 vi.mock('@/lib/crypto', () => ({ apiKeyHashCandidates: (key: string) => [key] }))
 vi.mock('@/lib/rate-limit', () => ({
   sdkLimiter: {},
+  apiLimiter: {},
   checkRateLimit: async () => ({ success: true }),
   checkTieredRateLimit: async () => ({ success: true }),
   getClientIp: () => '203.0.113.9',
 }))
-vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: () => ({ subject: 's', html: 'h' }), accountLockedEmail: vi.fn(), sendEmail: vi.fn() }))
-vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn(async () => undefined) }))
+vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: () => ({ subject: 's', html: 'h' }), baseEmailTemplate: () => '', accountLockedEmail: vi.fn(), sendEmail: vi.fn() }))
+vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn(async () => undefined), notifyDeveloper: vi.fn(async () => undefined) }))
+vi.mock('@/lib/cron-auth', () => ({ verifyCronAuth: () => 'ok' }))
 vi.mock('@/lib/safe-egress', () => ({ SsrfBlockedError: class extends Error {}, assertSafeUrlSync: () => {}, safeFetch: vi.fn() }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 
@@ -93,6 +99,7 @@ import { settlegrid, RateLimitedError } from '@settlegrid/mcp'
 import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
 import { POST as meter } from '@/app/api/sdk/meter/route'
 import { POST as proxy } from '@/app/api/proxy/[slug]/route'
+import { GET as detectAnomalies } from '@/app/api/cron/anomaly-detection/route'
 import { safeFetch } from '@/lib/safe-egress'
 import { sendNotificationEmail } from '@/lib/notifications'
 
@@ -234,6 +241,41 @@ describe('the fraud check on the SDK path', () => {
     await calls(5, 0.5)
     expect(emails()).toBe(1)
   }, 20_000)
+
+  const theCall = { idempotencyKey: 'the-same-call-0001' }
+  it.each([
+    ['a repeat of the call', () => charge(theCall)],
+    ['the scheduled job', () => detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))],
+  ])('%s stores a flag that could not be stored after the charge', async (_name, recover) => {
+    await calls(50, 0.5)
+    await pg.exec(`
+      CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
+      CREATE TRIGGER refuse BEFORE UPDATE OF is_flagged ON invocations EXECUTE FUNCTION refuse();
+    `)
+    try {
+      expect((await charge(theCall)).status).toBe(200)
+      expect((await charge(theCall)).status).toBe(200)
+      expect(await books()).toMatchObject({ calls: 51, flagged: 0 })
+    } finally {
+      await pg.exec('DROP FUNCTION refuse CASCADE')
+    }
+    expect((await recover()).status).toBe(200)
+    expect(await books()).toEqual({ buyer: 10000 - 51 * 5, developer: 51 * 5, calls: 51, flagged: 1 })
+    expect(holder.entries.get('fraud:flags-to-store')?.value).toEqual(new Set())
+  })
+
+  it('tells the caller again, when a charge is repeated, that the key checks are refused', async () => {
+    await calls(105, 0.5)
+    const answer = async () => (await charge(theCall)).json()
+    const first = await answer()
+    expect(first).toMatchObject({ isFlagged: true, rateLimited: true })
+    const [before, count] = [await books(), holder.entries.get(`fraud:rate:${BUYER}`)?.value]
+    expect(count).toBe(106)
+    expect(await answer()).toEqual(first)
+    expect([await books(), holder.entries.get(`fraud:rate:${BUYER}`)?.value]).toEqual([before, count])
+    vi.setSystemTime(Date.now() + 61_000)
+    expect(await answer()).not.toHaveProperty('rateLimited')
+  })
 
   it('without its store, charges the calls and lets the key check through', async () => {
     holder.isStoreDown = true

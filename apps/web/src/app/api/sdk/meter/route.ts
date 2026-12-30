@@ -9,7 +9,8 @@ import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
 import { invalidateBalanceCache, syncBudgetToRedis } from '@/lib/metering'
 import { tryRedis } from '@/lib/redis'
-import { claimDailyWarning, detectFraud, refuseKeyChecks } from '@/lib/fraud'
+import { areKeyChecksRefused, claimDailyWarning, detectFraud, refuseKeyChecks } from '@/lib/fraud'
+import { flagCharge, storeFlagIfWaiting } from '@/lib/fraud-flags'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { suspiciousActivityEmail } from '@/lib/email'
@@ -352,11 +353,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
       if (fraudResult.flagged) {
         charge.isFlagged = true
-        await db
-          .update(invocations)
-          .set({ isFlagged: true })
-          .where(eq(invocations.id, charge.id))
-          .catch((err: unknown) => logger.error('fraud.flag_not_stored', { consumerId, toolId }, err))
+        await flagCharge(charge.id)
       }
 
       // If risk score > 95, refuse the buyer's next key checks, before the tool runs
@@ -408,7 +405,13 @@ export const POST = withCors(async function POST(request: NextRequest) {
       }
       return isSuspicious
     }
-    const scoring = charge.isRepeat ? false : waitASecond('sdk.fraud_check', scoreCall(), false)
+    // A repeat gets the same answer without raising the score: the caller may have missed the first one.
+    const lookAgain = async () => {
+      const [isRefused, wasWaiting] = await Promise.all([areKeyChecksRefused(consumerId), storeFlagIfWaiting(charge.id)])
+      if (wasWaiting) charge.isFlagged = true
+      return isRefused
+    }
+    const scoring = waitASecond('sdk.fraud_check', charge.isRepeat ? lookAgain() : scoreCall(), false)
     const [isWithinLimit, isSuspicious] = await Promise.all([counting, scoring])
 
     // Nothing reads the balance and limit saved in Redis any more. Clear them, so an

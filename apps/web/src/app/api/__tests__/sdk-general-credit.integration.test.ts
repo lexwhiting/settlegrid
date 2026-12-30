@@ -39,6 +39,7 @@ vi.mock('@/lib/redis', () => {
   }
   const client = {
     exists: async (key: string) => (redis.store.has(key) ? 1 : 0),
+    sismember: async () => 0,
     get: async (key: string) => redis.store.get(key) ?? null,
     set: async (key: string, value: unknown) => {
       redis.store.set(key, value)
