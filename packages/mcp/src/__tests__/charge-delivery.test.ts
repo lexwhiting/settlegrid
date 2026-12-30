@@ -1,7 +1,8 @@
 /**
  * A call that the tool has answered has to be charged, or the next one refused before the
  * tool runs. SettleGrid's API is a stand-in here that charges each idempotency key once;
- * the real routes do that too (sdk-general-credit.integration.test.ts in the web app).
+ * that the real route moves money once when an answer is lost, or a retry overlaps the first
+ * request, is tested on a database in sdk-general-credit.integration.test.ts in the web app.
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { settlegrid } from '../index'
