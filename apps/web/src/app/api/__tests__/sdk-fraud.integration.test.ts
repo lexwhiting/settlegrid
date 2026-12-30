@@ -277,6 +277,7 @@ describe('the fraud check on the SDK path', () => {
   }
   const refuseUpdates = (which = '') =>
     pg.exec(`
+      DROP FUNCTION IF EXISTS refuse CASCADE;
       CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
       CREATE TRIGGER refuse BEFORE UPDATE ON invocations FOR EACH ROW ${which} EXECUTE FUNCTION refuse();
     `)
