@@ -1,0 +1,216 @@
+import { describe, expect, it, onTestFinished } from 'vitest'
+import { execFile } from 'node:child_process'
+import * as fsp from 'node:fs/promises'
+import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { runTransform } from './runner.js'
+
+// Converts small projects with `runTransform`, then runs each one in its own process and calls it.
+// SettleGrid's API is replaced by a stand-in inside that process, which prints the charges it is asked for.
+// What a charge does to the balances is tested in apps/web (sdk-general-credit.integration.test.ts).
+
+const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+
+const STAND_IN = `
+const real = globalThis.fetch
+globalThis.fetch = async (url, init) => {
+  const { hostname, pathname } = new URL(String(url))
+  if (hostname === '127.0.0.1') return real(url, init)
+  if (pathname.endsWith('/validate-key')) {
+    const balanceCents = { good: 100, 'no-credit': 0 }[JSON.parse(init.body).apiKey]
+    return Response.json(balanceCents === undefined
+      ? { valid: false }
+      : { valid: true, consumerId: 'c', toolId: 't', keyId: 'k', balanceCents })
+  }
+  if (pathname.endsWith('/meter')) {
+    const { method, costCents } = JSON.parse(init.body)
+    console.log('metered ' + method + ' ' + costCents)
+    return Response.json({ success: true, invocationId: 'i', costCents, remainingBalanceCents: 1 })
+  }
+  return Response.json({})
+}
+`
+
+type Project = { file: string; source: string; isTyped?: boolean }
+/** Convert `source`, run `calls` against it and return what was printed, line by line. */
+async function convertAndRun(project: Project, calls: string): Promise<string[]> {
+  const dir = await fsp.mkdtemp(path.join(packageDir, '.tmp-converted-')) // here, it finds the workspace's own dependencies
+  onTestFinished(() => fsp.rm(dir, { recursive: true, force: true }))
+  await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify({ name: 'sample', type: project.file.endsWith('.ts') ? 'module' : 'commonjs' }))
+  await fsp.writeFile(path.join(dir, project.file), project.source)
+  const detect = { type: 'rest-api' as const, confidence: 1, language: 'ts' as const, entryPoints: [], reasons: [] }
+  const { changedFiles } = await runTransform({ rootDir: dir, detect, dryRun: false })
+  expect(changedFiles.map((file) => file.path)).toEqual([project.file])
+
+  await fsp.writeFile(path.join(dir, 'stand-in.mjs'), STAND_IN)
+  await fsp.writeFile(path.join(dir, 'calls.mts'), calls)
+  const run = (args: string[]) => promisify(execFile)(process.execPath, args, { cwd: dir, timeout: 20_000 }).catch(({ message, stdout, stderr }) => ({ stdout: `${stdout}\n${message}`, stderr }))
+  await fsp.writeFile(path.join(dir, 'lists.js'), project.source.includes('import express') ? LISTS : LISTS.replace('const [onlyErrors, empty, recovers]', '[exports.onlyErrors, exports.empty, exports.recovers]').replace('long.slice', 'exports.long.slice').replaceAll('export const ', 'exports.').replace('export ', ';'))
+  if (project.isTyped) expect(await run([require.resolve('typescript/bin/tsc'), ...'--noEmit --strict --noImplicitAny false --allowJs --skipLibCheck --target es2018 --module nodenext app.ts'.split(' ')])).toEqual({ stdout: '', stderr: '' })
+  const { stdout, stderr } = await run(['--import', 'tsx', '--import', './stand-in.mjs', 'calls.mts'])
+  return [...stdout.trim().split('\n'), ...(stderr.match(/^SettleGrid: .*/gm) ?? [])]
+}
+
+/**
+ * Requests every path with a good key, then `/items/7` and `alsoRefused` without one, with a wrong one
+ * and with one that has no credit. `request` is a function that the converted file exports.
+ */
+const callAll = (paths: string[], alsoRefused: string[]) => `
+import { request } from './app.js'
+const call = async (path, key) => { // the app's own token must not be taken for the caller's key
+  const response = await request(path, { headers: { authorization: 'Bearer app', connection: 'close', ...(key && { 'x-api-key': key }) } }).catch(() => new Response('cut off'))
+  const isRefusal = [401, 402].includes(response.status)
+  const { error } = isRefusal ? await response.json().catch(() => ({})) : {}
+  const isForRoute = !response.headers.get('content-type')?.startsWith('application/json') || JSON.stringify([...response.headers]).includes('for-route')
+  const answer = isRefusal && (!error || isForRoute) ? 'wrong refusal' : response.status
+  console.log(path + ' ' + (response.ok ? await response.text().catch(() => 'cut off') : answer))
+  await new Promise((done) => setTimeout(done, 50)) // time for a charge that should not be made
+}
+for (const path of ${JSON.stringify(paths)}) await call(path, 'good')
+for (const path of ['/items/7', ...${JSON.stringify(alsoRefused)}]) for (const key of [undefined, 'wrong', 'no-credit']) await call(path, key)
+process.exit()
+`
+const listen = (exported: string) => `const server = app.listen(0, '127.0.0.1')
+${exported} async (path, init) => {
+  if (!server.listening) await new Promise((done) => server.on('listening', done))
+  return fetch('http://127.0.0.1:' + Object(server.address()).port + path, init)
+}
+`
+
+/** Handler lists in a file of their own, so the converted file doesn't show that they are lists. */
+const LISTS = `const allow = (req, res, next) => next()
+export const short = [allow, (req, res) => { res.send('short') }]
+export const long = [allow, [allow, (req, res) => { res.send('long') }], (error, req, res, next) => next(error), (error, req, res, next) => next(error)]
+export const [onlyErrors, empty, recovers] = [long.slice(2), [], [(req, res) => { req.path === '/list-file' ? res.sendFile('/no/such/file') : res.render('none.tpl') }, (error, req, res, next) => { res.end('local') }]]
+`
+const EXPRESS_ROUTES = `
+app.get('/short', lists.short)
+app.route('/long').get(lists.long)
+app.get('/free', (req, res) => { res.send('free') }, lists.onlyErrors)
+app.engine('tpl', () => {}); app.get(['/list-file', '/list-view'], lists.recovers)
+app.route('/open').get((req, res) => { res.send('open') }, lists.empty)
+app.use('/items', (req, res, next) => {
+  if (req.headers['x-api-key'] !== 'good') res.set({ 'content-encoding': 'gzip', 'transfer-encoding': 'chunked', trailer: 'for-route' })
+  res.type('image/png').set(Object.fromEntries(['cache-control', 'cdn-cache-control', 'surrogate-control', 'content-disposition', 'etag', 'expires', 'last-modified'].map((name) => [name, 'for-route'])))
+  next()
+})
+app.get('/items/:id', async (req, res) => { res.json({ id: req.params.id }) })
+function named(req, res) { res.send('named') }
+app.get('/named', (req, res, next) => next(), named)
+app.route('/chained').get((req, res) => { res.send('chained') })
+app.get('/later', (req, res) => { setTimeout(() => res.send('later'), 5) })
+app.get('/then-next', (req, res, next) => { res.send('sent'); next() })
+app.get('/throws', async () => { throw new Error('broken') })
+app.get('/next-error', (req, res, next) => { next(new Error('broken')) })
+app.get('/later-error', (req, res, next) => { setTimeout(() => next(new Error('broken')), 5) })
+app.use('/then-route', (req, res, next) => { const end = res.end; res.end = (...args) => { setTimeout(() => end.apply(res, args), 5) }; next() })
+app.get('/then-route', (req, res, next) => { res.send('sent'); next('route') })
+const inner = express.Router()
+inner.get('/nested', (req, res) => { res.send('once') })
+app.get('/nested', inner)
+app.get('/later-on', (req, res, next) => { setImmediate(next) })
+app.get('/not-found', (req, res) => { res.status(404).end() })
+const handlers = { onError: (error, req, res, next) => { res.end('mine') } }
+app.get('/own-error', (req, res, next) => { next(new Error('broken')) }, handlers.onError)
+app.get(['/no-file', '/handled-file'], (req, res) => { res.sendFile('/no/such/file') })
+app.all('/then-next', (req, res) => {})
+app.use(['/flushed', '/cut-off'], (req, res, next) => { res.flushHeaders(); next() })
+app.use('/headed', (req, res, next) => { res.writeHead(200); next() })
+app.get(['/prepares', '/prepares-cut'], (req, res, next) => { res.writeHead(200); next() })
+app.use('/prepares-cut', (req, res) => { res.destroy() })
+app.use(['/answered', '/ends-again'], (req, res, next) => { res.end('by middleware'); next() })
+app.get('/ends-again', (req, res, next) => { res.end(); next() })
+app.get('/fails-to-write', (req, res, next) => { try { res.write({}) } catch { next() } })
+app.get(['/writes-nothing', '/writes-part'], (req, res, next) => { res.write(req.path === '/writes-part' ? 'part, ' : ''); next() })
+app.get('/writes-nothing-cut', (req, res) => { res.write(''); setTimeout(() => res.destroy(), 5) })
+app.get(['/destroyed', '/disconnected'], (req, res, next) => { (req.path === '/destroyed' ? res : req.socket).destroy(); res.write('x', () => {}); next() })
+app.get('/cut-off', (req, res) => { res.write('paid'); setTimeout(() => res.destroy(), 5) })
+app.get(['/falls-through', '/headed', '/answered', '/flushed'], (req, res, next) => { next() })
+app.get('/flushed', (req, res) => { res.end('paid') })
+app.use(['/falls-through', '/later-on', '/headed', '/prepares', '/fails-to-write', '/writes-nothing', '/writes-part'], (req, res) => { res.end('fell through') })
+app.use(['/then-next', '/then-route', '/answered', '/ends-again'], () => {})
+app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(req.path === '/handled-file' ? 200 : 500).end('handled') })
+`
+const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/short': 'short', '/long': 'long', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
+// A handler that fails, answers with an error or passes the request on, at once or later, is not charged
+const EXPRESS_FREE = { '/list-file': '500', '/list-view': '500', '/free': 'free', '/open': 'open', '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
+
+/** What `callAll` prints when only the routes in `charged` are charged. */
+const printed = (charged: Record<string, string>, free: Record<string, string>) => [
+  ...Object.keys(charged).map((route) => `metered get:${route.replace('7', ':id').replace(/\?.*/, '')} 1`),
+  ...Object.entries({ ...charged, ...free }).map((answer) => answer.join(' ')),
+  ...['/items/7 401', '/items/7 401', '/items/7 402'],
+]
+
+describe('converted REST projects', () => {
+  // The reply can be sent before the charge is made, so the lines are compared in sorted order
+  const check = async (project: Project, charged: Record<string, string>, free: Record<string, string>, others: { refused?: Record<string, string[]>; logged?: string[] } = {}) => {
+    const { refused = {}, logged = [] } = others
+    const calls = callAll(Object.keys({ ...charged, ...free }), Object.keys(refused))
+    expect((await convertAndRun(project, calls)).sort()).toEqual([...printed(charged, free), ...Object.entries(refused).flatMap(([route, answers]) => answers.map((answer) => `${route} ${answer}`)), ...logged].sort())
+  }
+
+  it.each([
+    ['TypeScript, ES modules', 'app.ts', "import express from 'express'\nimport * as lists from './lists.js'\n", 'export const request ='],
+    ['JavaScript, CommonJS', 'app.js', "'use strict'\nconst express = require('express')\nconst lists = require('./lists.js')\n", 'exports.request ='],
+  ])('express (%s): charges an answered call, refuses one without a valid key', async (_name, file, start, exported) => {
+    const source = `${start}const app = express()\n${EXPRESS_ROUTES}${listen(exported)}`
+    await check({ file, source }, EXPRESS_CHARGED, EXPRESS_FREE, { refused: { '/flushed': ['cut off', 'cut off', 'cut off'], '/short': ['401', '401', '402'], '/long': ['401', '401', '402'] }, logged: ['/free', '/open', '/own-error'].map((route) => `SettleGrid: get:${route} is not billed, because it ends with an error handler or an empty list. Put billed() around the handler before it.`) })
+  }, 30_000)
+
+  it('hono: charges an answered call, refuses one without a valid key', async () => {
+    const source = `import { Hono } from 'hono'
+const app = new Hono()
+for (const path of ['/items/*', '/early/*']) app.use(path, async (c, next) => { // like CORS middleware, sets a header first
+  c.res.headers.set('x-app', 'yes')
+  if (!c.req.header('x-api-key')) for (const [name, value] of [['content-length', '2'], ['content-type', 'image/png'], ['last-modified', 'for-route']]) c.header(name, value)
+  await next()
+  const { status, headers } = c.res
+  if ([401, 402].includes(status) && (!headers.has('x-app') || headers.has('content-length'))) console.log('wrong headers')
+})
+app.get('/other-tool', async () => { throw new (await import('@settlegrid/mcp')).InvalidKeyError() })
+app.get('/items/:id', async (c) => c.json({ id: c.req.param('id') }))
+app.get('/throws', async () => { throw new Error('broken') })
+app.get('/not-found', (c) => c.text('none', 404))
+app.get('/nothing', async () => {})
+app.get('/sets-error', async (c) => { c.res = c.text('none', 404) })
+app.get('/sets-answer', async (c) => { c.res = c.text('set') })
+app.use('/early/*', async (c, next) => { c.res = c.text('by middleware', 200, { 'content-length': '13' }); await next() })
+app.get('/early/logs', (c) => { console.log('handler ran'); return c.text('dropped') })
+app.get('/early/nothing', async () => {})
+app.get('/early/header', async (c) => { c.header('x-seen', 'yes') })
+app.get('/early/read', async (c) => { await c.res.clone().text() })
+app.use('/sets-and-returns', (c, next) => next())
+app.get('/sets-and-returns', async (c) => { c.res = c.text('bad', 500); return c.text('good') })
+app.get('/after-next', async (c, next) => { await next(); return c.text('outer') })
+app.get('/after-next', (c) => c.text('inner'))
+app.get('/first/:id', async (c, next) => { c.res = c.text('first'); if (c.req.query('returned')) return next(); await next() })
+app.get('/first/:id', (c) => { if (c.req.param('id') === 'fails') throw new Error('broken'); return c.text('second') })
+app.get('/passed-on', (c, next) => next())
+app.get('/passed-on', (c) => c.text('passed on'), (c) => c.text('unused'))
+app.onError((error, c) => c.text('failed', c.req.path === '/first/fails' ? 200 : 500))
+export const request = (path, init) => app.request(path, init)
+`
+    await check({ file: 'app.ts', source }, { '/items/7': '{"id":"7"}', '/sets-answer': 'set', '/first/7': 'first', '/first/7?returned=1': 'first', '/after-next': 'inner' }, { '/throws': '500', '/other-tool': '500', '/not-found': '404', '/nothing': '404', '/first/fails': 'failed', '/early/logs': 'by middleware', '/early/nothing': 'by middleware', '/early/header': 'by middleware', '/early/read': 'by middleware', '/sets-and-returns': '500', '/sets-error': '404', '/passed-on': 'passed on' }, {
+      // Refused, although middleware already set an answer. The handler runs only for the call with a good key.
+      refused: { '/early/logs': ['401', '401', '402'] },
+      logged: ['handler ran'],
+    })
+  }, 30_000)
+
+  it('two frameworks in one TypeScript file, which still compiles: each route gets the code for its own framework', async () => {
+    const source = `import express from 'express'
+import { Hono } from 'hono'
+import { short } from './lists.js'
+const app = express()
+app.get('/short', short)
+const pages = new Hono()
+app.get('/items/:id', (req, res) => { res.json({ id: req.params.id }) })
+pages.get('/hono', (c) => c.text('hono'))
+${listen('const viaExpress =')}
+export const request = (path, init) => path === '/hono' ? pages.request(path, init) : viaExpress(path, init)
+`
+    await check({ file: 'app.ts', source, isTyped: true }, { '/items/7': '{"id":"7"}', '/short': 'short', '/hono': 'hono' }, {})
+  }, 30_000)
+})

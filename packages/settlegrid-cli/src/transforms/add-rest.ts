@@ -1,15 +1,11 @@
-import jscodeshift from 'jscodeshift'
-import type { MemberExpression } from 'jscodeshift'
+import type { Collection, JSCodeshift, MemberExpression } from 'jscodeshift'
+import { buildBilledCall, monetize, type BilledHelper } from './billing.js'
 import {
-  buildSettlegridInitStatement,
-  buildSgWrapCall,
-  ensureSettlegridImport,
-  hasSettlegridInit,
   isAlreadySgWrap,
   looksLikeFunction,
 } from './shared.js'
-import { findMethodCalls } from './routers.js'
-import type { Codemod } from './runner.js'
+import { findMethodCalls, type RestFramework } from './routers.js'
+import type { Codemod, CodemodContext } from './runner.js'
 
 // Method names on express / hono / koa / fastify app instances that
 // register HTTP route handlers. `use` is excluded — it's for middleware,
@@ -24,6 +20,96 @@ const REST_METHODS = new Set([
   'head',
   'all',
 ])
+
+/** Fastify and Koa answer after the handler is done, and can still fail to. `billed()` can't follow that, so their routes are reported. */
+type Converted = Exclude<RestFramework, 'fastify' | 'koa'>
+
+/**
+ * How each framework calls a handler, and how a refused call is answered. A call
+ * is charged if the handler answers it without an error status (400 or above).
+ * Only `x-api-key` is passed on: `authorization` can hold the app's own token.
+ */
+const HELPERS: Record<Converted, Pick<BilledHelper, 'params' | 'takes' | 'setup' | 'body'>> = {
+  express: {
+    takes: '((...args: any[]) => any) | any[]',
+    setup: `  // Express runs a list in turn, and calls a function with four parameters only after an error: bill the last of the others.
+  const all = ([handler]/*::  as any*/).flat(Infinity)
+  const run = all.filter((one/*: any*/) => one.length < 4).pop()
+  if (!run) return (console.warn('SettleGrid: ' + options.method + ' is not billed, because it ends with an error handler or an empty list. Put billed() around the handler before it.'), handler)
+  if (Array.isArray(handler)) return all.map((one/*: any*/) => one === run ? billed(one, options) : one)
+`,
+    params: ['req', 'res', 'next'],
+    body: `    // Another billed route answered this request, and then passed it on: don't charge again.
+    const charged = Symbol.for('settlegrid.charged')
+    if (req[charged]) return (async () => run(req, res, next))().catch(next)
+    let served/*: boolean | undefined*/
+    try {
+      // The call is over when the response is, not when the handler returns: it may still wait for a callback.
+      await sg.wrap(() => new Promise/*:: <void>*/((resolve, reject) => {
+        const settle = (ok/*: boolean*/) => {
+          served = served ?? (ok && res.statusCode < 400 && !req[charged])
+          req[charged] = req[charged] || served
+          return served ? resolve() : reject(new Error('not served'))
+        }
+        // The handler failed, or left the request to another route: don't charge. res.sendFile() and res.render() call req.next, which skips the rest of the route.
+        const passTo = (to/*: any*/) => (...args/*: unknown[]*/) => {
+          settle((!args[0] || args[0] === 'route' || args[0] === 'router') && ended)
+          req.next = outerNext
+          to(...args)
+        }
+        const [outerNext, passOn] = [req.next, passTo(next)]
+        req.next = passTo(outerNext)
+        let [answered, ended] = [false, false] // by the handler: not headers alone, an empty write, or what middleware sent before
+        const watch = (send/*: any*/, isEnd/*: boolean*/) => (...args/*: any[]*/) => {
+          const [isOpen, sent] = [!res.writableEnded && !res.destroyed && !req.socket?.destroyed, send.apply(res, args)]
+          if (isOpen && (isEnd || args[0].length > 0)) [answered, ended] = [true, ended || isEnd]
+          return sent
+        }
+        Object.assign(res, { write: watch(res.write, false), end: watch(res.end, true) })
+        for (const event of ['finish', 'close']) res.on(event, () => queueMicrotask(() => settle(answered)))
+        new Promise((done) => done(run(req, res, passOn))).catch((error) => passOn(error || new Error('Rejected promise')))
+      }), options)({}, { headers: { 'x-api-key': req.headers['x-api-key'] } })
+    } catch (error) {
+      if (served === false) return
+      if (res.headersSent || !(error instanceof SettleGridError)) next(error)
+      else {
+        // Middleware may have set these for the route's own answer.
+        for (const name of res.getHeaderNames()) if (/^(.*cache-control|surrogate-control|content-(?!security).*|etag|expires|last-modified|trailer|transfer-encoding)$/.test(name)) res.removeHeader(name)
+        res.status(error.statusCode).json({ error: error.message })
+      }
+    }`,
+  },
+  hono: {
+    params: ['c', 'next'],
+    body: `    const notServed = new Error('not served')
+    let started = false
+    let response/*: any*/
+    try {
+      return await sg.wrap(async () => {
+        started = true
+        const early = c.finalized // middleware already set an answer: Hono drops what the handler returns
+        let passedOn = false
+        response = await handler(c, () => {
+          passedOn = !c.finalized // it can set its answer first
+          return next()
+        })
+        // An error, or the request was left to another route: don't charge.
+        const status = Math.max(Number(response?.status) || 0, c.finalized ? c.res.status : 0)
+        if (early || passedOn || c.error || !status || status >= 400) throw notServed
+        return response
+      }, options)({}, { headers: { 'x-api-key': c.req.header('x-api-key') } })
+    } catch (error) {
+      if (error === notServed) return response
+      if (started || !(error instanceof SettleGridError)) throw error
+      const refusal = c.json({ error: error.message }, error.statusCode)
+      // Middleware may have set these for the route's own answer.
+      for (const name of [...refusal.headers.keys()]) if (/^(.*cache-control|surrogate-control|content-(?!security|type).*|etag|expires|last-modified|trailer|transfer-encoding)$/.test(name)) refusal.headers.delete(name)
+      c.res = undefined // or Hono keeps an answer that middleware already set, or copies its headers
+      c.res = refusal
+      return refusal
+    }`,
+  },
+}
 
 /**
  * Extract the literal path string from a path argument node.
@@ -53,8 +139,8 @@ function withoutCast(node: any): any {
 }
 
 /**
- * Transform a REST-framework file (express/hono/fastify/koa) by wrapping
- * every route handler argument in `sg.wrap(handler, { method: '<verb>:<path>' })`.
+ * Transform a REST-framework file (express/hono) by replacing
+ * every route handler with `billed(handler, { method: '<verb>:<path>' })`.
  *
  * Supports both route-registration forms:
  *   - Direct: `app.get('/x', handler)` (two+ args, path first)
@@ -66,24 +152,12 @@ function withoutCast(node: any): any {
  * evaluates to a function, so `cache.get(key, fallback)` / `list.get(idx)` /
  * `app.get('/health')` (no handler) are NOT misidentified as routes. A call that
  * looks like a route on something the file doesn't show is reported, not wrapped,
- * and so is a route whose handler can't be told.
- *
- * Adds the settlegrid import at top and `settlegrid.init(...)` before
- * the first route registration — functional invariant: `const sg = …`
- * must precede every inline `sg.wrap(…)` or module load hits a TDZ
- * ReferenceError. If a function registers one, it goes right after the imports at
- * the top instead, before anything that could call the function. Files with no route registrations are returned
- * unchanged.
+ * and so is a route whose handler can't be told, or that is on a Fastify or Koa router.
+ * Files with no route registrations are returned unchanged.
  */
-export const addRestTransform: Codemod = (source, ctx) => {
-  const j = jscodeshift.withParser('tsx')
-  let root
-  try {
-    root = j(source)
-  } catch {
-    return source
-  }
+export const addRestTransform: Codemod = (source, ctx) => monetize(source, ctx, (j, root) => billRoutes(j, root, ctx))
 
+function billRoutes(j: JSCodeshift, root: Collection, ctx: CodemodContext): BilledHelper[] {
   // Candidate calls: anything matching `<expr>.<verb>(...)` with at least
   // one arg. Handler/arity-splitting happens below so we can distinguish
   // chain form from direct form and reject non-function handler args.
@@ -96,16 +170,10 @@ export const addRestTransform: Codemod = (source, ctx) => {
     return Array.isArray(args) && args.length >= 1
   })
 
-  if (routeCalls.length === 0) return source
-
   const calls = findMethodCalls(root.get().node)
   const notConverted: string[] = []
 
-  let modified = false
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const wrapped: any[] = []
-
-  if (ensureSettlegridImport(j, root)) modified = true
+  const routes: Array<{ framework: Converted; bill: (helper: string) => void }> = []
 
   routeCalls.forEach((p) => {
     const args = p.node.arguments
@@ -117,7 +185,7 @@ export const addRestTransform: Codemod = (source, ctx) => {
 
     // Chain form: `app.route('/x').get(..., handler)`, Express only. Direct
     // form: `app.<verb>('/x', ..., handler)`. In both, the handler is the last
-    // arg, and anything between it and the path is middleware or options.
+    // arg, and anything between it and the path is middleware.
     const isChain = Boolean(routePath) && (!router || router === 'express') && extractLiteralPath(args[0]) === null
     // Koa: `router.get('name', '/x', handler)`. The name can look like a path,
     // but nothing else takes a string or pattern second. A second arg from
@@ -127,13 +195,12 @@ export const addRestTransform: Codemod = (source, ctx) => {
     const literalPath = isChain ? extractLiteralPath(routePath) : isNamed ? second : extractLiteralPath(args[0])
     const isUnclear = router === 'koa' && !isNamed && args.length > 2 && !functions[1] && !literalPath?.startsWith('/')
 
-    // An object or a string in the handler's place is not a handler. Fastify's
-    // `app.get('/x', options)` has the handler inside `options`, so there a
-    // second arg from elsewhere, which can be either, is not enough.
-    const canBeOptions = router === 'fastify' && args.length === 2
-    const isHandler = functions[args.length - 1] ?? (looksLikeFunction(withoutCast(handler)) && !canBeOptions)
+    // Express calls a function with four parameters only after an error, so the route's own handler comes before it.
+    const isErrorHandler = router === 'express' && (functions[args.length - 1] || { params: [] }).params.length > 3
+    // An object or a string in the handler's place is not a handler.
+    const isHandler = functions[args.length - 1] ?? looksLikeFunction(withoutCast(handler))
 
-    if (!router || !isHandler || isUnclear || (args.length === 1 && !isChain)) {
+    if (!router || router === 'fastify' || router === 'koa' || !isHandler || isUnclear || isErrorHandler || (args.length === 1 && !isChain)) {
       // On a router, `app.get('setting')` is no route, any other call can be one.
       // On something the file doesn't show, only a path with a function is
       // reported: `list.get(index)` and `cache.get(KEY, load)` are everywhere.
@@ -146,40 +213,19 @@ export const addRestTransform: Codemod = (source, ctx) => {
 
     const methodKey = `${verb}:${literalPath ?? '/'}`
 
-    args[args.length - 1] = buildSgWrapCall(j, handler, methodKey)
-    wrapped.push(p)
-    modified = true
+    routes.push({ framework: router, bill: (helper) => (args[args.length - 1] = buildBilledCall(j, handler, methodKey, helper)) })
   })
 
   if (notConverted.length > 0) {
     ctx.onSkip?.(`these look like routes but are not converted: ${notConverted.join(', ')}`)
   }
 
-  // If we only inserted the import but didn't actually wrap any handler
-  // (e.g. every route's handler was non-function), bail out so the
-  // file isn't touched at all — a bare import with no init or wrap
-  // would be dead weight in the target repo.
-  if (wrapped.length === 0) return source
-
-  if (!hasSettlegridInit(j, root)) {
-    // `const sg = …` must precede every inline `sg.wrap(…)`, at the top level.
-    // See the P2.3 spec-diff commit for why the spec's literal "before
-    // app.listen" placement is unsafe here.
-    const { body } = root.get().node.program
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const afterImports = body.findIndex((statement: any) => statement.type !== 'ImportDeclaration')
-    const positions = wrapped.map((path) => {
-      let top = path
-      for (; top.parent.node.type !== 'Program' || /Function/.test(top.node.type); top = top.parent) {
-        // A function can be called before the statement it is in.
-        if (/Function|Method/.test(top.node.type)) return afterImports
-      }
-      return body.indexOf(top.node)
-    })
-    body.splice(Math.min(...positions), 0, buildSettlegridInitStatement(j, ctx.toolSlug))
-    modified = true
-  }
-
-  if (!modified) return source
-  return root.toSource({ quote: 'single' })
+  const used = [...new Set(routes.map((route) => route.framework))]
+  const nameFor = (framework: string) => used.length === 1 ? 'billed' : `billed${framework[0].toUpperCase()}${framework.slice(1)}`
+  for (const { framework, bill } of routes) bill(nameFor(framework))
+  return used.map((framework) => ({
+    name: nameFor(framework),
+    comment: `Checks the caller's API key (x-api-key header), runs the route, then charges the key. For a free route, remove ${nameFor(framework)}().`,
+    ...HELPERS[framework],
+  }))
 }

@@ -8,6 +8,7 @@
  * test here then runs on 12 connections, in a temporary schema that is dropped after.
  */
 import { readdirSync, readFileSync } from 'node:fs'
+import { createServer, type RequestListener, type Server } from 'node:http'
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
@@ -958,6 +959,51 @@ describe('the SDK, for a buyer at their spending limit', () => {
     expect(await call({}, { headers: { 'x-api-key': KEY } })).toBe('result')
     expect(await money()).toMatchObject({ tool: 95, developer: 5, calls: 1 })
     expect(await period()).toMatchObject({ spent: 101 })
+  })
+})
+
+describe('an Express app that `settlegrid add` converted', () => {
+  // The CLI's recorded output: GET /users/:id at 1 cent, on real Express, with the real SDK and routes.
+  const converted = '../../../../../../packages/settlegrid-cli/src/transforms/__testfixtures__/rest-express.after.ts'
+  const paid = { tool: 9, general: 0, developer: 1, revenue: 1, calls: 1 }
+  it.each([
+    ['one call moves the price once', KEY, 200, [200], paid],
+    ['a charge whose reply is lost is sent again, and moves money once', KEY, 200, [503, 200], paid],
+    ['a refused debit gives the developer nothing', KEY, 200, [402], { tool: 0, general: 0, developer: 0, revenue: 0, calls: 0 }],
+    ['an unknown key moves nothing', 'unknown', 401, [], { tool: 10, general: 0, developer: 0, revenue: 0, calls: 0 }],
+  ])('%s', async (_name, key, status, expected, after) => {
+    await setup({ tool: 10, pricing: null })
+    await pg.exec("UPDATE tools SET slug = 'rest-express'")
+    const charges: number[] = []
+    const call = globalThis.fetch
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const req = new NextRequest(url, { method: 'POST', headers: init.headers, body: init.body as string })
+      if (url.endsWith('/validate-key')) return validateKey(req)
+      if (!url.endsWith('/meter')) return new Response('{}')
+      // The buyer's credit is spent elsewhere after the key check.
+      if (expected[0] === 402) await pg.exec('UPDATE consumer_tool_balances SET balance_cents = 0')
+      const reply = await meter(req)
+      charges.push(expected[charges.length] === 503 ? 503 : reply.status)
+      return charges.at(-1) === 503 ? new Response('{}', { status: 503 }) : reply
+    })
+    const { default: express } = await vi.importActual<{ default: () => RequestListener }>('express')
+    // The sample listens on port 3000: take a free port instead.
+    const app = Object.assign(express(), { listen: () => server.listen(0, '127.0.0.1') })
+    const server: Server = createServer(app)
+    vi.doMock('express', () => ({ default: () => app }))
+    vi.resetModules()
+    try {
+      await import(/* @vite-ignore */ converted)
+      await vi.waitFor(() => expect(server.listening).toBe(true))
+      const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/users/7`
+      expect((await call(url, { headers: { 'x-api-key': key } })).status).toBe(status)
+      await vi.waitFor(() => expect(charges).toEqual(expected), 5_000) // the reply is sent before the charge
+      expect(await money()).toEqual(after)
+    } finally {
+      server.close()
+      vi.doUnmock('express')
+      vi.unstubAllGlobals()
+    }
   })
 })
 
