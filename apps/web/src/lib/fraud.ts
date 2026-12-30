@@ -4,6 +4,7 @@ import { db } from './db'
 import { invocations } from './db/schema'
 import { getRedis, tryRedis as tryRedisForLong } from './redis'
 import { logger } from './logger'
+import { getTierLimits } from './rate-limit'
 import { accountLockedEmail, sendEmail } from './email'
 
 export enum FraudSignal {
@@ -64,15 +65,36 @@ function checkMemoryDuplicate(key: string, windowMs: number): boolean {
   return false
 }
 
+/** The plan of the tool's developer. */
+export interface Plan {
+  tier: string | null
+  isFoundingMember?: boolean | null
+}
+
+/** How many of a buyer's calls are suspicious. Without a plan (the proxy), the same for everyone. */
+function callThresholds(plan?: Plan) {
+  if (!plan) return { perMinute: 50, elevated: 30, perHour: 500, countedFor: '' }
+  const limit = planLimit(plan)
+  // Above what a buyer can reach within the plan. Its limit is a sliding window, which lets up to twice the limit through
+  // in 60 seconds. An hour can touch 61 minutes, and with twice the limit in each, a buyer slightly over the plan meets
+  // the plan limit and not this check.
+  const perMinute = 2 * limit
+  // Counted per limit: many calls to a tool on a large plan are not suspicious at one on a small plan.
+  return { perMinute, elevated: 0.6 * perMinute, perHour: 61 * perMinute, countedFor: `:${limit}` }
+}
+
+/** The calls a minute that the plan allows a buyer. */
+export const planLimit = ({ tier, isFoundingMember }: Plan) => getTierLimits(tier ?? 'free', isFoundingMember ?? undefined).sdk
+
 /**
  * Detect potential fraud in metering requests.
  *
  * 12 signals are evaluated in parallel where possible:
- *   1. Rate spike — >50 invocations in 60s from same consumer
+ *   1. Rate spike — too many invocations in 60s from same consumer (see callThresholds)
  *   2. New key high value — key <24h old + single invocation >$10
  *   3. Rapid duplicate — same consumer+tool+cost within 2s
- *   4. Hourly velocity — >500 invocations per hour
- *   5. IP velocity — >100/min from single IP
+ *   4. Hourly velocity — too many invocations per hour (see callThresholds)
+ *   5. IP velocity — >100/min from single IP, proxy only
  *   6. Spending velocity — >$50/hour accumulated spend
  *   7. Multi-IP key — key used from >5 unique IPs in 5 min
  *   8. Dormant key reactivation — key idle >30 days with high-value call
@@ -92,6 +114,7 @@ export async function detectFraud(params: {
   keyLastUsedAt?: Date | null
   method?: string
   isProxy?: boolean // The proxy keeps its own counters: its unpaid calls must not refuse the buyer's SDK calls.
+  plan?: Plan // Its limit decides how many calls are suspicious.
   past?: PastUsage // Checks a call as of then, and counts nothing. Its address isn't known any more.
 }): Promise<FraudResult> {
   const { consumerId, toolId, costCents, ip, keyId, keyCreatedAt, keyLastUsedAt, past } = params
@@ -104,11 +127,12 @@ export async function detectFraud(params: {
 
   try {
     const redis = getRedis()
+    const { perMinute, elevated, perHour, countedFor } = callThresholds(params.plan)
 
     // ── Signal 1: Rate spike (>50 invocations in 60s) ─────────────────────────
     // 'NX' in the counters below: the window ends a fixed time after its first call. Without
     // it, each call would extend the window, and steady use would add up without end.
-    const rateKey = `${counters}:rate:${consumerId}`
+    const rateKey = `${counters}:rate:${consumerId}${countedFor}`
     const rateCount = past ? past.callsPerMinute : await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incr(rateKey)
@@ -119,11 +143,11 @@ export async function detectFraud(params: {
 
     const effectiveRate = rateCount ?? incrMemoryCount(rateKey, 60_000)
 
-    if (effectiveRate > 50) {
-      reasons.push(`Rate spike: ${effectiveRate} invocations in 60s (threshold: 50)`)
+    if (effectiveRate > perMinute) {
+      reasons.push(`Rate spike: ${effectiveRate} invocations in 60s (threshold: ${perMinute})`)
       signals.push(FraudSignal.RATE_SPIKE)
       riskScore += 50
-    } else if (effectiveRate > 30) {
+    } else if (effectiveRate > elevated) {
       riskScore += 15 // Elevated but not flagged
     }
 
@@ -155,7 +179,7 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 4: Multi-Window Velocity (Hourly) ──────────────────────────────
-    const hourlyKey = `${counters}:rate:1h:${consumerId}`
+    const hourlyKey = `${counters}:rate:1h:${consumerId}${countedFor}`
     const hourlyCount = past ? past.callsPerHour : await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incr(hourlyKey)
@@ -166,15 +190,16 @@ export async function detectFraud(params: {
 
     const effectiveHourly = hourlyCount ?? incrMemoryCount(hourlyKey, 3_600_000)
 
-    if (effectiveHourly > 500) {
-      reasons.push(`Hourly velocity: ${effectiveHourly} invocations in 1h (threshold: 500)`)
+    if (effectiveHourly > perHour) {
+      reasons.push(`Hourly velocity: ${effectiveHourly} invocations in 1h (threshold: ${perHour})`)
       signals.push(FraudSignal.HOURLY_VELOCITY)
       riskScore += 35
     }
 
     // ── Signal 5: Per-IP Velocity ─────────────────────────────────────────────
     const ipRateKey = `${counters}:ip-rate:${ip}`
-    const ipRateCount = past ? 0 : await tryRedis(async () => {
+    // Only for the proxy, where it is the caller's address. On the SDK path it is the tool's server, with all its buyers behind it.
+    const ipRateCount = past || params.plan ? 0 : await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incr(ipRateKey)
       pipeline.expire(ipRateKey, 60, 'NX')
@@ -313,10 +338,11 @@ export async function detectFraud(params: {
 export const REFUSED_SECONDS = 60
 const WARNED_SECONDS = 24 * 60 * 60
 
-/** Refuses the buyer's key checks until then. Redis may do this late, again or after a newer one: each deadline is an entry of its own. */
+/** Refuses the buyer's key checks until then. Redis may do this late, again or after a newer one: each deadline is an entry of
+ * its own. Those that ended a minute ago or more are removed, since a buyer who is refused again and again keeps the key alive. */
 export async function refuseKeyChecks(consumerId: string, until: number): Promise<void> {
   const key = `fraud:refused:${consumerId}`
-  await getRedis().pipeline().zadd(key, { score: until, member: until }).expire(key, 2 * REFUSED_SECONDS).exec()
+  await getRedis().pipeline().zremrangebyscore(key, 0, Date.now() - REFUSED_SECONDS * 1000).zadd(key, { score: until, member: until }).expire(key, 2 * REFUSED_SECONDS).exec()
 }
 
 /** Whether Redis or a stored call says so, since either may have missed it. Fails if the calls can't be read. A call is scored
