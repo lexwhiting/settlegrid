@@ -108,7 +108,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     const [checks, calls] = await Promise.all([
       checkTieredRateLimit(`sdk-validate:${row.consumerId}`, tier, 'sdk', dev?.isFoundingMember),
       checkTieredRateLimit(`sdk-meter:${row.consumerId}`, tier, 'sdk', dev?.isFoundingMember, { count: false }),
-      rememberCheckedKey(body.apiKey),
+      rememberCheckedKey(body.apiKey, row.consumerId),
     ])
     if (!checks.success || !calls.success) {
       return errorResponse('Too many requests for your plan tier.', 429, 'RATE_LIMIT_EXCEEDED')

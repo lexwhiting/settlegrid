@@ -68,7 +68,7 @@ vi.mock('@/lib/rate-limit', () => ({
   sdkLimiter: {},
   checkRateLimit: vi.fn(async () => ({ success: true })),
   checkTieredRateLimit: vi.fn(async () => ({ success: true })),
-  getClientIp: () => '203.0.113.9',
+  getClientIp: (headers: Headers) => headers.get('x-real-ip') ?? '203.0.113.9',
 }))
 vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: vi.fn() }))
 vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn() }))
@@ -689,7 +689,7 @@ describe('SDK charges above a rate limit', () => {
   it.each([
     ['/sdk/meter', meter],
     ['/sdk/meter-with-metadata', meterWithMetadata],
-  ])('%s: above the address limit, a valid key has room for 1,000 requests a minute that make no charge', async (_name, route) => {
+  ])('%s: above the address limit, a buyer has room for 1,000 requests a minute from there that make no charge', async (_name, route) => {
     await setup({ tool: 100 })
     await checkKey()
     vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
@@ -715,11 +715,28 @@ describe('SDK charges above a rate limit', () => {
     for (const [body] of [...uncharged, ...uncharged]) expect(await send(body)).toEqual([429, false])
     expect(query).not.toHaveBeenCalled()
     query.mockRestore()
-    await checkKey() // makes no room
+    // A new key check makes no room, nor does another key of this buyer. Another buyer has their own room.
+    const others = [BUYER, OTHER_BUYER].map((buyer) => ({ buyer, apiKey: `${KEY}_of_${buyer}` }))
+    vi.mocked(checkRateLimit).mockResolvedValue(ALLOWED)
+    expect((await checkKey()).status).toBe(200)
+    for (const { buyer, apiKey } of others) {
+      await pg.exec(`INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES (gen_random_uuid(), '${buyer}', '${TOOL}', '${apiKey}')`)
+      expect((await validateKey(request('/api/sdk/validate-key', { apiKey, toolSlug: 'my-tool' }))).status).toBe(200)
+    }
+    vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
     expect(await send(call)).toEqual([429, false])
+    for (const { buyer, apiKey } of others) {
+      const sent = request('/api/sdk/meter', call)
+      sent.headers.set('x-api-key', apiKey)
+      expect([(await route(sent)).status, sent.bodyUsed]).toEqual([429, buyer === OTHER_BUYER])
+    }
+    // A busy tool at another address still charges this buyer.
+    const elsewhere = request('/api/sdk/meter', call)
+    elsewhere.headers.set('x-real-ip', '198.51.100.7')
+    expect((await route(elsewhere)).status).toBe(200)
     redis.now += 60
     expect(await send(call)).toEqual([200, true])
-    expect(await money()).toMatchObject({ tool: 70, developer: 30, calls: 6 })
+    expect(await money()).toMatchObject({ tool: 65, developer: 35, calls: 7 })
   }, 20_000)
 
   it.each([
@@ -731,7 +748,7 @@ describe('SDK charges above a rate limit', () => {
     vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
     const takeAll = async () => {
       let taken = 0
-      while (taken < 1100 && (await admitCheckedKey(KEY))) taken++
+      while (taken < 1100 && (await admitCheckedKey(KEY, '203.0.113.9'))) taken++
       return taken
     }
     /** Ends the minute after the next command, when `then` runs before the request goes on. */
@@ -749,7 +766,7 @@ describe('SDK charges above a rate limit', () => {
     expect(await takeAll()).toBe(1000) // the 19 charges gave theirs back
 
     redis.now += 60
-    endMinute(() => admitCheckedKey(KEY)) // another request opens the next minute
+    endMinute(() => admitCheckedKey(KEY, '203.0.113.9')) // another request opens the next minute
     expect((await charge(5, {}, route)).status).toBe(200)
     expect(await takeAll()).toBe(999)
 

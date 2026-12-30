@@ -37,7 +37,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     const tooMany = () => errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
     const refuse = (...reason: [string, number, string]) => (withinIpLimit ? errorResponse(...reason) : tooMany())
     const rawKey = request.headers.get('x-api-key')
-    const place = withinIpLimit ? null : await admitCheckedKey(rawKey)
+    const place = withinIpLimit ? null : await admitCheckedKey(rawKey, ip)
     if (!withinIpLimit && !place) return tooMany()
 
     const body = await parseBody(request, meterWithMetadataSchema)
@@ -199,7 +199,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     if (typeof charge === 'string') logger.warn('sdk.charge_refused', { toolId, consumerId, costCents, code: charge })
     if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
     if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
-    if (place) await givePlaceBack(rawKey, place)
+    if (place) await givePlaceBack(place)
 
     return successResponse({
       success: true,
