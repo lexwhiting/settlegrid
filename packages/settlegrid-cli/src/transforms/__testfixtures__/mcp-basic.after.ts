@@ -18,21 +18,20 @@ const sg = settlegrid.init({
 // Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.
 function billed<H extends (...args: any[]) => any>(handler: H, options: { method: string }): H {
   // Shared by all files, so that a call is charged once when its handler runs another billed one.
-  const shared: any = globalThis
-  const running = (shared[Symbol.for("settlegrid.running:mcp-basic")] ??= new CallStorage())
+  const running = ((globalThis as any)[Symbol.for("settlegrid.running:mcp-basic")] ??= new CallStorage())
   return (async (...args: any[]) => {
     const extra = args[args.length - 1]
     const metadata = extra?._meta ?? args[0]?.params?._meta
     const header = extra?.requestInfo?.headers['x-api-key']
     const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
     const outer = running.getStore()
-    if (outer?.isRunning && outer.apiKey === (apiKey ?? outer.apiKey)) return handler(...args)
-    const call = { apiKey, isRunning: true }
+    if (outer?.isRunning && outer.apiKey === (apiKey ?? outer.apiKey) && outer.request === (extra?.requestInfo ?? outer.request)) return handler(...args)
+    const call = { apiKey, request: extra?.requestInfo, isRunning: true }
     const failed = new Error('the tool reported an error')
     let result: any
     try {
       return await sg.wrap(async () => {
-        result = await running.run(call, () => handler(...args))
+        result = await running.run(call, async () => handler(...args)).finally(() => { call.isRunning = false })
         // Don't charge for a failed call, or one the client gave up on.
         if (result?.isError || extra?.signal?.aborted) throw failed
         return result
@@ -43,8 +42,6 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
     } catch (error) {
       if (error === failed) return result
       throw error
-    } finally {
-      call.isRunning = false
     }
   }) as H
 }

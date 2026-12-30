@@ -309,19 +309,23 @@ const run = (app.server as any)._requestHandlers.get('tools/call')
 app.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => run(request, ${extra}))
 export default app
 `
+  const once = ['metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true']
   it.each([
-    ['the same call', 'extra'],
-    ['a call without the key', '{ signal: extra.signal }'],
-  ])('charges once when a handler passes %s to a tool in another file', async (_what, extra) => {
+    ['the same call', 'extra', once],
+    ['a call without the key', '{ signal: extra.signal }', once],
+    ['a call with a key of its own', "{ ...extra, _meta: { 'settlegrid-api-key': 'good-2' } }", ['metered echo 1', ...once]],
+    ['another HTTP request without a key', '{ requestInfo: { headers: {} } }', ['refused', ...once.slice(2)]],
+  ])('bills each caller once when a handler passes %s to a tool in another file', async (_what, extra, expected) => {
     const failing = "console.log((await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })).isError)\nprocess.exit()"
     const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: forward(extra), others: { 'tools.ts': TOOLS } }, calls.replace('process.exit()', failing))
-    expect(output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true'])
+    expect(output).toEqual(['echo', ...expected])
   }, 30_000)
 
-  it('charges both when a handler runs a tool in another file with its own key', async () => {
-    const extra = "{ ...extra, _meta: { 'settlegrid-api-key': 'good-2' } }"
-    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: forward(extra), others: { 'tools.ts': TOOLS } }, calls)
-    expect(output.slice(0, 4)).toEqual(['echo', 'metered echo 1', 'metered call-tool 1', 'echo hi'])
+  it('bills a tool that a handler in another file runs after its own call is done', async () => {
+    const later = "{ setTimeout(async () => console.log('later', (await run(request, {})).isError), 100); return { content: [{ type: 'text', text: 'done' }] } })"
+    const source = forward('extra').replace('run(request, extra))', later)
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source, others: { 'tools.ts': TOOLS } }, calls.replace('process.exit()', 'setTimeout(process.exit, 300)'))
+    expect(output).toEqual(['echo', 'metered call-tool 1', 'done', 'refused', 'refused', 'refused', 'later true'])
   }, 30_000)
 
   it('charges for a result that the MCP SDK rejects after the handler is done', async () => {

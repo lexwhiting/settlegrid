@@ -13,13 +13,13 @@ const HELPER_BODY = `    const extra = args[args.length - 1]
     const header = extra?.requestInfo?.headers['x-api-key']
     const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
     const outer = running.getStore()
-    if (outer?.isRunning && outer.apiKey === (apiKey ?? outer.apiKey)) return handler(...args)
-    const call = { apiKey, isRunning: true }
+    if (outer?.isRunning && outer.apiKey === (apiKey ?? outer.apiKey) && outer.request === (extra?.requestInfo ?? outer.request)) return handler(...args)
+    const call = { apiKey, request: extra?.requestInfo, isRunning: true }
     const failed = new Error('the tool reported an error')
     let result/*: any*/
     try {
       return await sg.wrap(async () => {
-        result = await running.run(call, () => handler(...args))
+        result = await running.run(call, async () => handler(...args)).finally(() => { call.isRunning = false })
         // Don't charge for a failed call, or one the client gave up on.
         if (result?.isError || extra?.signal?.aborted) throw failed
         return result
@@ -30,17 +30,15 @@ const HELPER_BODY = `    const extra = args[args.length - 1]
     } catch (error) {
       if (error === failed) return result
       throw error
-    } finally {
-      call.isRunning = false
     }`
 
 /**
  * A handler can run a tool that another file registers, and both are billed. So the helpers of all files share
- * the call that is running, and one that is run by it, with the same key or none, leaves the charge to it.
+ * the call that is running, and one that is run by it, with the same key or none, leaves the charge to it. A request
+ * over HTTP is a call of its own: the server that takes it may have been started by a running handler.
  */
 const helperSetup = (toolSlug: string) => `  // Shared by all files, so that a call is charged once when its handler runs another billed one.
-  const shared/*: any*/ = globalThis
-  const running = (shared[Symbol.for(${JSON.stringify(`settlegrid.running:${toolSlug}`)})] ??= new CallStorage())
+  const running = ((globalThis/*::  as any*/)[Symbol.for(${JSON.stringify(`settlegrid.running:${toolSlug}`)})] ??= new CallStorage())
 `
 
 /**
