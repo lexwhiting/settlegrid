@@ -14,6 +14,7 @@ import {
   sendEmail,
 } from '@/lib/email'
 import { getStripeClient } from '@/lib/rails'
+import { cancelSubscriptions, deletedDeveloperEmail, developerNotDeleted } from '@/lib/account-subscriptions'
 
 /** Valid paid plan tiers that map from Stripe subscription metadata.
  * 'starter' and 'growth' are legacy tiers — mapped to 'builder' internally. */
@@ -61,6 +62,27 @@ async function lookupConsumerAndTool(
   } catch {
     return null
   }
+}
+
+/**
+ * A plan checkout can finish after the account was deleted. Nobody can sign in
+ * to cancel that subscription any more, so it is ended here.
+ */
+async function cancelIfDeveloperDeleted(developerId: string, subscriptionId: string): Promise<void> {
+  const [developer] = await db
+    .select({ email: developers.email })
+    .from(developers)
+    .where(eq(developers.id, developerId))
+    .limit(1)
+
+  // Only a row marked as deleted. An id we don't know is not ours to cancel.
+  if (developer?.email !== deletedDeveloperEmail(developerId)) {
+    logger.warn('stripe.webhook.subscription_developer_not_found', { developerId, subscriptionId })
+    return
+  }
+
+  await cancelSubscriptions({ subscriptionId })
+  logger.warn('stripe.webhook.subscription_ended_for_deleted_developer', { developerId, subscriptionId })
 }
 
 export async function POST(request: NextRequest) {
@@ -156,8 +178,8 @@ export async function POST(request: NextRequest) {
             // retry); the logger.info goes INSIDE so a throwing log-meta
             // rolls the write back instead of deleting-after-commit (DC-06).
             try {
-              await db.transaction(async (tx) => {
-                await tx
+              const activated = await db.transaction(async (tx) => {
+                const updated = await tx
                   .update(developers)
                   .set({
                     tier: normalizedTier,
@@ -165,14 +187,20 @@ export async function POST(request: NextRequest) {
                     // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
                     updatedAt: new Date(),
                   })
-                  .where(eq(developers.id, developerId))
+                  .where(and(eq(developers.id, developerId), developerNotDeleted(developerId)))
+                  .returning({ id: developers.id })
+                if (updated.length === 0) return false
 
                 logger.info('stripe.webhook.subscription_activated', {
                   developerId,
                   plan: normalizedTier,
                   subscriptionId,
                 })
+                return true
               })
+              // Outside the transaction, but inside this try: if Stripe fails,
+              // the event is replayed.
+              if (!activated) await cancelIfDeveloperDeleted(developerId, subscriptionId)
             } catch (handlerErr) {
               await db
                 .delete(processedWebhookEvents)
@@ -521,21 +549,31 @@ export async function POST(request: NextRequest) {
 
         if (developerId && isValidPaidTier(plan)) {
           const normalizedTier = normalizeTier(plan)
-          await db
+          // A late event must not put a paid tier back on a deleted account.
+          const updated = await db
             .update(developers)
             .set({
               tier: normalizedTier,
               // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
               updatedAt: new Date(),
             })
-            .where(eq(developers.id, developerId))
+            .where(and(eq(developers.id, developerId), developerNotDeleted(developerId)))
+            .returning({ id: developers.id })
 
-          logger.info('stripe.webhook.subscription_updated', {
-            developerId,
-            plan: normalizedTier,
-            subscriptionId: subscription.id,
-            status: subscription.status,
-          })
+          if (updated.length > 0) {
+            logger.info('stripe.webhook.subscription_updated', {
+              developerId,
+              plan: normalizedTier,
+              subscriptionId: subscription.id,
+              status: subscription.status,
+            })
+          } else {
+            logger.warn('stripe.webhook.subscription_updated_no_live_developer', {
+              developerId,
+              subscriptionId: subscription.id,
+              status: subscription.status,
+            })
+          }
         } else {
           logger.info('stripe.webhook.subscription_updated_no_action', {
             subscriptionId: subscription.id,

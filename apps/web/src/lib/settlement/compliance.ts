@@ -21,6 +21,7 @@ import { logger } from '@/lib/logger'
 import { deleteSupabaseAuthUser } from '@/lib/supabase/admin'
 import { isSystemPrincipal } from '@/lib/system-principal'
 import { isLedgerPayerAnonymizeEnabled } from '@/lib/env'
+import { cancelSubscriptions, deletedDeveloperEmail } from '@/lib/account-subscriptions'
 
 // ---- Types ------------------------------------------------------------------
 
@@ -501,6 +502,11 @@ export async function processDataExport(
  *   tools active). That is still safe (nothing irreversible beyond the idempotent
  *   auth-delete has happened) and the idempotent retry re-runs (a)→(c) from the top.
  *   So 'failed' is ALWAYS retryable; it is DEACTIVATED specifically once (b) commits.
+ *   PLAN SUBSCRIPTION: before (a), the developer's Stripe subscriptions are
+ *   cancelled. A Stripe error there lands 'failed' before (a) to (c) have run:
+ *   on a first run the person can still sign in and ask again, the Stripe ids are
+ *   still on the row, and the cron retries as well. A retry after a later failure
+ *   finds the subscription ended and moves on.
  * - 'processing': guarded (throws) — another run is, or appears to be, in
  *   flight. A run that crashed mid-flight may have ALREADY deleted the Supabase
  *   auth user (the auth-delete is pre-txn + idempotent, so this is safe to
@@ -555,6 +561,8 @@ export async function processDataDeletion(
         email: developers.email,
         slug: developers.slug,
         supabaseUserId: developers.supabaseUserId,
+        stripeCustomerId: developers.stripeCustomerId,
+        stripeSubscriptionId: developers.stripeSubscriptionId,
       })
       .from(developers)
       .where(eq(developers.id, developerId))
@@ -609,7 +617,7 @@ export async function processDataDeletion(
     //    honestly records the absence). Every write CASes on status so a concurrent
     //    completion is never reverted (re-read the row — the top-of-fn `record` may be
     //    stale under a concurrent re-drive of the same exportId).
-    if (dev.email === `deleted-${developerId}@deleted.settlegrid.ai`) {
+    if (dev.email === deletedDeveloperEmail(developerId)) {
       const [cur] = await db
         .select({
           status: complianceExports.status,
@@ -688,6 +696,15 @@ export async function processDataDeletion(
             .where(sql`lower(trim(${consumers.email})) = ${norm}`)
     const ids = matchingConsumers.map((c) => c.id)
     const consumerMatched = ids.length > 0
+
+    // ── End the plan subscription first ──────────────────────────────────────
+    // This comes before the login removal, the deactivation and the wipe. If
+    // Stripe fails, the throw lands in the catch below → 'failed', with the
+    // login untouched and the Stripe ids still stored for the retry.
+    const handledSubscriptionIds = await cancelSubscriptions({
+      customerId: dev.stripeCustomerId,
+      subscriptionId: dev.stripeSubscriptionId,
+    })
 
     // ── Delete the Supabase AUTH user(s) BEFORE the DB transaction ───────────
     // The auth-delete is an external network call that CANNOT be inside the DB
@@ -772,12 +789,27 @@ export async function processDataDeletion(
     }
 
     await db.transaction(async (tx) => {
+      // A checkout can finish after the subscriptions were listed. Don't wipe an
+      // id nobody has cancelled: fail here, and the retry cancels that one too.
+      // The lock makes the billing webhook wait until this transaction is over.
+      if (dev.stripeCustomerId || dev.stripeSubscriptionId) {
+        const [current] = await tx
+          .select({ stripeSubscriptionId: developers.stripeSubscriptionId })
+          .from(developers)
+          .where(eq(developers.id, developerId))
+          .for('update')
+        const currentId = current?.stripeSubscriptionId
+        if (currentId && !handledSubscriptionIds.includes(currentId)) {
+          throw new Error(`A subscription was added during the deletion: ${currentId}`)
+        }
+      }
+
       // ── 1. Anonymize developer profile ─────────────────────────────
       await tx
         .update(developers)
         .set({
           name: '[Deleted]',
-          email: `deleted-${developerId}@deleted.settlegrid.ai`,
+          email: deletedDeveloperEmail(developerId),
           publicBio: null,
           avatarUrl: null,
           passwordHash: null,
@@ -786,6 +818,8 @@ export async function processDataDeletion(
           stripeConnectId: null,
           stripeCustomerId: null,
           stripeSubscriptionId: null,
+          // The paid plan ended with the subscription cancelled above.
+          tier: 'standard',
           notificationPreferences: {},
           // V-N3 SLICE 3: the developer's own Slack/Discord webhook URLs
           // ({ slack?, discord? }) are personal data — scrub alongside prefs.

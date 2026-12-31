@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server'
 import { z } from 'zod'
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { db } from '@/lib/db'
 import { developers, webhookEndpoints } from '@/lib/db/schema'
 import { requireDeveloper } from '@/lib/middleware/auth'
@@ -13,6 +13,7 @@ import { sendNotificationEmail } from '@/lib/notifications'
 import { getTierConfig } from '@/lib/tier-config'
 import type Stripe from 'stripe'
 import { getStripeClient } from '@/lib/rails'
+import { developerNotDeleted } from '@/lib/account-subscriptions'
 import { withAutomaticTaxOnSubscription } from '@/lib/stripe-tax'
 
 export const maxDuration = 30
@@ -163,7 +164,8 @@ export async function POST(request: NextRequest) {
         // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
         updatedAt: new Date(),
       })
-      .where(eq(developers.id, auth.id))
+      // The account can be deleted while this request waits for Stripe.
+      .where(and(eq(developers.id, auth.id), developerNotDeleted(auth.id)))
 
     // ── Downgrade: disable excess webhook endpoints ────────────────────
     if (!isUpgrade) {
