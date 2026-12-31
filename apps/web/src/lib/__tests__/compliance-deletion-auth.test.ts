@@ -108,8 +108,12 @@ const {
         },
       }),
       // V-N3 SLICE 5: the in-txn consumer re-select is GONE — the consumer `ids`
-      // flow from the ONE pre-txn capture and are reused in-txn via inArray, so the
-      // txn never calls tx.select(). (Removed to keep the rig honest to the source.)
+      // flow from the ONE pre-txn capture and are reused in-txn via inArray. The
+      // one select in the txn reads the developer row and locks it, so it is the
+      // only shape this rig answers.
+      select: () => ({
+        from: () => ({ where: () => ({ for: () => Promise.resolve([{ stripeSubscriptionId: null }]) }) }),
+      }),
     } as Record<string, unknown>
 
     const mockDb = {
