@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server'
 import type Stripe from 'stripe'
-import { eq, and, sql } from 'drizzle-orm'
+import { eq, and, inArray, isNull, ne, or, sql } from 'drizzle-orm'
 import { db } from '@/lib/db'
 import { developers, purchases, consumerToolBalances, consumers, tools, processedWebhookEvents, payouts } from '@/lib/db/schema'
 import { successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
@@ -80,6 +80,26 @@ async function isFirstCredit(tx: Transaction, sessionId: string, eventType: stri
   return added.length > 0
 }
 
+/** Marks the events of checkouts that this version handles, in `processed_webhook_events`. */
+const CHECKOUT_EVENT = 'stripe-checkout'
+
+/**
+ * Whether an earlier version credited this checkout. Those kept no record of the checkout itself,
+ * only of each event, and added the credit at the first `completed` one. Stripe knows which
+ * events are about the checkout. If it can't say, this fails, and Stripe sends the event again.
+ */
+async function hasEarlierCredit(stripe: Stripe, session: Stripe.Checkout.Session): Promise<boolean> {
+  const ids: string[] = []
+  const events = stripe.events.list({ type: 'checkout.session.completed', created: { gte: session.created }, limit: 100 })
+  for await (const { id, data } of events) if ((data.object as Stripe.Checkout.Session).id === session.id) ids.push(id)
+  const [earlier] = await db
+    .select({ eventId: processedWebhookEvents.eventId })
+    .from(processedWebhookEvents)
+    .where(and(inArray(processedWebhookEvents.eventId, ids), ne(processedWebhookEvents.source, CHECKOUT_EVENT)))
+    .limit(1)
+  return !!earlier
+}
+
 /**
  * A checkout with a slow payment method has two events: complete but unpaid, and paid. Its credit
  * is added when both have arrived, in either order. The first one leaves a note with its type.
@@ -151,7 +171,7 @@ export async function POST(request: NextRequest) {
     try {
       const insertedRows = await db
         .insert(processedWebhookEvents)
-        .values({ eventId: event.id, source: 'stripe', eventType: event.type })
+        .values({ eventId: event.id, source: event.type.startsWith('checkout.session.') ? CHECKOUT_EVENT : 'stripe', eventType: event.type })
         .onConflictDoNothing({ target: processedWebhookEvents.eventId })
         .returning({ eventId: processedWebhookEvents.eventId })
 
@@ -299,8 +319,9 @@ export async function POST(request: NextRequest) {
             // the credit + its log, delete the dedup marker on failure, and
             // re-throw so Stripe's retry re-credits (exactly once).
             try {
+              const isEarlier = await hasEarlierCredit(stripe, session)
               await db.transaction(async (tx) => {
-                if (!(await isFirstCredit(tx, session.id, event.type))) return
+                if (!(await isFirstCredit(tx, session.id, event.type)) || isEarlier) return
                 await tx
                   .update(consumers)
                   .set({
@@ -372,17 +393,25 @@ export async function POST(request: NextRequest) {
         try {
           await db.transaction(async (tx) => {
             if (!(await isFirstCredit(tx, session.id, event.type))) return
-            credited = true
-            // Update purchase status to completed
-            await tx
+            // Update purchase status to completed. If it already has this payment, an earlier
+            // version added the credit: those left no other record of the checkout.
+            const paymentIntentId = typeof session.payment_intent === 'string'
+              ? session.payment_intent
+              : session.payment_intent?.id ?? null
+            const isNewPayment = or(isNull(purchases.stripePaymentIntentId), ne(purchases.stripePaymentIntentId, paymentIntentId ?? ''))
+            const updated = await tx
               .update(purchases)
               .set({
                 status: 'completed',
-                stripePaymentIntentId: typeof session.payment_intent === 'string'
-                  ? session.payment_intent
-                  : session.payment_intent?.id ?? null,
+                stripePaymentIntentId: paymentIntentId,
               })
-              .where(eq(purchases.id, purchaseId))
+              .where(and(eq(purchases.id, purchaseId), isNewPayment))
+              .returning({ id: purchases.id })
+            if (updated.length === 0) {
+              logger.warn('stripe.webhook.purchase_already_credited', { purchaseId, sessionId: session.id })
+              return
+            }
+            credited = true
 
             // Upsert consumer tool balance: add credits
             const [existingBalance] = await tx

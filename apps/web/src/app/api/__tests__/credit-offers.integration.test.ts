@@ -19,6 +19,9 @@ const H = vi.hoisted(() => ({
   tool: 'ok' as 'ok' | 'timeout' | 'unreachable' | number,
   signedIn: { id: '', email: '', verifiedEmail: '', emailAutoConfirmSuspected: false },
   openCheckout: vi.fn(async (_checkout: Record<string, unknown>) => ({ id: 'cs_1', url: 'https://checkout.example' })),
+  /** The events that Stripe has, or whether it can't list them. */
+  events: new Map<string, { id: string; type: string; data: { object: { id: string } } }>(),
+  isStripeDown: false,
   sendEmail: vi.fn(async () => true),
 }))
 
@@ -66,6 +69,10 @@ vi.mock('stripe', async (original) => {
       constructor(...args: ConstructorParameters<typeof RealStripe>) {
         super(...args)
         Object.assign(this.checkout.sessions, { create: H.openCheckout })
+        Object.assign(this.events, { list: async function* ({ type }: Stripe.EventListParams) {
+          if (H.isStripeDown) throw new Error('Stripe is down')
+          yield* [...H.events.values()].filter((event) => event.type === type)
+        } })
       }
     },
   }
@@ -133,6 +140,8 @@ afterAll(async () => {
 async function setup() {
   H.store.clear()
   H.called = []
+  H.events.clear()
+  H.isStripeDown = false
   H.tool = 'ok'
   H.sendEmail.mockClear()
   H.openCheckout.mockClear()
@@ -205,7 +214,9 @@ describe('closed credit offers', () => {
 describe('credit packs', () => {
   /** What Stripe sends about a checkout, with a real signature. */
   const send = (event: string, type: string, checkout: object) => {
-    const body = JSON.stringify({ id: event, type, data: { object: { object: 'checkout.session', mode: 'payment', ...checkout } } })
+    const sent = { id: event, type, data: { object: { object: 'checkout.session', mode: 'payment', id: '', created: 1_760_000_000, ...checkout } } }
+    H.events.set(event, sent)
+    const body = JSON.stringify(sent)
     const signature = Stripe.webhooks.generateTestHeaderString({ payload: body, secret: WEBHOOK_SECRET })
     return stripeWebhook(new NextRequest('https://settlegrid.ai/', { method: 'POST', body, headers: { 'stripe-signature': signature } }))
   }
@@ -244,8 +255,8 @@ describe('credit packs', () => {
   it('credits the pack when Stripe tries again after the database failed', async () => {
     const { price, metadata } = await open('pack_100')
     await pg.exec(`
-      CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
-      CREATE TRIGGER refuse BEFORE UPDATE ON consumers FOR EACH ROW EXECUTE FUNCTION refuse();
+      CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
+      CREATE OR REPLACE TRIGGER refuse BEFORE UPDATE ON consumers FOR EACH ROW EXECUTE FUNCTION refuse();
     `)
     expect((await paid('evt_1', 'cs_1', price, metadata)).status).toBe(500)
     await pg.exec('DROP FUNCTION refuse CASCADE')
@@ -281,21 +292,41 @@ describe('credit packs', () => {
     expect(await total()).toBe(3000)
   })
 
-  it.each(kinds)('%s: credit that an earlier version added before the payment is not added again', async (_kind, buy, total) => {
-    const checkout = { id: 'cs_1', amount_total: 2000, metadata: await buy() }
-    // What the earlier version left after an unpaid checkout: the credit, and only the event's own row.
-    await pg.exec(`INSERT INTO processed_webhook_events (event_id, event_type) VALUES ('evt_before', 'checkout.session.completed')`)
+  const [COMPLETED, PAID_LATER] = ['checkout.session.completed', 'checkout.session.async_payment_succeeded']
+  /** What Stripe can still send about a checkout that an earlier version credited. */
+  const LATER_EVENTS: [string, [string, string, string][]][] = [
+    ['the payment, and the first event again', [['evt_paid', PAID_LATER, 'paid'], ['evt_paid', PAID_LATER, 'paid'], ['evt_paid_again', PAID_LATER, 'paid'], ['evt_before', COMPLETED, 'unpaid']]],
+    ['another event that says it is complete and paid', [['evt_other', COMPLETED, 'paid'], ['evt_other', COMPLETED, 'paid'], ['evt_third', COMPLETED, 'paid']]],
+    ['the payment, then another event that says it is complete', [['evt_paid', PAID_LATER, 'paid'], ['evt_other', COMPLETED, 'unpaid']]],
+    ['those two the other way round', [['evt_other', COMPLETED, 'unpaid'], ['evt_paid', PAID_LATER, 'paid']]],
+  ]
+  it.each(kinds.flatMap(([kind, buy, total]) => LATER_EVENTS.map(([name, events]) => [kind, name, buy, total, events] as const)))('%s: credit that an earlier version added is not added again: %s', async (_kind, _name, buy, total, events) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', metadata: await buy() }
+    // What the earlier version left: the credit, and the event's own row. A purchase also got its payment.
+    H.events.set('evt_before', { id: 'evt_before', type: COMPLETED, data: { object: checkout } })
+    await pg.exec(`INSERT INTO processed_webhook_events (event_id, source, event_type) VALUES ('evt_before', 'stripe', '${COMPLETED}')`)
     if ('packId' in checkout.metadata) await pg.exec(`UPDATE consumers SET global_balance_cents = global_balance_cents + 2000 WHERE id = '${BUYER}'`)
     else {
       await pg.exec(`INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 2000);
-        UPDATE purchases SET status = 'completed'`)
+        UPDATE purchases SET status = 'completed', stripe_payment_intent_id = 'pi_1'`)
     }
     expect(await total()).toBe(3000)
-    for (const event of ['evt_paid', 'evt_paid', 'evt_paid_again']) {
-      expect((await send(event, 'checkout.session.async_payment_succeeded', { ...checkout, payment_status: 'paid' })).status).toBe(200)
-    }
-    await send('evt_before', 'checkout.session.completed', { ...checkout, payment_status: 'unpaid' })
+    for (const [event, type, payment_status] of events) expect((await send(event, type, { ...checkout, payment_status })).status).toBe(200)
     expect(await total()).toBe(3000)
+
+    // Another checkout is credited, also for the same purchase: a reminder can open a second one.
+    await send('evt_new', COMPLETED, { ...checkout, id: 'cs_2', payment_intent: 'pi_2', payment_status: 'paid' })
+    expect(await total()).toBe(5000)
+  })
+
+  it('a pack waits while Stripe cannot say whether an earlier version credited it', async () => {
+    const { price, metadata } = await open('pack_20')
+    H.isStripeDown = true
+    expect((await paid('evt_1', 'cs_1', price, metadata)).status).toBe(500)
+    expect(await credit()).toBe(1000)
+    H.isStripeDown = false
+    for (const event of ['evt_1', 'evt_1', 'evt_2']) expect((await paid(event, 'cs_1', price, metadata)).status).toBe(200)
+    expect(await credit()).toBe(3000)
   })
 
   it.each(kinds)('%s: the payment can arrive before the completed checkout, also when the database fails in between', async (_kind, buy, total) => {
@@ -303,8 +334,8 @@ describe('credit packs', () => {
     const paidLater = () => send('evt_paid', 'checkout.session.async_payment_succeeded', { ...checkout, payment_status: 'paid' })
     const complete = () => send('evt_open', 'checkout.session.completed', { ...checkout, payment_status: 'unpaid' })
     await pg.exec(`
-      CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
-      CREATE TRIGGER refuse BEFORE INSERT ON processed_webhook_events FOR EACH ROW WHEN (NEW.event_id LIKE 'half:%') EXECUTE FUNCTION refuse();
+      CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
+      CREATE OR REPLACE TRIGGER refuse BEFORE INSERT ON processed_webhook_events FOR EACH ROW WHEN (NEW.event_id LIKE 'half:%') EXECUTE FUNCTION refuse();
     `)
     expect((await paidLater()).status).toBe(500)
     await pg.exec('DROP FUNCTION refuse CASCADE')
