@@ -10,7 +10,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
 
-const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, isResultStuck: false, silentCommand: '', sendsTwice: false, entries: new Map<string, { value: unknown; until: number }>() }))
+const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, stuckResults: 0, silentCommand: '', sendsTwice: false, entries: new Map<string, { value: unknown; until: number }>() }))
 
 vi.mock('@/lib/db', () => ({
   get db() {
@@ -18,7 +18,7 @@ vi.mock('@/lib/db', () => ({
     const stuck = { set: () => ({ where: () => new Promise(() => {}) }) }
     return new Proxy(db, {
       get: (target, name) =>
-        name === 'update' ? (table: Parameters<typeof db.update>[0]) => (holder.isResultStuck && table === invocations ? stuck : target.update(table)) : Reflect.get(target, name, target),
+        name === 'update' ? (table: Parameters<typeof db.update>[0]) => (table === invocations && holder.stuckResults-- > 0 ? stuck : target.update(table)) : Reflect.get(target, name, target),
     })
   },
 }))
@@ -108,6 +108,7 @@ import { POST as proxy } from '@/app/api/proxy/[slug]/route'
 import { GET as detectAnomalies } from '@/app/api/cron/anomaly-detection/route'
 import { invocations } from '@/lib/db/schema'
 import { safeFetch } from '@/lib/safe-egress'
+import { logger } from '@/lib/logger'
 import { sendNotificationEmail } from '@/lib/notifications'
 
 const id = (n: number) => `${n}0000000-0000-4000-8000-000000000001`
@@ -142,8 +143,7 @@ beforeEach(async () => {
   start += 7 * 24 * 3600_000 // later than what the server remembers of the last test
   vi.useFakeTimers({ toFake: ['Date'], now: start })
   holder.entries.clear()
-  holder.isStoreDown = holder.isStoreSilent = holder.isResultStuck = holder.sendsTwice = false
-  holder.silentCommand = ''
+  Object.assign(holder, { isStoreDown: false, isStoreSilent: false, sendsTwice: false, silentCommand: '', stuckResults: 0 })
   vi.mocked(sendNotificationEmail).mockClear()
   await pg.exec(`
     TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
@@ -326,13 +326,17 @@ describe('the fraud check on the SDK path', () => {
       INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents, is_test, metadata, created_at)
       SELECT '${TOOL}', '${buyer}', '${KEY_ID}', 'search', ${cost}, ${test}, '${metadata}', now() - interval '${ago}' FROM generate_series(1, ${count})`)
 
-  it('gets to every open check, however old, also past more than a batch of them that fails', async () => {
+  it('gets to every open check, however old, also past a batch of them that fails and one that gets no answer', async () => {
     await add(101, { cost: 7, ago: '40 days', metadata: open })
     await add(101, { cost: 6, ago: '8 days', metadata: open })
     await refuseUpdates('WHEN (OLD.cost_cents = 7)')
     await runJob()
     await vi.waitFor(async () => expect(await openChecks()).toEqual([{ n: 101 }]), 10_000)
     await pg.exec('DROP FUNCTION refuse CASCADE')
+    holder.stuckResults = 1
+    await runJob()
+    await vi.waitFor(() => expect(logger.info).toHaveBeenCalledWith('cron.anomaly.fraud_checks_done', { done: 100 }), 10_000)
+    expect(await openChecks()).toEqual([{ n: 1 }])
     await runJob()
     await vi.waitFor(async () => expect(await openChecks()).toEqual([{ n: 0 }]), 10_000)
   }, 30_000)
@@ -363,7 +367,7 @@ describe('the fraud check on the SDK path', () => {
 
   it('tells the caller that the key checks are refused also while the result cannot be stored, and again for a repeat', async () => {
     await calls(100, 0.5) // the next one scores above 95
-    holder.isResultStuck = true
+    holder.stuckResults = 2
     for (let i = 0; i < 2; i++) expect(await (await charge(theCall)).json()).toMatchObject({ success: true, rateLimited: true })
     expect(await openChecks()).toEqual([{ n: 1 }])
     expect((await checkKey()).status).toBe(429)

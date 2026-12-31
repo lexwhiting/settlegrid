@@ -17,6 +17,7 @@ export const openFraudCheck = (keyLastUsedAt: Date | null | undefined) => ({ set
 const isOpen = sql`${invocations.metadata} -> 'settlegridFraudCheck' IS NOT NULL`
 const BATCH = 100
 const WORK_MS = 60_000
+const STEP_MS = 2_000
 
 interface Call {
   id: string
@@ -47,21 +48,26 @@ async function warnBuyer({ consumerId, developerId }: Call, riskScore: number, r
   await sendNotificationEmail({ developerId, eventKey: 'suspicious_activity', email: consumer.email, subject, html, critical: true })
 }
 
+/** Fails if `work` has no answer in time, so that it can't hold up the rest. An answer that comes later still counts. */
+const inTime = <T>(work: PromiseLike<T>, ms = STEP_MS) =>
+  Promise.race([work, new Promise<never>((_done, fail) => setTimeout(fail, ms, new Error('no answer in time')))])
+
 /**
  * For the scheduled job: does the checks that are still open, the oldest first, for up to a minute. Gives their number.
- * A check stays open until its result is stored. One that fails is left for the next run, so that it can't hold up the rest.
+ * A check stays open until its result is stored. One that fails or gets no answer is left for the next run.
  */
 export async function doOpenFraudChecks(): Promise<number> {
   const stopAt = performance.now() + WORK_MS
   const failed: string[] = []
   let done = 0
-  for (;;) {
-    const calls = await openChecks(failed)
+  while (performance.now() < stopAt) {
+    const calls = await inTime(openChecks(failed), stopAt - performance.now())
     for (const { createdAt, keyCreatedAt, keyLastUsedAt, ...call } of calls) {
       if (performance.now() > stopAt) return done
       try {
-        const past = { ...(await usageUpTo(call.id)), at: createdAt }
-        await closeFraudCheck(call, await detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, past }))
+        const past = { ...(await inTime(usageUpTo(call.id))), at: createdAt }
+        const check = detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, past })
+        await inTime(check.then((result) => closeFraudCheck(call, result)))
         done++
       } catch (err) {
         failed.push(call.id)
@@ -70,6 +76,7 @@ export async function doOpenFraudChecks(): Promise<number> {
     }
     if (calls.length < BATCH) return done
   }
+  return done
 }
 
 /** Only calls that are two minutes old: the request that charged a newer one may still be at work on its check. */
