@@ -13,17 +13,17 @@ import { canPurchaseCredits } from '@/lib/marketplace-visibility'
 export const maxDuration = 60
 
 
-const PRESET_AMOUNTS = [500, 2000, 5000]
-const MIN_CUSTOM_AMOUNT = 100
-const MAX_CUSTOM_AMOUNT = 100000
+// A card payment has a fixed fee, which takes a large part of a smaller amount.
+const MIN_AMOUNT_CENTS = 500
+const MAX_AMOUNT_CENTS = 100000
 
 const checkoutSchema = z.object({
   toolId: z.string().uuid('Invalid tool ID'),
   amountCents: z
     .number()
     .int('Amount must be a whole number')
-    .min(MIN_CUSTOM_AMOUNT, `Minimum amount is ${MIN_CUSTOM_AMOUNT} cents`)
-    .max(MAX_CUSTOM_AMOUNT, `Maximum amount is ${MAX_CUSTOM_AMOUNT} cents`),
+    .min(MIN_AMOUNT_CENTS, `Minimum amount is ${MIN_AMOUNT_CENTS} cents`)
+    .max(MAX_AMOUNT_CENTS, `Maximum amount is ${MAX_AMOUNT_CENTS} cents`),
 })
 
 export async function POST(request: NextRequest) {
@@ -48,15 +48,6 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await parseBody(request, checkoutSchema)
-
-    // Validate the amount: must be a preset OR within custom range
-    if (!PRESET_AMOUNTS.includes(body.amountCents) && body.amountCents < MIN_CUSTOM_AMOUNT) {
-      return errorResponse(
-        `Amount must be one of ${PRESET_AMOUNTS.join(', ')} cents or at least ${MIN_CUSTOM_AMOUNT} cents.`,
-        400,
-        'INVALID_AMOUNT'
-      )
-    }
 
     // Verify tool exists and is active
     const [tool] = await db
