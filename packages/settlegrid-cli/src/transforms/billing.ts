@@ -70,9 +70,10 @@ function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: Codemod
   const added = [...parse(imports.map(load).join('\n')), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
 
   const body: ASTNode[] = root.get().node.program.body
-  // Only the ones at the top: a later import can follow a route.
+  // Only the ones at the top: a later import can follow a route. `require('./config')` can also be an argument of one.
+  const isRequire = (value?: ASTNode | null): boolean => value?.type === 'MemberExpression' ? isRequire(value.object) : j.CallExpression.check(value) && j.match(value.callee, { name: 'require' } as never)
   const isImport = (statement: ASTNode) => commonJs
-    ? /Import/.test(statement.type) || (statement.type === 'VariableDeclaration' && j(statement).find(j.CallExpression, { callee: { name: 'require' } }).length > 0)
+    ? /Import/.test(statement.type) || (j.VariableDeclaration.check(statement) && statement.declarations.every((one) => 'init' in one && isRequire(one.init)))
     : statement.type === 'ImportDeclaration'
   const firstOther = body.findIndex((statement) => !isImport(statement))
   body.splice(firstOther < 0 ? body.length : firstOther, 0, ...added)

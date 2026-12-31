@@ -341,11 +341,25 @@ process`))
     expect(output).toEqual(['echo', 'second refused', 'metered echo 1', 'echo third', 'metered echo 1', 'echo first'])
   }, 30_000)
 
-  it('bills a tool that a handler in another file runs after its own call is done', async () => {
-    const later = "{ setTimeout(async () => console.log('later', (await run(request, {})).isError), 100); return { content: [{ type: 'text', text: 'done' }] } })"
-    const source = forward('extra').replace('run(request, extra))', later)
-    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source, others: { 'tools.ts': TOOLS } }, calls.replace('process.exit()', 'setTimeout(process.exit, 300)'))
-    expect(output).toEqual(['echo', 'metered call-tool 1', 'done', 'refused', 'refused', 'refused', 'later true'])
+  it('checks and bills a tool by itself that a handler in another file runs after its own call is done, also with the same signal', async () => {
+    const later = `{ (globalThis as any).later = [AsyncLocalStorage.snapshot(), (own: object) => run(request, own), extra]; return { content: [{ type: 'text', text: 'done' }] } })`
+    const source = `import { AsyncLocalStorage } from 'node:async_hooks'\n${forward('extra').replace('run(request, extra))', later)}`
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source, others: { 'tools.ts': TOOLS } }, calls.replace(/for \([^]*process/, `
+await client.callTool({ name: 'echo', arguments: { text: 'hi' }, _meta: { 'settlegrid-api-key': 'good' } })
+const [asInTheCall, run, extra] = globalThis.later // the call has its answer, so its handler is done
+for (const own of [extra, { signal: extra.signal }, {}]) console.log((await asInTheCall(run, own)).isError ? 'refused' : 'ran')
+process`))
+    expect(output).toEqual(['echo', 'metered call-tool 1', 'metered echo 1', 'ran', 'refused', 'refused'])
+  }, 30_000)
+
+  it('CommonJS: bills a tool that is registered in one declaration with the server, with a required configuration', async () => {
+    const source = `const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js'), z = require('zod').z
+const server = new McpServer({ name: 'x', version: '1.0.0' }), tool = server.registerTool('echo', require('./config.cjs'), async () => ({ content: [{ type: 'text', text: 'ran' }] }))
+module.exports = server
+`
+    const load = "import fs from 'node:fs'\nfs.writeFileSync('config.cjs', 'module.exports = {}')\nconst { default: server } = await import('./server.cjs')"
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.cjs', source }, calls.replace("import server from './server.js'", load))
+    expect(output).toEqual(['echo', 'metered echo 1', 'ran', 'refused', 'refused', 'refused'])
   }, 30_000)
 
   it('charges for a result that the MCP SDK rejects after the handler is done', async () => {
