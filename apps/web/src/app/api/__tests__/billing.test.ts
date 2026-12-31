@@ -230,10 +230,10 @@ describe('Checkout (POST /api/billing/checkout)', () => {
     expect(response.status).toBe(400)
   })
 
-  it('returns 422 for amount below minimum', async () => {
+  it.each([50, 100, 499])('returns 422 for %i cents, which is below the $5 minimum', async (amountCents) => {
     const request = makeRequest('/api/billing/checkout', 'POST', {
       toolId: '550e8400-e29b-41d4-a716-446655440001',
-      amountCents: 50,
+      amountCents,
     })
 
     const response = await checkout(request)
