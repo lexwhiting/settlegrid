@@ -224,7 +224,7 @@ const faqCategories: Array<{ title: string; faqs: Array<{ q: string; a: string }
     },
     {
       q: 'What credit amounts can I purchase?',
-      a: 'SettleGrid offers preset credit packages of $5, $20, and $50, as well as custom amounts. All purchases are processed via Stripe Checkout and credits are available in your balance immediately upon payment confirmation.',
+      a: 'SettleGrid offers preset credit packages of $5, $20, and $50, as well as custom amounts from $5. All purchases are processed via Stripe Checkout and credits are available in your balance immediately upon payment confirmation.',
     },
     {
       q: 'What happens if I abandon a checkout?',
@@ -1153,7 +1153,7 @@ try {
             </p>
             <ul className="list-disc list-inside space-y-2 text-gray-600 dark:text-gray-400 mb-6">
               <li><strong>Developers:</strong> Free to sign up. Set your own prices. Keep 95–100% of revenue.</li>
-              <li><strong>Consumers:</strong> Prepaid credits. Purchase $5, $20, $50, or custom amounts.</li>
+              <li><strong>Consumers:</strong> Prepaid credits. Purchase $5, $20, $50, or custom amounts from $5.</li>
               <li><strong>Platform fee:</strong> Progressive take rate: 0% on first $1K/mo, 2% on $1K-$10K, 2.5% on $10K-$50K, 5% above $50K.</li>
               <li><strong>Payouts:</strong> Daily, weekly, or monthly via Stripe Connect. The default minimum payout is $25.</li>
             </ul>
