@@ -47,7 +47,7 @@ vi.mock('@/lib/rate-limit', () => ({
   apiLimiter: {},
   checkRateLimit: mockCheckRateLimit,
 }))
-vi.mock('@/lib/env', () => ({ isAp2Enabled: mockIsAp2Enabled }))
+vi.mock('@/lib/env', () => ({ isAp2Enabled: mockIsAp2Enabled, isAp2SettlementEnabled: () => true })) // off by default
 vi.mock('@/lib/ap2-proxy', () => ({
   validateAp2CredentialString: mockValidate,
 }))

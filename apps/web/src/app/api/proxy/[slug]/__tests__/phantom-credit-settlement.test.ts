@@ -351,8 +351,9 @@ describe('phantom-credit dark-gate — 8 no-money rails refuse-503 with routing 
 })
 
 describe('phantom-credit dark-gate — positive guards (no regression on real-money / always-503 rails)', () => {
-  it('ACP (real Stripe money) still forwards + credits — NOT gated', async () => {
+  it('ACP (real Stripe money) still forwards + credits once it is switched on', async () => {
     vi.stubEnv('ACP_STRIPE_KEY', 'sk_test_acp') // isAcpEnabled routing gate
+    vi.stubEnv('ACP_SETTLEMENT_ENABLED', 'true')
     H.acpReq.mockReturnValue(true)
     H.acpValidate.mockResolvedValue({
       valid: true,

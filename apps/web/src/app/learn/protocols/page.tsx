@@ -107,7 +107,7 @@ const PROTOCOLS: ProtocolCard[] = [
     name: 'ACP',
     fullName: 'Agentic Commerce Protocol',
     backer: 'OpenAI + Stripe',
-    status: 'Ready',
+    status: 'Pending',
     oneLiner: 'Seamless agent-to-service commerce powered by OpenAI and Stripe.',
     color: 'bg-teal-500/10 text-teal-400 hover:border-teal-500/40',
     borderColor: 'border-teal-800/30',

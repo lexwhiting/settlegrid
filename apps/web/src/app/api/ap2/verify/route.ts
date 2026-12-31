@@ -27,7 +27,7 @@ import { resolveOperationCost } from '@settlegrid/mcp'
 import { parseBody, successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
-import { isAp2Enabled } from '@/lib/env'
+import { isAp2Enabled, isAp2SettlementEnabled } from '@/lib/env'
 import { validateAp2CredentialString } from '@/lib/ap2-proxy'
 import { db } from '@/lib/db'
 import { tools } from '@/lib/db/schema'
@@ -90,7 +90,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     // valid:false at HTTP 200 (not a non-2xx): the kernel reads `valid`; a
     // non-2xx body would be misread as a facilitator outage (503).
-    if (!isAp2Enabled()) {
+    // Off by default: a key alone does not turn AP2 on (AP2_SETTLEMENT_ENABLED does).
+    if (!isAp2Enabled() || !isAp2SettlementEnabled()) {
       return successResponse({
         valid: false,
         error: 'AP2 payments are not configured on this SettleGrid instance.',

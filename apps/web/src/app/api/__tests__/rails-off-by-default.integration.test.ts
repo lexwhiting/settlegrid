@@ -1,0 +1,172 @@
+/**
+ * ACP and AP2 stay off until their *_SETTLEMENT_ENABLED switch is exactly "true", also when
+ * their keys are set. Real routes, adapters, credentials and queries on pglite, with a
+ * test-only SQL fixture. Redis, the ledger and the outside servers are stand-ins.
+ */
+import { randomUUID } from 'node:crypto'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { PGlite } from '@electric-sql/pglite'
+import { drizzle } from 'drizzle-orm/pglite'
+import { NextRequest } from 'next/server'
+
+const H = vi.hoisted(() => ({
+  db: null as unknown,
+  /** Every outside server that was called. */
+  called: [] as string[],
+  ledger: vi.fn(async () => {}),
+  after: [] as Promise<unknown>[],
+}))
+
+vi.mock('@/lib/db', () => ({
+  get db() {
+    return H.db
+  },
+}))
+vi.mock('next/server', async (original) => ({
+  ...(await original<typeof import('next/server')>()),
+  after: (task: () => Promise<unknown>) => void H.after.push(Promise.resolve(task())),
+}))
+vi.mock('@/lib/redis', () => ({ getRedis: () => ({}), tryRedis: async () => null }))
+vi.mock('@/lib/rate-limit', () => ({
+  getClientIp: () => '192.0.2.1',
+  sdkLimiter: {},
+  apiLimiter: {},
+  createRateLimiter: () => ({}),
+  checkRateLimit: async () => ({ success: true }),
+  checkTieredRateLimit: async () => ({ success: true }),
+}))
+vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
+vi.mock('@/lib/settlement/ledger', async (original) => ({
+  ...(await original<typeof import('@/lib/settlement/ledger')>()),
+  recordSettlementEntry: H.ledger,
+}))
+vi.mock('@/lib/safe-egress', () => ({
+  SsrfBlockedError: class SsrfBlockedError extends Error {},
+  assertSafeUrlSync: () => {},
+  safeFetch: async (url: string) => {
+    H.called.push(new URL(url).hostname)
+    return Response.json({ ok: true })
+  },
+}))
+
+import { POST as proxy } from '@/app/api/proxy/[slug]/route'
+import { POST as skills } from '@/app/api/a2a/skills/route'
+import { GET as agentCard } from '@/app/api/a2a/route'
+import { POST as verify } from '@/app/api/ap2/verify/route'
+import { POST as settle } from '@/app/api/ap2/settle/route'
+import { provisionCredentials } from '@/lib/settlement/ap2/credentials'
+
+const DEV = '10000000-0000-4000-8000-000000000001'
+const TOOL = '20000000-0000-4000-8000-000000000001'
+const BUYER = '30000000-0000-4000-8000-000000000001'
+const pg = new PGlite()
+
+beforeAll(async () => {
+  H.db = drizzle(pg)
+  const row = `id uuid PRIMARY KEY DEFAULT gen_random_uuid(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz`
+  await pg.exec(`
+    CREATE TABLE developers (${row}, balance_cents int DEFAULT 0);
+    CREATE TABLE tools (${row}, developer_id uuid, slug text, name text, status text DEFAULT 'active', category text,
+      proxy_endpoint text, pricing_config jsonb, total_invocations int DEFAULT 0, total_revenue_cents int DEFAULT 0);
+    CREATE TABLE invocations (${row}, tool_id uuid, consumer_id uuid, api_key_id uuid, method text, cost_cents int,
+      latency_ms int, status text, session_id text, is_test boolean DEFAULT false, referral_code text,
+      is_flagged boolean DEFAULT false, metadata jsonb);
+  `)
+}, 60_000)
+
+beforeEach(async () => {
+  H.called = []
+  H.after = []
+  H.ledger.mockClear()
+  vi.unstubAllEnvs()
+  vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://settlegrid.ai')
+  vi.stubEnv('ACP_STRIPE_KEY', 'sk_test_fake')
+  vi.stubEnv('AP2_SIGNING_SECRET', randomUUID())
+  vi.stubEnv('AP2_VERIFICATION_KEY', 'set')
+  vi.stubEnv('AP2_PROVIDER_KEY', 'set')
+  vi.stubGlobal('fetch', async (url: string) => {
+    H.called.push(new URL(url).hostname)
+    return Response.json({ id: 'cs_1', payment_status: 'paid', payment_intent: 'pi_1', amount_total: 200, currency: 'usd' })
+  })
+  await pg.exec(`
+    TRUNCATE developers, tools, invocations;
+    INSERT INTO developers (id) VALUES ('${DEV}');
+    INSERT INTO tools (id, developer_id, slug, name, proxy_endpoint, pricing_config) VALUES
+      ('${TOOL}', '${DEV}', 'demo', 'Demo', 'https://main.example', '{"defaultCostCents":200}');
+  `)
+})
+
+afterAll(async () => {
+  vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
+  await pg.close()
+})
+
+const post = (body: object, headers: Record<string, string> = {}) =>
+  new NextRequest('https://settlegrid.ai/', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
+
+async function viaProxy(headers: Record<string, string>) {
+  const reply = await proxy(post({ q: 1 }, headers), { params: Promise.resolve({ slug: 'demo' }) })
+  await Promise.all(H.after)
+  return reply
+}
+const one = async (query: string) => (await pg.query<{ v: number }>(query)).rows[0].v
+const earned = () => one('SELECT balance_cents v FROM developers')
+const callsRecorded = () => one('SELECT count(*)::int v FROM invocations')
+
+const provision = () =>
+  skills(post({
+    skill: 'provision_credentials',
+    params: { consumerId: BUYER, paymentMethodType: 'settlegrid_balance', amountCents: 500, currency: 'USD', merchantId: 'settlegrid_platform' },
+  }))
+/** A correctly signed credential, made without the route. */
+const credential = () => provisionCredentials(BUYER, 'settlegrid_balance', 500, 'USD', 'settlegrid_platform').vdc
+const ap2Call = () => ({ protocol: 'ap2', toolSlug: 'demo', method: 'default', paymentContext: { payment: { type: 'vdc', proof: credential() } } })
+
+describe.each([['not set', undefined], ['empty', ''], ['"false"', 'false'], ['"1"', '1'], ['"TRUE"', 'TRUE']])('when the switches are %s', (_name, value) => {
+  beforeEach(() => {
+    vi.stubEnv('ACP_SETTLEMENT_ENABLED', value)
+    vi.stubEnv('AP2_SETTLEMENT_ENABLED', value)
+  })
+
+  it('a paid ACP checkout is refused before Stripe or the tool is called', async () => {
+    const reply = await viaProxy({ 'x-acp-token': 'cs_1' })
+    expect([reply.status, (await reply.json()).code]).toEqual([503, 'SETTLEMENT_NOT_CONFIGURED'])
+    expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
+  })
+
+  it('no AP2 credential is given out, and a correct one is not accepted', async () => {
+    const given = await provision()
+    expect([given.status, (await given.json()).data]).toEqual([503, undefined])
+
+    const checked = await verify(post(ap2Call()))
+    expect([checked.status, await checked.json()]).toEqual([200, expect.objectContaining({ valid: false, code: 'AP2_NOT_CONFIGURED' })])
+    expect((await settle(post(ap2Call()))).status).toBe(503)
+    expect((await viaProxy({ 'x-settlegrid-protocol': 'ap2', 'x-ap2-credential': credential() })).status).toBe(503)
+    expect(H.ledger).not.toHaveBeenCalled()
+    expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
+  })
+})
+
+describe('when a switch is "true"', () => {
+  it('ACP: the checkout is looked up, the tool is called and the developer is credited; AP2 stays off', async () => {
+    vi.stubEnv('ACP_SETTLEMENT_ENABLED', 'true')
+    expect((await viaProxy({ 'x-acp-token': 'cs_1' })).status).toBe(200)
+    expect([H.called, await earned(), await callsRecorded()]).toEqual([['api.stripe.com', 'main.example'], 200, 1])
+    expect((await provision()).status).toBe(503)
+  })
+
+  it('AP2: a credential is given out and accepted; ACP stays off', async () => {
+    vi.stubEnv('AP2_SETTLEMENT_ENABLED', 'true')
+    expect((await (await provision()).json()).data.vdc).toBeTruthy()
+    expect(await (await verify(post(ap2Call()))).json()).toMatchObject({ valid: true })
+    expect((await settle(post(ap2Call()))).status).toBe(200)
+    expect((await viaProxy({ 'x-acp-token': 'cs_1' })).status).toBe(503)
+  })
+})
+
+it('the agent card lists no credential skill', async () => {
+  const card = await (await agentCard(new NextRequest('https://settlegrid.ai/api/a2a'))).json()
+  expect(card.skills).toEqual(['get_eligible_payment_methods', 'verify_intent_mandate', 'verify_cart_mandate'])
+  expect(card.ap2_roles).toEqual([])
+})

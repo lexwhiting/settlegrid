@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest'
 
 // ─── Module mocks ───────────────────────────────────────────────────────────
 
@@ -823,9 +823,10 @@ describe('GET /api/a2a (Agent Card)', () => {
     const data = await res.json()
 
     expect(data.name).toBe('SettleGrid Settlement')
-    expect(data.skills).toHaveLength(4)
+    // No credentials while AP2 is off
+    expect(data.skills).toEqual(['get_eligible_payment_methods', 'verify_intent_mandate', 'verify_cart_mandate'])
     expect(data.skills).not.toContain('process_payment')
-    expect(data.ap2_roles).toContain('credentials-provider')
+    expect(data.ap2_roles).toEqual([])
     expect(data.url).toContain('settlegrid')
   })
 
@@ -879,7 +880,9 @@ describe('POST /api/a2a/skills', () => {
     expect(data.data.methods[0].type).toBe('settlegrid_balance')
   })
 
-  it('dispatches provision_credentials', async () => {
+  it('dispatches provision_credentials once AP2 is switched on', async () => {
+    vi.stubEnv('AP2_SETTLEMENT_ENABLED', 'true')
+    onTestFinished(() => void vi.unstubAllEnvs())
     const req = await createSkillRequest({
       skill: 'provision_credentials',
       params: {

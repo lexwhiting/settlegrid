@@ -9,6 +9,7 @@ import {
 import type { IntentMandate, CartMandate } from '@/lib/settlement/ap2/types'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
+import { isAp2SettlementEnabled } from '@/lib/env'
 
 export const maxDuration = 15
 
@@ -63,6 +64,13 @@ export async function POST(req: NextRequest) {
       }
 
       case 'provision_credentials': {
+        // Off by default, with the rest of AP2.
+        if (!isAp2SettlementEnabled()) {
+          return NextResponse.json(
+            { success: false, error: 'AP2 provision_credentials is not currently available on this SettleGrid instance.' },
+            { status: 503, headers: CORS_HEADERS },
+          )
+        }
         const consumerId = z.string().uuid().parse(params.consumerId)
         const paymentMethodType = z
           .enum(['settlegrid_balance', 'stripe_card', 'usdc'])

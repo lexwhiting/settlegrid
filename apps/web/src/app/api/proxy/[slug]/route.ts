@@ -54,6 +54,7 @@ import {
   isVisaTapEnabled,
   isAcpEnabled,
   isAp2SettlementEnabled,
+  isAcpSettlementEnabled,
   isUcpSettlementEnabled,
   isDrainSettlementEnabled,
   isVisaTapSettlementEnabled,
@@ -2576,6 +2577,13 @@ async function handleAcpProxy(
   requestId: string,
   startTime: number
 ): Promise<NextResponse> {
+  // Off by default, like the other methods with an *_SETTLEMENT_ENABLED switch.
+  // Refused before the payment is looked up and before the tool is called.
+  if (!isAcpSettlementEnabled()) {
+    logger.info('proxy.acp_settlement_not_configured', { slug, requestId })
+    return errorResponse('ACP settlement is not currently available on this SettleGrid instance.', 503, 'SETTLEMENT_NOT_CONFIGURED', requestId)
+  }
+
   const lookup = await lookupToolBySlug(slug, requestId)
   if (!lookup.ok) return lookup.error
   const { toolRow } = lookup
