@@ -19,6 +19,8 @@ const H = vi.hoisted(() => ({
   after: [] as Promise<unknown>[],
   /** Switches that are on. The others go to the real reader, which finds nothing set. */
   on: { acp: false, ap2: false },
+  /** The proxy's routing mode: the adapter registry, or the older chain of checks. */
+  unified: true,
   secret: '',
 }))
 
@@ -35,6 +37,7 @@ vi.mock('@/lib/env', async (original) => {
     getAcpStripeKey: () => 'sk_test_fake',
     isAp2Enabled: () => true,
     getAp2SigningSecret: () => H.secret,
+    useUnifiedAdapters: () => H.unified,
     isAcpSettlementEnabled: () => H.on.acp || env.isAcpSettlementEnabled(),
     isAp2SettlementEnabled: () => H.on.ap2 || env.isAp2SettlementEnabled(),
   }
@@ -71,6 +74,7 @@ import { POST as skills } from '@/app/api/a2a/skills/route'
 import { GET as agentCard } from '@/app/api/a2a/route'
 import { POST as verify } from '@/app/api/ap2/verify/route'
 import { POST as settle } from '@/app/api/ap2/settle/route'
+import { logger } from '@/lib/logger'
 import { provisionCredentials } from '@/lib/settlement/ap2/credentials'
 
 const DEV = '10000000-0000-4000-8000-000000000001'
@@ -96,6 +100,8 @@ beforeEach(async () => {
   H.after = []
   H.ledger.mockClear()
   H.on = { acp: false, ap2: false }
+  H.unified = true
+  vi.mocked(logger.info).mockClear()
   H.secret = randomUUID()
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://settlegrid.ai')
   vi.stubGlobal('fetch', async (url: string) => {
@@ -124,6 +130,11 @@ async function viaProxy(headers: Record<string, string>) {
   await Promise.all(H.after)
   return reply
 }
+/** How the proxy has routed its requests. */
+const routes = () => vi.mocked(logger.info).mock.calls.flatMap(([what, details]) => (what === 'proxy.dispatch' ? [details?.path] : []))
+const MODES = ['unified-adapter', 'legacy-13-branch']
+/** Every header that marks a request as ACP. */
+const ACP_HEADERS = ['x-acp-token: cs_1', 'x-acp-session-id: cs_1', 'x-settlegrid-protocol: acp', 'authorization: Bearer acp_1']
 const one = async (query: string) => (await pg.query<{ v: number }>(query)).rows[0].v
 const earned = () => one('SELECT balance_cents v FROM developers')
 const callsRecorded = () => one('SELECT count(*)::int v FROM invocations')
@@ -145,8 +156,10 @@ it.each([
 })
 
 describe('when the switches are not set', () => {
-  it('a paid ACP checkout is refused before Stripe or the tool is called', async () => {
-    const reply = await viaProxy({ 'x-acp-token': 'cs_1' })
+  it.each(MODES.flatMap((route) => ACP_HEADERS.map((header) => [route, header])))('a paid ACP checkout is refused before Stripe or the tool is called (%s, %s)', async (route, header) => {
+    H.unified = route === 'unified-adapter'
+    const reply = await viaProxy(Object.fromEntries([header.split(': ')]))
+    expect(routes()).toEqual([route])
     expect([reply.status, (await reply.json()).code]).toEqual([503, 'SETTLEMENT_NOT_CONFIGURED'])
     expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
   })
@@ -165,9 +178,11 @@ describe('when the switches are not set', () => {
 })
 
 describe('when a switch is on', () => {
-  it('ACP: the checkout is looked up, the tool is called and the developer is credited; AP2 stays off', async () => {
+  it.each(MODES)('ACP: the checkout is looked up, the tool is called and the developer is credited; AP2 stays off (%s)', async (route) => {
     H.on.acp = true
+    H.unified = route === 'unified-adapter'
     expect((await viaProxy({ 'x-acp-token': 'cs_1' })).status).toBe(200)
+    expect(routes()).toEqual([route])
     expect([H.called, await earned(), await callsRecorded()]).toEqual([['api.stripe.com', 'main.example'], 200, 1])
     expect((await provision()).status).toBe(503)
   })

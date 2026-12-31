@@ -550,7 +550,7 @@ async function tryUnifiedAdapterDispatch(
       return handleAp2Proxy(request, slug, requestId, startTime)
     case 'visa-tap':
       return handleVisaTapProxy(request, slug, requestId, startTime)
-    case 'acp':
+    case 'acp': // like the chain below: handleAcpProxy checks the ACP switch first
       return handleAcpProxy(request, slug, requestId, startTime)
     case 'ucp':
       return handleProtocolProxy(request, slug, requestId, startTime, 'ucp')
@@ -665,7 +665,7 @@ async function handleProxy(
       return handleAp2Proxy(request, slug, requestId, startTime)
     }
 
-    // 6. ACP (Agentic Commerce Protocol — Stripe + OpenAI)
+    // 6. ACP (Agentic Commerce Protocol — Stripe + OpenAI): the same handler as in the unified dispatch
     if (isAcpEnabled() && isAcpRequest(request)) {
       return handleAcpProxy(request, slug, requestId, startTime)
     }
