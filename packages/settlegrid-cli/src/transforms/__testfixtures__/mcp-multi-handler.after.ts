@@ -22,7 +22,8 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
   // Shared by all files, so that a call is charged once when its handler runs another billed one.
   const running = ((globalThis as any)[Symbol.for("settlegrid.running:mcp-multi-handler")] ??= new CallStorage())
   return (async (...args: any[]) => {
-    const { _meta: metadata, requestInfo, signal } = args[args.length - 1] ?? {}
+    // Only the server's own argument has a signal. Another last argument can be what the caller entered for the tool.
+    const { _meta: metadata, requestInfo, signal } = args.slice(-1).find((last) => last?.signal instanceof AbortSignal) ?? {}
     const header = requestInfo?.headers['x-api-key']
     const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
     const outer = running.getStore()

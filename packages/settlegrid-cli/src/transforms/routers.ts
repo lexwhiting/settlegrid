@@ -183,6 +183,23 @@ function variableStatus(path: Path, binding: Binding): RouterStatus {
   return agreed(writes.length > 0 ? writes.map((status) => orType(status, typed)) : [typed])
 }
 
+/** Whether the file may set the field `name` of an object: `this.app = x`, `[this.app] = list`, `this[key] = x`, `Object.assign(this, x)`. */
+function isSet(name: string, program: Path): boolean {
+  let found = false
+  program.traverse({
+    'MemberExpression|OptionalMemberExpression'({ node, parentPath }: Path) {
+      if ((keyName(node) ?? (node.object.type === 'ThisExpression' ? name : '')) !== name) return
+      let [target, at] = [node, parentPath as Path]
+      while (/^(\w+Pattern|ObjectProperty|RestElement|TS\w+|ParenthesizedExpression)$/.test(at.node.type)) [target, at] = [at.node, at.parentPath as Path]
+      found ||= at.node.left === target ? /^(Assignment|For)/.test(at.node.type) : at.isUpdateExpression() || at.isUnaryExpression({ operator: 'delete' })
+    },
+    CallExpression({ node }: Path) {
+      found ||= node.arguments[0]?.type === 'ThisExpression' && isMember(node.callee) && /^(assign|define|set)/i.test(keyName(node.callee) ?? 'set')
+    },
+  } as never)
+  return found
+}
+
 /** `this.app`: only its type counts, since a field can be set from anywhere. */
 function fieldStatus(path: Path): RouterStatus {
   const name = keyName(path.node)
@@ -198,8 +215,8 @@ function fieldStatus(path: Path): RouterStatus {
   const parameters = ((constructor?.get('params') ?? []) as Path[]).filter((p) => p.node.type === 'TSParameterProperty')
   const field = members.find((member) => member.isClassProperty() && !member.node.static && keyName(member.node) === name)
   const parameter = parameters.map((p) => p.get('parameter') as Path).find((p) => p.node.name === name)
-  // `server = new McpServer()` gives the field that type. Agents built on Cloudflare's `McpAgent` are written like this.
-  if (field?.node.value && routerOf(field.get('value') as Path) === 'mcp') return 'mcp'
+  // `server = new McpServer()` gives the field that type, unless the file sets it again. Agents on Cloudflare's `McpAgent` are like this.
+  if (field?.node.value && routerOf(field.get('value') as Path) === 'mcp' && !isSet(name, path.scope.getProgramParent().path as Path)) return 'mcp'
   return typeStatus((field ?? parameter ?? path) as Path)
 }
 

@@ -508,6 +508,16 @@ app.listen(3000)
   ])('add-mcp: lists what it does not convert in %j', (source, method) => expect(mcp(source)).toEqual({ billed: [], reports: [`these look like tools but are not converted: ${method}() (line 3)`] }))
 
   it.each([
+    'init() { this.server = other; ADD }', 'init() { this.server ||= other; ADD }', "init() { this['server'] = other; ADD }", 'init() { this[key] = other; ADD }', 'init() { [this.server] = list; ADD }',
+    'init() { ({ a: this.server = 1 } = other); ADD }', 'init() { for (this.server of list) ADD }', 'init() { Object.assign(this, other); ADD }', 'init() { (this as any).server = other; ADD }',
+    'init() { ADD } } const a = new A(); a.server = other; {', 'init() { ADD } } const b = (self: A) => { delete self.server; ',
+  ])('add-mcp: does not bill a tool of a class field that is set again in %j', (body) => {
+    const add = (rest: string) => mcp(`class A { server = new McpServer(info); ${rest.replace('ADD', "this.server.tool('x', run)")} }`)
+    expect(add(body)).toEqual({ billed: [], reports: ['these look like tools but are not converted: tool() (line 3)'] })
+    expect(add('init() { const { server } = this; this.name = 1; this.cache[key] = server; this.server.x = 1; f(!this.server); ADD }').billed).toHaveLength(1)
+  })
+
+  it.each([
     ['a tool once when its server also has a handler for all calls', "const a = new McpServer(info); a.tool('x', run)\na.server", 'x'],
     ['a call once when a second handler can run the first', 'server.setRequestHandler(Call, run)\nserver', 'call-tool'],
   ])('add-mcp: bills %s', (_what, source, method) => {

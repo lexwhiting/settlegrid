@@ -6,9 +6,11 @@ import type { Codemod } from './runner.js'
 
 /**
  * The server passes a handler `(request, extra)`, and a tool's callback `(args, extra)` or, for a tool without
- * parameters, `(extra)`. The key comes from `extra` only: `args` is what the caller entered for the tool.
+ * parameters, `(extra)`. The key comes from `extra` only: `args` is what the caller entered for the tool. The MCP SDK puts
+ * an `AbortSignal` in every `extra`, and no JSON that a caller sends can be one.
  */
-const HELPER_BODY = `    const { _meta: metadata, requestInfo, signal } = args[args.length - 1] ?? {}
+const HELPER_BODY = `    // Only the server's own argument has a signal. Another last argument can be what the caller entered for the tool.
+    const { _meta: metadata, requestInfo, signal } = args.slice(-1).find((last) => last?.signal instanceof AbortSignal) ?? {}
     const header = requestInfo?.headers['x-api-key']
     const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
     const outer = running.getStore()
