@@ -80,6 +80,27 @@ async function isFirstCredit(tx: Transaction, sessionId: string, eventType: stri
   return added.length > 0
 }
 
+/**
+ * A checkout with a slow payment method has two events: complete but unpaid, and paid. Its credit
+ * is added when both have arrived, in either order. The first one leaves a note with its type.
+ *
+ * Earlier versions added the credit at the first event, paid or not, and left no such note. So a
+ * payment without the first event is for a checkout that may have its credit: it adds nothing.
+ */
+async function hasOtherHalf(sessionId: string, eventType: string): Promise<boolean> {
+  const note = { eventId: `half:${sessionId}`, source: 'stripe', eventType }
+  const added = await db.insert(processedWebhookEvents).values(note)
+    .onConflictDoNothing({ target: processedWebhookEvents.eventId })
+    .returning({ eventId: processedWebhookEvents.eventId })
+  if (added.length > 0) return false
+  const [first] = await db
+    .select({ eventType: processedWebhookEvents.eventType })
+    .from(processedWebhookEvents)
+    .where(eq(processedWebhookEvents.eventId, note.eventId))
+    .limit(1)
+  return !!first && first.eventType !== eventType
+}
+
 export async function POST(request: NextRequest) {
   try {
     // Light rate limiting to prevent DoS (high limit since Stripe sends bursts)
@@ -217,9 +238,19 @@ export async function POST(request: NextRequest) {
         }
 
         // Credit is added for money that has arrived, never for a checkout that is only complete.
-        if (session.payment_status !== 'paid') {
-          logger.warn('stripe.webhook.checkout_not_paid', { sessionId: session.id, paymentStatus: session.payment_status })
-          break
+        const isLatePayment = event.type === 'checkout.session.async_payment_succeeded'
+        if (session.payment_status !== 'paid' || isLatePayment) {
+          const hasBoth = await hasOtherHalf(session.id, event.type).catch(async (noteErr) => {
+            // Without its marker, Stripe's next try of this event is handled again.
+            await db.delete(processedWebhookEvents).where(eq(processedWebhookEvents.eventId, event.id)).catch((delErr) => {
+              logger.error('stripe.webhook.dedup_delete_failed', { eventId: event.id, eventType: event.type }, delErr as Error)
+            })
+            throw noteErr
+          })
+          if (!hasBoth) {
+            logger.warn('stripe.webhook.checkout_waits', { sessionId: session.id, eventType: event.type, paymentStatus: session.payment_status })
+            break
+          }
         }
 
         // ── Consumer credit pack purchase ──────────────────────────────

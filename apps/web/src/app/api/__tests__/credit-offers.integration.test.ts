@@ -280,4 +280,37 @@ describe('credit packs', () => {
     await send('evt_late', 'checkout.session.completed', settled)
     expect(await total()).toBe(3000)
   })
+
+  it.each(kinds)('%s: credit that an earlier version added before the payment is not added again', async (_kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, metadata: await buy() }
+    // What the earlier version left after an unpaid checkout: the credit, and only the event's own row.
+    await pg.exec(`INSERT INTO processed_webhook_events (event_id, event_type) VALUES ('evt_before', 'checkout.session.completed')`)
+    if ('packId' in checkout.metadata) await pg.exec(`UPDATE consumers SET global_balance_cents = global_balance_cents + 2000 WHERE id = '${BUYER}'`)
+    else {
+      await pg.exec(`INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 2000);
+        UPDATE purchases SET status = 'completed'`)
+    }
+    expect(await total()).toBe(3000)
+    for (const event of ['evt_paid', 'evt_paid', 'evt_paid_again']) {
+      expect((await send(event, 'checkout.session.async_payment_succeeded', { ...checkout, payment_status: 'paid' })).status).toBe(200)
+    }
+    await send('evt_before', 'checkout.session.completed', { ...checkout, payment_status: 'unpaid' })
+    expect(await total()).toBe(3000)
+  })
+
+  it.each(kinds)('%s: the payment can arrive before the completed checkout, also when the database fails in between', async (_kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, metadata: await buy() }
+    const paidLater = () => send('evt_paid', 'checkout.session.async_payment_succeeded', { ...checkout, payment_status: 'paid' })
+    const complete = () => send('evt_open', 'checkout.session.completed', { ...checkout, payment_status: 'unpaid' })
+    await pg.exec(`
+      CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
+      CREATE TRIGGER refuse BEFORE INSERT ON processed_webhook_events FOR EACH ROW WHEN (NEW.event_id LIKE 'half:%') EXECUTE FUNCTION refuse();
+    `)
+    expect((await paidLater()).status).toBe(500)
+    await pg.exec('DROP FUNCTION refuse CASCADE')
+    await paidLater()
+    expect(await total()).toBe(1000)
+    await Promise.all([complete(), complete(), paidLater()])
+    expect(await total()).toBe(3000)
+  })
 })
