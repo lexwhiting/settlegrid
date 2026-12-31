@@ -21,7 +21,7 @@ import { logger } from '@/lib/logger'
 import { deleteSupabaseAuthUser } from '@/lib/supabase/admin'
 import { isSystemPrincipal } from '@/lib/system-principal'
 import { isLedgerPayerAnonymizeEnabled } from '@/lib/env'
-import { cancelSubscriptions, deletedDeveloperEmail } from '@/lib/account-subscriptions'
+import { assertNoSubscriptions, cancelSubscriptions, deletedDeveloperEmail } from '@/lib/account-subscriptions'
 
 // ---- Types ------------------------------------------------------------------
 
@@ -701,7 +701,7 @@ export async function processDataDeletion(
     // This comes before the login removal, the deactivation and the wipe. If
     // Stripe fails, the throw lands in the catch below → 'failed', with the
     // login untouched and the Stripe ids still stored for the retry.
-    const handledSubscriptionIds = await cancelSubscriptions({
+    await cancelSubscriptions({
       customerId: dev.stripeCustomerId,
       subscriptionId: dev.stripeSubscriptionId,
     })
@@ -789,19 +789,18 @@ export async function processDataDeletion(
     }
 
     await db.transaction(async (tx) => {
-      // A checkout can finish after the subscriptions were listed, also the first
-      // one of an account that had no Stripe ids. Don't wipe an id nobody has
-      // cancelled: fail here, and the retry cancels that one too. The lock makes
-      // the billing webhook wait until this transaction is over.
+      // A checkout can finish after the subscriptions were cancelled, also the first
+      // one of an account that had no Stripe ids. Its event may have stored its id,
+      // and a late event of another one may have overwritten that. So ask Stripe
+      // again, with the ids of now: if anything is left, fail here, and the retry
+      // cancels it. The lock makes the billing webhook wait until this transaction
+      // is over. It then finds the account deleted, and cancels the subscription.
       const [current] = await tx
-        .select({ stripeSubscriptionId: developers.stripeSubscriptionId })
+        .select({ customerId: developers.stripeCustomerId, subscriptionId: developers.stripeSubscriptionId })
         .from(developers)
         .where(eq(developers.id, developerId))
         .for('update')
-      const currentId = current?.stripeSubscriptionId
-      if (currentId && !handledSubscriptionIds.includes(currentId)) {
-        throw new Error(`A subscription was added during the deletion: ${currentId}`)
-      }
+      await assertNoSubscriptions(current ?? {})
 
       // ── 1. Anonymize developer profile ─────────────────────────────
       await tx

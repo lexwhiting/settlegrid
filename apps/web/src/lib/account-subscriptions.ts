@@ -24,12 +24,16 @@ export function developerNotDeleted(developerId: string) {
 }
 
 /**
- * The account routes have 60 seconds for the whole deletion. All Stripe calls
- * together get this much of it. The rest is for removing the login and wiping
- * the data, or for recording that the deletion failed.
+ * The account routes have 60 seconds for the whole deletion. Ending the
+ * subscriptions gets this much of it, and the last look before the wipe as much
+ * as one call. The rest is for removing the login and wiping the data, or for
+ * recording that the deletion failed.
  */
 const BUDGET_MS = 25_000
 const CALL_MS = 8_000
+
+/** Every status of a subscription that has not ended. */
+const RUNNING = ['active', 'trialing', 'past_due', 'unpaid', 'paused', 'incomplete'] as const
 
 function hasEnded(subscription: Stripe.Subscription): boolean {
   return subscription.status === 'canceled' || subscription.status === 'incomplete_expired'
@@ -60,50 +64,49 @@ function stripeCalls(budgetMs: number) {
   }
 }
 
+type Account = { customerId?: string | null; subscriptionId?: string | null }
+
 /**
- * Cancels, immediately and without a refund, every subscription of this Stripe
- * customer that has not ended, plus the stored subscription. Listing by customer
- * finds a subscription whose id never reached our database.
+ * Subscriptions that have not ended: up to 100 per status of this Stripe
+ * customer, and the stored one. Asking by customer finds a subscription whose id
+ * never reached our database, or was overwritten there. Ended ones don't take up
+ * room in the answers, and the requests run at the same time.
+ */
+async function findRunning({ customerId, subscriptionId }: Account, run: ReturnType<typeof stripeCalls>): Promise<string[]> {
+  const stripe = getStripeClient()
+  const [stored, ...pages] = await Promise.all([
+    subscriptionId ? run((options) => stripe.subscriptions.retrieve(subscriptionId, {}, options)) : null,
+    ...(customerId ? RUNNING : []).map((status) =>
+      run((options) => stripe.subscriptions.list({ customer: customerId!, status, limit: 100 }, options)),
+    ),
+  ])
+  const ids = pages.flatMap((page) => page?.data.map(({ id }) => id) ?? [])
+  return [...new Set(stored && !hasEnded(stored) ? [stored.id, ...ids] : ids)]
+}
+
+/**
+ * Cancels, immediately and without a refund, every subscription of this account
+ * that has not ended, until Stripe has none left.
  *
  * Safe to repeat: an ended or missing subscription counts as done. Any other
  * Stripe error, or running out of time, is thrown, so the caller can stop and
- * retry later. The retry goes on with the subscriptions that are left.
- *
- * Returns the ids it dealt with.
+ * retry later. Those that were found are cancelled before more are looked for, so
+ * the time can't run out on the search alone, and a retry finds only what is left.
  */
-export async function cancelSubscriptions(
-  account: { customerId?: string | null; subscriptionId?: string | null },
-  budgetMs = BUDGET_MS,
-): Promise<string[]> {
-  const { customerId, subscriptionId } = account
-  if (!customerId && !subscriptionId) return []
-
-  const stripe = getStripeClient()
+export async function cancelSubscriptions(account: Account, budgetMs = BUDGET_MS): Promise<void> {
+  if (!account.customerId && !account.subscriptionId) return
   const run = stripeCalls(budgetMs)
-  const running = new Set<string>()
-
-  if (customerId) {
-    let after: string | undefined
-    do {
-      const page = await run((options) =>
-        stripe.subscriptions.list({ customer: customerId, limit: 100, starting_after: after }, options),
-      )
-      for (const subscription of page?.data ?? []) {
-        if (!hasEnded(subscription)) running.add(subscription.id)
-      }
-      after = page?.has_more ? page.data.at(-1)?.id : undefined
-    } while (after)
+  for (let ids = await findRunning(account, run); ids.length > 0; ids = await findRunning(account, run)) {
+    for (const id of ids) {
+      await run((options) => getStripeClient().subscriptions.cancel(id, {}, options))
+      logger.info('billing.account_deletion.subscription_ended', { subscriptionId: id })
+    }
   }
+}
 
-  if (subscriptionId && !running.has(subscriptionId)) {
-    const stored = await run((options) => stripe.subscriptions.retrieve(subscriptionId, {}, options))
-    if (stored && !hasEnded(stored)) running.add(subscriptionId)
-  }
-
-  for (const id of running) {
-    await run((options) => stripe.subscriptions.cancel(id, {}, options))
-    logger.info('billing.account_deletion.subscription_ended', { subscriptionId: id })
-  }
-
-  return subscriptionId ? [...new Set([...running, subscriptionId])] : [...running]
+/** Throws if Stripe has a subscription of this account that has not ended, or can't tell in time. */
+export async function assertNoSubscriptions(account: Account): Promise<void> {
+  if (!account.customerId && !account.subscriptionId) return
+  const ids = await findRunning(account, stripeCalls(CALL_MS))
+  if (ids.length > 0) throw new Error(`Subscriptions were added during the deletion: ${ids.join(', ')}`)
 }

@@ -21,9 +21,9 @@ const H = vi.hoisted(() => {
     if (!sub) throw missing()
     return sub
   }
-  // Like Stripe: cancelled ones are left out, and a page can have more after it.
-  const list = vi.fn(async (params: { customer: string; starting_after?: string }) => {
-    const all = [...subs.values()].filter((s) => s.customer === params.customer && s.status !== 'canceled')
+  // Like Stripe: cancelled ones are left out if no status is asked for, and a page can have more after it.
+  const list = vi.fn(async (params: { customer: string; status?: string; starting_after?: string }) => {
+    const all = [...subs.values()].filter((s) => s.customer === params.customer && (params.status ? s.status === params.status : s.status !== 'canceled'))
     if (all.length === 0) throw missing()
     const from = all.findIndex((s) => s.id === params.starting_after) + 1
     return { data: all.slice(from, from + 2), has_more: from + 2 < all.length }
@@ -103,6 +103,8 @@ const CONSUMER = '00000000-0000-0000-0000-0000000000b1'
 const TOOL = '00000000-0000-0000-0000-0000000000c1'
 const LOGIN = 'login-1'
 
+const [LIST, CANCEL] = [H.list.getMockImplementation()!, H.cancel.getMockImplementation()!]
+
 let pg: PGlite
 let db: ReturnType<typeof drizzle>
 
@@ -134,6 +136,8 @@ beforeEach(async () => {
   vi.clearAllMocks()
   H.deleteLogin.mockReset().mockResolvedValue(undefined)
   H.subs.clear()
+  H.list.mockReset().mockImplementation(LIST)
+  H.cancel.mockReset().mockImplementation(CANCEL)
   await pg.exec('TRUNCATE developers, consumers, tools, compliance_exports, processed_webhook_events CASCADE')
 })
 
@@ -189,7 +193,6 @@ describe('account deletion ends the plan subscription', () => {
   ])('from the %s account: cancelled before the login, the tools or the row change', async (_door, route) => {
     await seed()
     addSub('sub_1')
-    const cancel = H.cancel.getMockImplementation()!
     let before: unknown
     H.cancel.mockImplementationOnce(async (id) => {
       const row = await developer()
@@ -197,7 +200,7 @@ describe('account deletion ends the plan subscription', () => {
         email: row.email, subscription: row.stripeSubscriptionId,
         tool: await toolStatus(), loginRemoved: H.deleteLogin.mock.calls.length > 0,
       }
-      return cancel(id)
+      return CANCEL(id)
     })
 
     const res = await route(deleteRequest())
@@ -304,39 +307,43 @@ describe('when a step fails', () => {
 describe('when Stripe is slow', () => {
   afterEach(() => void vi.useRealTimers())
 
-  it('the deletion stops in time and is recorded as failed, and the cron ends the subscriptions that are left', async () => {
+  it.each([
+    ['every call takes 3 seconds', 3_000, 3_000, 5],
+    ['reading the whole list would take longer than there is', 7_000, 4_000, 2],
+    ['every call takes as long as it may', 8_000, 8_000, 2],
+  ])('%s: the deletion stops in time and is recorded as failed, and the cron ends the subscriptions that are left', async (_case, listMs, cancelMs, cancelled) => {
     await seed()
     for (let i = 1; i <= 12; i++) addSub(`sub_${i}`)
     vi.useFakeTimers({ toFake: ['Date'] })
-    /** Every call takes three seconds, or as long as it was allowed to. */
-    const slowly = <A extends unknown[], R>(answer: (...args: A) => R) => (...args: A): R => {
+    /** The call takes this long, or as long as it was allowed to. */
+    const slowly = <A extends unknown[], R>(ms: number, answer: (...args: A) => R) => (...args: A): R => {
       const { timeout } = args.at(-1) as { timeout: number }
-      vi.setSystemTime(Date.now() + Math.min(3_000, timeout))
-      if (timeout < 3_000) throw new Error('Request timed out')
+      // The lists of all statuses are asked for at the same time, so the clock moves on once, with the last of them.
+      const isAtTheSameTime = !['incomplete', undefined].includes((args[0] as { status?: string }).status)
+      vi.setSystemTime(Date.now() + (isAtTheSameTime ? 0 : Math.min(ms, timeout)))
+      if (!isAtTheSameTime && timeout < ms) throw new Error('Request timed out')
       return answer(...args)
     }
-    const [list, cancel] = [H.list.getMockImplementation()!, H.cancel.getMockImplementation()!]
-    H.list.mockImplementation(slowly(list))
-    H.cancel.mockImplementation(slowly(cancel))
+    H.list.mockImplementation(slowly(listMs, LIST))
+    H.cancel.mockImplementation(slowly(cancelMs, CANCEL))
+    const running = () => [...H.subs.values()].filter((s) => s.status !== 'canceled')
     const start = Date.now()
 
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
 
     expect(Date.now() - start).toBeLessThanOrEqual(25_000)
-    expect(H.list).toHaveBeenCalledTimes(6)
-    expect(['sub_1', 'sub_2', 'sub_3'].map(status)).toEqual(['canceled', 'canceled', 'active'])
+    expect(running()).toHaveLength(12 - cancelled)
+    expect(status('sub_1')).toBe('canceled')
     expect(await deletionStatuses()).toEqual(['failed'])
     expect(await developer()).toMatchObject({ email: 'person@example.com', stripeSubscriptionId: 'sub_1' })
     expect(H.deleteLogin).not.toHaveBeenCalled()
 
     // Each retry gets further, also while Stripe stays slow.
-    for (let run = 0; run < 3; run++) await runCron()
+    for (let run = 0; run < 12; run++) await runCron()
 
-    expect([...H.subs.values()].filter((s) => s.status !== 'canceled')).toEqual([])
+    expect(running()).toEqual([])
     expect(await deletionStatuses()).toEqual(['completed'])
     await expectWiped()
-    H.list.mockImplementation(list)
-    H.cancel.mockImplementation(cancel)
   })
 
   it.each([['listing', H.list], ['cancelling', H.cancel]])('%s that never answers is given up', async (_call, mock) => {
@@ -366,16 +373,53 @@ describe('other requests at the same time', () => {
     await expectWiped()
   })
 
+  it('the late event of a cancelled subscription does not hide one that was added during the deletion', async () => {
+    await seed({ stripeSubscriptionId: null })
+    addSub('sub_1') // its checkout event is still on its way
+    H.deleteLogin.mockImplementationOnce(async () => {
+      addSub('sub_new')
+      await checkoutCompleted('evt_new', 'sub_new')
+      await checkoutCompleted('evt_old', 'sub_1')
+    })
+
+    expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
+    expect(await developer()).toMatchObject({ email: 'person@example.com', stripeCustomerId: 'cus_1', stripeSubscriptionId: 'sub_1' })
+    expect([status('sub_1'), status('sub_new'), await deletionStatuses()]).toEqual(['canceled', 'active', ['failed']])
+
+    await runCron()
+
+    expect(status('sub_new')).toBe('canceled')
+    expect(await deletionStatuses()).toEqual(['completed'])
+    await expectWiped()
+  })
+
+  it.each([['no event of it has arrived', () => {}], ['Stripe fails then', () => H.list.mockImplementation(() => { throw new Error('Stripe is down') })]])('the last look before the wipe finds a new subscription although %s', async (_case, arrange) => {
+    await seed()
+    addSub('sub_1')
+    H.deleteLogin.mockImplementationOnce(async () => {
+      addSub('sub_new')
+      arrange()
+    })
+
+    expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
+    expect(await developer()).toMatchObject({ email: 'person@example.com', stripeCustomerId: 'cus_1' })
+    H.list.mockImplementation(LIST)
+    await runCron()
+
+    expect(status('sub_new')).toBe('canceled')
+    expect(await deletionStatuses()).toEqual(['completed'])
+    await expectWiped()
+  })
+
   it('a request and the cron retry at the same time both end well', async () => {
     await seed()
     addSub('sub_1')
     await db.insert(schema.complianceExports).values({
       requestType: 'data-deletion', entityType: 'provider', entityId: DEV, status: 'failed',
     })
-    const cancel = H.cancel.getMockImplementation()!
     H.cancel.mockImplementationOnce(async (id) => {
       await runCron() // finishes the whole deletion while the request waits for Stripe
-      return cancel(id)
+      return CANCEL(id)
     })
 
     expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
