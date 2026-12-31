@@ -27,8 +27,7 @@ export interface FraudResult {
   riskScore: number // 0-100
 }
 
-/** A buyer's use up to a call that is checked later, by when the counters have moved on. The amounts are those of the last
- * 20 calls to the tool within 24 hours, the latest first. */
+/** A buyer's use up to a call that is checked later. The amounts are those of the last 20 calls to the tool in 24 hours, the latest first. */
 export type PastUsage = { at: Date; isDuplicate: boolean; amounts: number[] } & Record<'callsPerMinute' | 'callsPerHour' | 'centsPerHour', number>
 
 /** Runs Redis commands. Together they get half a second: one that fails or is late gives null, and the counters in memory are used. */
@@ -314,9 +313,10 @@ export async function detectFraud(params: {
 export const REFUSED_SECONDS = 60
 const WARNED_SECONDS = 24 * 60 * 60
 
-/** Refuses the buyer's key checks for the next minute. /sdk/meter calls this after it charged the call that scored too high. */
-export async function refuseKeyChecks(consumerId: string): Promise<void> {
-  await getRedis().set(`fraud:refused:${consumerId}`, '1', { ex: REFUSED_SECONDS })
+/** Refuses the buyer's key checks until then. Redis may do this late, again or after a newer one: each deadline is an entry of its own. */
+export async function refuseKeyChecks(consumerId: string, until: number): Promise<void> {
+  const key = `fraud:refused:${consumerId}`
+  await getRedis().pipeline().zadd(key, { score: until, member: until }).expire(key, 2 * REFUSED_SECONDS).exec()
 }
 
 /** Whether Redis or a stored call says so, since either may have missed it. Fails if the calls can't be read. A call is scored
@@ -324,16 +324,15 @@ export async function refuseKeyChecks(consumerId: string): Promise<void> {
 export async function areKeyChecksRefused(consumerId: string): Promise<boolean> {
   const refuses = sql`${invocations.createdAt} > now() - interval '2 minutes' AND ${invocations.metadata} #>> '{settlegrid,id}' = ${invocations.id}::text AND ${invocations.metadata} #> '{settlegrid,refusedUntil}' > to_jsonb(${Date.now()}::bigint)`
   const [inRedis, calls] = await Promise.all([
-    tryRedis(() => getRedis().exists(`fraud:refused:${consumerId}`)),
+    tryRedis(() => getRedis().zcount(`fraud:refused:${consumerId}`, `(${Date.now()}`, '+inf')),
     db.select({ id: invocations.id }).from(invocations).where(and(eq(invocations.consumerId, consumerId), refuses)).limit(1),
   ])
-  return inRedis === 1 || calls.length > 0
+  return (inRedis ?? 0) > 0 || calls.length > 0
 }
 
 /** True once a day per buyer: whether to send the warning email now. */
 export async function claimDailyWarning(consumerId: string): Promise<boolean> {
-  const key = `fraud:warned:${consumerId}`
-  const id = randomUUID()
+  const [key, id] = [`fraud:warned:${consumerId}`, randomUUID()]
   const claimed = await tryRedis(async () => {
     if ((await getRedis().set(key, id, { ex: WARNED_SECONDS, nx: true })) === 'OK') return true
     // The client sends a command again if its answer is lost, so this call may have set the key itself.

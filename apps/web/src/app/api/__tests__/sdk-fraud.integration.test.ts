@@ -7,15 +7,13 @@ import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
 
-const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, stuckResults: 0, sendsTwice: false, entries: new Map<string, { value: unknown; until: number }>() }))
+const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, stuckResults: 0, sendsTwice: false, late: null as (() => void)[] | null, entries: new Map<string, { value: unknown; until: number }>() }))
 
 vi.mock('@/lib/db', () => ({
   get db() {
-    const db = holder.db as ReturnType<typeof drizzle>
     const stuck = { set: () => ({ where: () => new Promise(() => {}) }) }
-    return new Proxy(db, {
-      get: (target, name) =>
-        name === 'update' ? (table: Parameters<typeof db.update>[0]) => (table === invocations && holder.stuckResults-- > 0 ? stuck : target.update(table)) : Reflect.get(target, name, target),
+    return new Proxy(holder.db as ReturnType<typeof drizzle>, {
+      get: (db, name) => (name === 'update' ? (table: typeof invocations) => (table === invocations && holder.stuckResults-- > 0 ? stuck : db.update(table)) : Reflect.get(db, name, db)),
     })
   },
 }))
@@ -31,7 +29,8 @@ vi.mock('@/lib/redis', () => {
     return entries.get(key)!.value as T
   }
   const commands = {
-    exists: (key: string) => (read(key) ? 1 : 0),
+    zadd: (key: string, { score, member }: { score: number; member: number }) => change<Map<number, number>>(key, (set = new Map()) => set.set(member, score)).size,
+    zcount: (key: string, over: string) => [...((read(key)?.value as Map<number, number>)?.values() ?? [])].filter((score) => score > Number(over.slice(1))).length,
     get: (key: string) => read(key)?.value ?? null,
     set: (key: string, value: unknown, options: { ex?: number; nx?: boolean } = {}) => {
       if (options.nx && read(key)) return null
@@ -66,6 +65,7 @@ vi.mock('@/lib/redis', () => {
       return new Proxy({}, {
         get: (_target, name: string, self) => (...args: unknown[]) => {
           if (name === 'exec' && holder.isStoreSilent) return new Promise(() => {})
+          if (name === 'zadd' && holder.late) return { expire: () => ({ exec: () => new Promise((done) => holder.late!.push(() => done(self.zadd(...args).expire(args[0], 120).exec()))) }) }
           if (name === 'exec') return holder.isStoreDown ? Promise.reject(new Error('store down')) : Promise.resolve(queue.map((run) => run()))
           queue.push(() => (commands as unknown as Record<string, Command>)[name](...args))
           return self
@@ -123,7 +123,7 @@ beforeEach(async () => {
   start += 7 * 24 * 3600_000 // later than what the server remembers of the last test
   vi.useFakeTimers({ toFake: ['Date'], now: start })
   holder.entries.clear()
-  Object.assign(holder, { isStoreDown: false, isStoreSilent: false, sendsTwice: false, stuckResults: 0 })
+  Object.assign(holder, { isStoreDown: false, isStoreSilent: false, sendsTwice: false, late: null, stuckResults: 0 })
   vi.mocked(sendNotificationEmail).mockClear()
   await pg.exec(`
     TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
@@ -158,6 +158,13 @@ async function books() {
   return (await pg.query(`SELECT b.balance_cents AS buyer, d.balance_cents AS developer, i.* FROM consumer_tool_balances b, developers d,
     (SELECT count(*)::int AS calls, (count(*) FILTER (WHERE is_flagged))::int AS flagged FROM invocations) i`)).rows[0]
 }
+/** After so many more seconds each, the key check answers with this status. */
+async function expectKeyChecks(...steps: [seconds: number, status: number][]) {
+  for (const [seconds, status] of steps) {
+    vi.setSystemTime(Date.now() + seconds * 1000)
+    expect((await checkKey()).status).toBe(status)
+  }
+}
 const emails = () => vi.mocked(sendNotificationEmail).mock.calls.length
 
 describe('the fraud check on the SDK path', () => {
@@ -175,8 +182,7 @@ describe('the fraud check on the SDK path', () => {
 
     const refused = await checkKey()
     expect([refused.status, (await refused.json()).code]).toEqual([429, 'FRAUD_DETECTED'])
-    vi.setSystemTime(Date.now() + 61_000)
-    expect((await checkKey()).status).toBe(200)
+    await expectKeyChecks([61, 200])
   })
   it.each([
     ['calls that the buyer cannot pay', { costCents: 9_000_000 }, 402, 0],
@@ -198,8 +204,7 @@ describe('the fraud check on the SDK path', () => {
     }
     expect(safeFetch).not.toHaveBeenCalled()
     expect((await charge()).status).toBe(200)
-    expect(await books()).toEqual({ buyer: 9995, developer: 5, calls: 1, flagged: 0 })
-    expect((await checkKey()).status).toBe(200)
+    expect([await books(), (await checkKey()).status]).toEqual([{ buyer: 9995, developer: 5, calls: 1, flagged: 0 }, 200])
   })
 
   it('sends the buyer one warning a day', async () => {
@@ -214,10 +219,10 @@ describe('the fraud check on the SDK path', () => {
 
   it('sends the warning also if the answer to its claim is lost', async () => {
     await calls(100, 0.5)
+    const before = emails()
     holder.sendsTwice = true
-    expect(emails()).toBe(0)
     await calls(5, 0.5)
-    expect(emails()).toBe(1)
+    expect([before, emails()]).toEqual([0, 1])
   }, 20_000)
 
   it.each([['fails first and then works', true], ['works first and then fails', false]])('sends the buyer one warning a day if its store %s', async (_name, failsFirst) => {
@@ -252,18 +257,13 @@ describe('the fraud check on the SDK path', () => {
     vi.mocked(sendNotificationEmail).mockClear()
     const counted = holder.entries.get(`fraud:rate:${BUYER}`)?.value
     const charged = { buyer: 10000 - 50 * 5 - 5000, developer: 50 * 5 + 5000, calls: 51 }
-    expect(await books()).toEqual({ ...charged, flagged: 0 })
-    expect(await openChecks()).toEqual([{ n: 1 }])
-
+    expect([await books(), await openChecks()]).toEqual([{ ...charged, flagged: 0 }, [{ n: 1 }]])
     await twoMinutesPass()
     vi.setSystemTime(Date.now() + 25 * 3600_000)
     expect((await charge(theCall)).status).toBe(200)
     for (let i = 0; i < 2; i++) expect((await runJob()).status).toBe(200)
-    expect(await books()).toEqual({ ...charged, flagged: 1 })
-    expect(await openChecks()).toEqual([{ n: 0 }])
-    expect(emails()).toBe(1)
-    expect(holder.entries.get(`fraud:rate:${BUYER}`)?.value).toBe(counted)
-    expect((await checkKey()).status).toBe(200)
+    expect([await books(), await openChecks(), emails()]).toEqual([{ ...charged, flagged: 1 }, [{ n: 0 }], 1])
+    expect([holder.entries.get(`fraud:rate:${BUYER}`)?.value, (await checkKey()).status]).toEqual([counted, 200])
   })
 
   it('does not flag an ordinary call whose check was cut off, and leaves one alone that may still be at work', async () => {
@@ -272,8 +272,7 @@ describe('the fraud check on the SDK path', () => {
     expect(await openChecks()).toEqual([{ n: 1 }])
     await twoMinutesPass()
     await runJob()
-    expect(await openChecks()).toEqual([{ n: 0 }])
-    expect([await books(), emails()]).toEqual([expect.objectContaining({ calls: 1, flagged: 0 }), 0])
+    expect([await openChecks(), await books(), emails()]).toEqual([[{ n: 0 }], expect.objectContaining({ calls: 1, flagged: 0 }), 0])
   })
 
   const open = '{"fraudCheck":{"keyLastUsedAt":null}}'
@@ -323,8 +322,7 @@ describe('the fraud check on the SDK path', () => {
     await add(45, other)
     await add(1, { cost: 2000, ago: '72 hours', notes: open })
     await runJob()
-    expect(await openChecks()).toEqual([{ n: 0 }])
-    expect(await books()).toMatchObject({ calls: 46, flagged })
+    expect([await openChecks(), await books()]).toMatchObject([[{ n: 0 }], { calls: 46, flagged }])
     expect([...holder.entries.keys()].filter((key) => !key.startsWith('fraud:warned:'))).toEqual([]) // counted nothing
   })
 
@@ -337,8 +335,7 @@ describe('the fraud check on the SDK path', () => {
     }
     expect((await checkKey()).status).toBe(200)
     await runJob()
-    expect(await openChecks()).toEqual([{ n: 4 }])
-    expect([await books(), emails()]).toEqual([expect.objectContaining({ calls: 51, flagged: 0 }), 0])
+    expect([await openChecks(), await books(), emails()]).toEqual([[{ n: 4 }], expect.objectContaining({ calls: 51, flagged: 0 }), 0])
   })
 
   it('does its other work also if the open checks cannot be read', async () => {
@@ -374,10 +371,22 @@ describe('the fraud check on the SDK path', () => {
     await vi.waitFor(async () => expect(await books()).toMatchObject({ calls: 101 }))
     vi.setSystemTime(Date.now() + 40_000)
     expect(await (await answer).json()).toMatchObject({ rateLimited: true })
-    for (const [seconds, status] of [[59, 429], [2, 200]]) {
+    await expectKeyChecks([59, 429], [2, 200])
+  })
+
+  it('ends a refusal when it was to end, also if Redis gets it later than the database, or after a newer one', async () => {
+    await calls(100, 0.1)
+    holder.late = []
+    for (const seconds of [30, 20]) {
+      await charge()
+      expect(await (await charge()).json()).toMatchObject({ rateLimited: true })
       vi.setSystemTime(Date.now() + seconds * 1000)
-      expect((await checkKey()).status).toBe(status)
     }
+    const late = holder.late
+    holder.late = null
+    late.reverse().forEach((write) => write())
+    await pg.exec('UPDATE invocations SET metadata = NULL') // only Redis says so now
+    await expectKeyChecks([39, 429], [2, 200])
   })
 
   it("doesn't trust notes about a call that its caller sends, so its paid calls count in a late check", async () => {
@@ -398,9 +407,8 @@ describe('the fraud check on the SDK path', () => {
     const answer = async () => (await charge(theCall)).json()
     const first = await answer()
     expect(first).toMatchObject({ isFlagged: true, rateLimited: true })
-    const [before, count] = [await books(), 106]
-    expect(await answer()).toEqual(first)
-    expect([await books(), holder.entries.get(`fraud:rate:${BUYER}`)?.value]).toEqual([before, count])
+    const before = await books()
+    expect([await answer(), await books(), holder.entries.get(`fraud:rate:${BUYER}`)?.value]).toEqual([first, before, 106])
     vi.setSystemTime(Date.now() + 61_000)
     expect(await answer()).not.toHaveProperty('rateLimited')
   })
@@ -413,9 +421,7 @@ describe('the fraud check on the SDK path', () => {
     expect(await books()).toMatchObject({ buyer: 10000 - 102 * 5, developer: 102 * 5, calls: 102 })
     expect((await inTime(checkKey()))?.status).toBe(429)
     Object.assign(holder, { isStoreDown: false, isStoreSilent: false })
-    expect((await checkKey()).status).toBe(429)
-    vi.setSystemTime(Date.now() + 61_000)
-    expect((await checkKey()).status).toBe(200)
+    await expectKeyChecks([0, 429], [61, 200])
   }, 20_000)
 
   it.each([

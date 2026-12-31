@@ -4,7 +4,7 @@ import { finishAfterReply } from './after-reply'
 import { db } from './db'
 import { apiKeys, consumers, invocations, tools } from './db/schema'
 import { suspiciousActivityEmail } from './email'
-import { claimDailyWarning, detectFraud, REFUSED_SECONDS, type FraudResult, type PastUsage } from './fraud'
+import { claimDailyWarning, detectFraud, type FraudResult, type PastUsage } from './fraud'
 import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
 
@@ -22,17 +22,15 @@ const [BATCH, WORK_MS, STEP_MS] = [100, 60_000, 2_000]
 
 type Call = Record<'id' | 'consumerId' | 'toolId' | 'developerId', string> & { costCents: number }
 
-/** Stores the result of a call's check, and warns the buyer if the score is above 80. If `isLive`, a score above 95 also refuses
- * key checks for a minute from now. A check that the scheduled job does comes too late for that. */
-export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, isLive = false): Promise<void> {
-  const refusal = isLive && riskScore > 95 ? { refusedUntil: Date.now() + REFUSED_SECONDS * 1000 } : {}
+/** Stores the result of a call's check, and warns the buyer if the score is above 80. With `refusedUntil`, key checks are refused until then. */
+export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, refusedUntil?: number): Promise<void> {
   if (riskScore > 80) {
     logger.warn('fraud.flagged', { ...call, riskScore, reasons })
     finishAfterReply('sdk.fraud_warning', warnBuyer(call, riskScore, reasons))
   }
   await db
     .update(invocations)
-    .set({ metadata: sql`jsonb_set(${invocations.metadata}, '{settlegrid}', (${invocations.metadata} -> 'settlegrid') - 'fraudCheck' || ${JSON.stringify(refusal)}::jsonb)`, ...(flagged ? { isFlagged: true } : {}) })
+    .set({ metadata: sql`jsonb_set(${invocations.metadata}, '{settlegrid}', (${invocations.metadata} -> 'settlegrid') - 'fraudCheck' || ${JSON.stringify({ refusedUntil })}::jsonb)`, ...(flagged ? { isFlagged: true } : {}) })
     .where(and(eq(invocations.id, call.id), isOpen))
 }
 
