@@ -12,6 +12,7 @@ import { tryRedis } from '@/lib/redis'
 import { areKeyChecksRefused, detectFraud, refuseKeyChecks } from '@/lib/fraud'
 import { closeFraudCheck, openFraudCheck } from '@/lib/fraud-check'
 import { admitCharge, notAdmitted, refusedUntil, type NotAdmitted } from '@/lib/key-checks'
+import { addToReview } from '@/lib/earnings-review'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { finishAfterReply, waitASecond } from '@/lib/after-reply'
@@ -234,7 +235,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
       const [general] = fromTool
         ? []
         : await tx
-            .select({ cents: consumers.globalBalanceCents })
+            .select({ cents: consumers.globalBalanceCents, grantedAt: consumers.academicGrantedAt })
             .from(consumers)
             .where(eq(consumers.id, consumerId))
             .for('no key update')
@@ -306,6 +307,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
         .update(developers)
         .set({
           balanceCents: sql`${developers.balanceCents} + ${body.costCents}`,
+          ...addToReview(body.costCents, !!general?.grantedAt),
           updatedAt: sql`${now.toISOString()}::timestamptz`,
         })
         .where(eq(developers.id, toolDev.developerId))

@@ -87,6 +87,7 @@ export interface MoneyColumnSpec {
 export const MONEY_COLUMNS: readonly MoneyColumnSpec[] = [
   // ── Settled owed balances (default 0) ──
   { table: 'developers', column: 'balance_cents', col: developers.balanceCents, sqlType: 'integer', notNull: true, default: 0 },
+  { table: 'developers', column: 'under_review_cents', col: developers.underReviewCents, sqlType: 'integer', notNull: true, default: 0 },
   { table: 'consumers', column: 'global_balance_cents', col: consumers.globalBalanceCents, sqlType: 'integer', notNull: true, default: 0 },
   { table: 'consumer_tool_balances', column: 'balance_cents', col: consumerToolBalances.balanceCents, sqlType: 'integer', notNull: true, default: 0 },
   { table: 'accounts', column: 'balance_cents', col: accounts.balanceCents, sqlType: 'integer', notNull: true, default: 0 },

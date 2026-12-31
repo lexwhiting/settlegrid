@@ -29,6 +29,7 @@ export const developers = pgTable('developers', {
   stripeCustomerId: text('stripe_customer_id'), // Stripe Customer for subscription billing
   stripeSubscriptionId: text('stripe_subscription_id'), // Plan subscription
   balanceCents: integer('balance_cents').notNull().default(0),
+  underReviewCents: integer('under_review_cents').notNull().default(0), // Part of balanceCents that isn't paid out yet. See lib/earnings-review.ts
   payoutSchedule: text('payout_schedule').notNull().default('monthly'),
   payoutMinimumCents: integer('payout_minimum_cents').notNull().default(2500), // $25 default; Stripe per-payout fees (≈$0.25 + 0.25%) erode small amounts. Per-dev tunable down to $1.
   // Notification preferences — { eventType: boolean } pairs
