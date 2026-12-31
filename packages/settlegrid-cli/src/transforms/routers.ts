@@ -342,13 +342,8 @@ export function findMethodCalls(file: unknown): Map<unknown, MethodCall> {
       if (!isMember(callee.node)) return
       const object = callee.get('object') as Path
       const args = path.get('arguments') as Path[]
-      calls.set(path.node, {
-        method: keyName(callee.node),
-        router: routerOf(object),
-        routePath: routePathOf(object)?.node,
-        functions: args.map((argument) => functionOf(argument)),
-        firstArgument: args[0] && exportOf(args[0]),
-      })
+      const functions = args.map((argument) => functionOf(argument))
+      calls.set(path.node, { method: keyName(callee.node), router: routerOf(object), routePath: routePathOf(object)?.node, functions, firstArgument: args[0] && exportOf(args[0]) })
     },
   } as never)
   return calls

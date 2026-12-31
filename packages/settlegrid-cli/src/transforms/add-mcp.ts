@@ -5,11 +5,11 @@ import { looksLikeFunction } from './shared.js'
 import type { Codemod } from './runner.js'
 
 /**
- * The server passes a handler `(request, extra)`, and a tool's callback
- * `(args, extra)` or, for a tool without parameters, `(extra)`.
+ * The server passes a handler `(request, extra)`, and a tool's callback `(args, extra)` or, for a tool without
+ * parameters, `(extra)`. The key comes from `extra` only: `args` is what the caller entered for the tool.
  */
 const HELPER_BODY = `    const extra = args[args.length - 1]
-    const metadata = extra?._meta ?? args[0]?.params?._meta
+    const metadata = extra?._meta
     const header = extra?.requestInfo?.headers['x-api-key']
     const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
     const outer = running.getStore()
@@ -23,10 +23,7 @@ const HELPER_BODY = `    const extra = args[args.length - 1]
         // Don't charge for a failed call, or one the client gave up on.
         if (result?.isError || extra?.signal?.aborted) throw failed
         return result
-      }, options)({}, {
-        metadata,
-        headers: { 'x-api-key': header },
-      })
+      }, options)({}, { metadata, headers: { 'x-api-key': header } })
     } catch (error) {
       if (error === failed) return result
       throw error
@@ -67,6 +64,8 @@ function toolName(j: JSCodeshift, path: ASTPath<CallExpression>) {
   return j.identifier(name)
 }
 
+type Property = { key?: { name?: string; value?: unknown }; computed?: boolean; value?: { type: string } }
+
 /**
  * Bill the tool calls of an MCP server:
  *   - `server.tool(name, …, handler)` and `server.registerTool(name, config, handler)`,
@@ -85,6 +84,9 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     const notConverted: string[] = []
     let changed = false
     let hasCallHandler = false
+    /** Whether `object` is a variable for a tool that the file registers. */
+    const isTool = (path: ASTPath, object?: { name?: string }) =>
+      path.scope?.lookup(object?.name)?.getBindings()[object?.name ?? ''].some(({ parent }: ASTPath) => /^(t|registerT)ool$/.test(calls.get((parent.node as { init?: unknown }).init)?.method ?? '')) === true
     const report = (node: { loc?: { start: { line: number } } | null }, what: string) => {
       // `monetize` parses the file without its `#!` line.
       notConverted.push(`${what} (line ${(node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0)})`)
@@ -110,8 +112,9 @@ export const addMcpTransform: Codemod = (source, ctx) =>
         if (isCall && !hasTools && !hasCallHandler) name = 'call-tool'
         hasCallHandler ||= isCall
       } else if (method === 'update') {
-        // A registered tool gets a new handler.
-        looksLikeTool = first?.type === 'ObjectExpression' && first.properties.some((property) => 'key' in property && (property.key as { name?: string }).name === 'callback' && 'value' in property && looksLikeFunction(property.value))
+        // A registered tool gets a new handler, or changes that the file doesn't spell out.
+        const changes = first?.type === 'ObjectExpression' ? (first.properties as Property[]) : [{}]
+        looksLikeTool = changes.some(({ key, computed, value }) => (key && !computed ? (key.name ?? key.value) === 'callback' && !/Literal$/.test(value?.type ?? '') : isTool(p, (p.node.callee as { object?: object }).object)))
       }
 
       const canBill = name && isHandler && !args.some((argument) => argument.type === 'SpreadElement')
@@ -128,6 +131,11 @@ export const addMcpTransform: Codemod = (source, ctx) =>
       const { property } = node.object as MemberExpression
       const isPassedOn = /^(apply|bind|call)$/.test((node.property as { name?: string }).name ?? '')
       if (isPassedOn && 'name' in property && /^(t|registerT)ool$/.test(String(property.name))) report(node, `${property.name}`)
+    })
+    // `registered.handler = run`, or `callback` before version 1.24 of the MCP SDK
+    root.find(j.AssignmentExpression, { left: { type: 'MemberExpression' } }).forEach((p) => {
+      const { object, property } = p.node.left as MemberExpression
+      if (/^(callback|handler)$/.test((property as { name?: string }).name ?? '') && isTool(p, object as object)) report(p.node, 'a new handler')
     })
 
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)

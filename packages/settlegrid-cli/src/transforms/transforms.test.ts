@@ -510,7 +510,9 @@ app.listen(3000)
     ["const a = new McpServer(info); if (on) a.tool(tools.x.name, run)", 'tool'],
     ["const a = new McpServer(info); f(g(), a.tool(names[i++], run))", 'tool'],
     ["const a = new McpServer(info); a.experimental.tasks.registerToolTask('x', {}, run)", 'registerToolTask'],
-    ["registered.update({ callback: run })", 'update'],
+    ["registered.update({ callback: run as any })", 'update'],
+    ["registered.update({ 'callback': run })", 'update'],
+    ["registered.update({ callback() { return { content: [] } } })", 'update'],
     ["server.setRequestHandler(z.object({ method: z.literal('tools/call') }), run)", 'setRequestHandler'],
     ["server.setRequestHandler(MyCallSchema, run)", 'setRequestHandler'],
     ["import { CallToolRequestSchema } from './schemas.js'; server.setRequestHandler(CallToolRequestSchema, run)", 'setRequestHandler'],
@@ -522,18 +524,12 @@ app.listen(3000)
     expect(mcp(source)).toEqual({ billed: [], reports: [`these look like tools but are not converted: ${method}() (line 3)`] })
   })
 
-  it('add-mcp: bills a tool once when its server also has a handler for all calls', () => {
-    expect(mcp("const a = new McpServer(info); a.tool('x', run)\na.server.setRequestHandler(Call, log)")).toEqual({
-      billed: ["billed(run, { method: 'x'"],
-      reports: ['these look like tools but are not converted: setRequestHandler() (line 4)'],
-    })
-  })
-
-  it('add-mcp: bills a call once when a second handler can run the first', () => {
-    expect(mcp("server.setRequestHandler(Call, run)\nserver.setRequestHandler(Call, log)")).toEqual({
-      billed: ["billed(run, { method: 'call-tool'"],
-      reports: ['these look like tools but are not converted: setRequestHandler() (line 4)'],
-    })
+  it.each([
+    ['a tool once when its server also has a handler for all calls', "const a = new McpServer(info); a.tool('x', run)\na.server", 'x'],
+    ['a call once when a second handler can run the first', 'server.setRequestHandler(Call, run)\nserver', 'call-tool'],
+  ])('add-mcp: bills %s', (_what, source, method) => {
+    const reports = ['these look like tools but are not converted: setRequestHandler() (line 4)']
+    expect(mcp(`${source}.setRequestHandler(Call, log)`)).toEqual({ billed: [`billed(run, { method: '${method}'`], reports })
   })
 
   it.each([
@@ -548,8 +544,13 @@ app.listen(3000)
     expect(mcp('const add = server.registerTool.bind(server)\nserver.tool.call(server, x)').reports.join()).toContain('registerTool (line 3), tool (line 4)')
   })
 
+  it.each(['added.update(changes)', 'added.update({ ...changes })', 'added.update({ [key]: run })', 'added.handler = run', 'added.callback = run'])('add-mcp: lists a new handler for a tool that is billed: %s', (change) => {
+    const { billed, reports } = mcp(`const added = new McpServer(info).registerTool('x', {}, run)\n${change}; added.update({ title: 'X' })`)
+    expect([billed.length, reports.join()]).toEqual([1, expect.stringMatching(/not converted: (update\(\)|a new handler) \(line 4\)$/)])
+  })
+
   it('add-mcp: leaves other calls alone', () => {
-    expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x'); program.tool('x', 'text'); expect(server.registerTool).toHaveBeenCalled()")).toEqual({ billed: [], reports: [] })
+    expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); hash.update({ ...data }); view.handler = run; s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x'); program.tool('x', 'text'); expect(server.registerTool).toHaveBeenCalled()")).toEqual({ billed: [], reports: [] })
   })
 
   it('add-rest: reports the right line in a file that starts with `#!`', () => {

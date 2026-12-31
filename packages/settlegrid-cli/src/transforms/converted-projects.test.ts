@@ -242,7 +242,8 @@ console.log((await client.listTools()).tools.map((tool) => tool.name).join())
 for (const { name } of (await client.listTools()).tools) {
   for (const key of ['good', undefined, 'wrong', 'no-credit']) {
     const _meta = key ? { 'settlegrid-api-key': key } : undefined
-    const result = await client.callTool({ name, arguments: { text: 'hi' }, _meta }).catch(() => ({ isError: true }))
+    const params = { _meta: { 'settlegrid-api-key': 'good-2' } } // what the caller enters for a tool is not a key
+    const result = await client.callTool({ name, arguments: { text: 'hi', params }, _meta }).catch(() => ({ isError: true }))
     console.log(result.isError ? 'refused' : result.content[0].text)
   }
 }
@@ -266,6 +267,7 @@ process.exit()
   it.each([
     ['the x-api-key header', () => ({ source: SERVER }), {}, ['metered call-tool 1']],
     ['the key in _meta, if the header has another', () => ({ source: SERVER }), { _meta: { 'settlegrid-api-key': 'good-2' } }, ['metered call-tool 1 to buyer-good-2 good-2']],
+    ['the header, if the arguments of a tool have a key in them', () => ({ source: `${TOOLS}export default app` }), { arguments: { text: 'hi', params: { _meta: { 'settlegrid-api-key': 'good-2' } } } }, ['metered echo 1']],
     ['the key of each call, if one runs another with a key of its own', () => ({ source: forward(keyOfItsOwn), others: { 'tools.ts': TOOLS } }), {}, ['metered echo 1 to buyer-good-2 good-2', 'metered call-tool 1']],
   ])('Server over HTTP: charges %s', async (_what, files, meta, charges) => {
     const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', ...files() }, `
@@ -294,7 +296,7 @@ const http = createServer((req, res) => transport.handleRequest(req, res)).liste
       source: `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 const app = new McpServer({ name: 'x', version: '1.0.0' })
-app.registerTool('echo', { inputSchema: { text: z.string() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }] }))
+app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }] }))
 class Tools {
   constructor(private server: McpServer) {}
   tool(name: string, handler: () => any) { this.server.tool(name, handler) }
@@ -314,7 +316,7 @@ export default app
   const TOOLS = `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 export const app = new McpServer({ name: 'x', version: '1.0.0' })
-app.registerTool('echo', { inputSchema: { text: z.string() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }], isError: text === 'fail' }))
+app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }], isError: text === 'fail' }))
 `
   const forward = (extra: string) => `import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { app } from './tools.js'

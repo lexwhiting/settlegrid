@@ -23,7 +23,7 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
   const running = ((globalThis as any)[Symbol.for("settlegrid.running:mcp-multi-handler")] ??= new CallStorage())
   return (async (...args: any[]) => {
     const extra = args[args.length - 1]
-    const metadata = extra?._meta ?? args[0]?.params?._meta
+    const metadata = extra?._meta
     const header = extra?.requestInfo?.headers['x-api-key']
     const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
     const outer = running.getStore()
@@ -37,10 +37,7 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
         // Don't charge for a failed call, or one the client gave up on.
         if (result?.isError || extra?.signal?.aborted) throw failed
         return result
-      }, options)({}, {
-        metadata,
-        headers: { 'x-api-key': header },
-      })
+      }, options)({}, { metadata, headers: { 'x-api-key': header } })
     } catch (error) {
       if (error === failed) return result
       throw error

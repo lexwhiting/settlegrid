@@ -9,10 +9,9 @@ import { buildSettlegridInitStatement, SETTLEGRID_MCP_IMPORT } from './shared.js
 type Argument = Parameters<JSCodeshift['callExpression']>[1][number]
 
 /** Build `billed(handler, { method })`. `method` is a name or an expression. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function buildBilledCall(j: JSCodeshift, handler: Argument, method: any, helper = 'billed') {
+export function buildBilledCall(j: JSCodeshift, handler: Argument, method: string | Argument, helper = 'billed') {
   const name = typeof method === 'string' ? j.literal(method) : method
-  return j.callExpression(j.identifier(helper), [handler, j.objectExpression([j.property('init', j.identifier('method'), name)])])
+  return j.callExpression(j.identifier(helper), [handler, j.objectExpression([j.property('init', j.identifier('method'), name as never)])])
 }
 
 /** Whether the file has a variable, function or parameter with this name. */
