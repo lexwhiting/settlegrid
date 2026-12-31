@@ -202,8 +202,7 @@ describe('the fraud check on the SDK path', () => {
   it('does not count unpaid calls through the proxy against the buyer', async () => {
     const [proxied, proxyKey] = [id(5), 'sg_live_key_for_the_proxied_tool']
     await pg.exec(`
-      INSERT INTO tools (id, developer_id, slug, name, proxy_endpoint, pricing_config)
-        VALUES ('${proxied}', '${DEV}', 'proxied', 'Proxied', 'https://tool.example', '{"defaultCostCents":60}');
+      INSERT INTO tools (id, developer_id, slug, name, proxy_endpoint, pricing_config) VALUES ('${proxied}', '${DEV}', 'proxied', 'Proxied', 'https://tool.example', '{"defaultCostCents":60}');
       INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${id(6)}', '${BUYER}', '${proxied}', '${proxyKey}');
     `)
     for (let i = 0; i < 110; i++) {
@@ -246,7 +245,7 @@ describe('the fraud check on the SDK path', () => {
   const theCall = { idempotencyKey: 'the-same-call-0001', costCents: 5000 }
   const runJob = () => detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
   const twoMinutesPass = () => pg.exec(`UPDATE invocations SET created_at = created_at - interval '2 minutes'`)
-  const openChecks = async () => (await pg.query(`SELECT count(*)::int AS n FROM invocations WHERE metadata -> 'settlegridFraudCheck' IS NOT NULL`)).rows
+  const openChecks = async () => (await pg.query<{ n: number }>(`SELECT count(*)::int AS n FROM invocations WHERE metadata -> 'settlegridFraudCheck' IS NOT NULL`)).rows
 
   /** The charge is stored, and the result of its check never is: as if the server stopped there. */
   async function chargeAndStop(extra = {}, stuckResults = 1) {
@@ -254,8 +253,7 @@ describe('the fraud check on the SDK path', () => {
     expect((await charge(extra)).status).toBe(200)
   }
   const refuseUpdates = (which = '') =>
-    pg.exec(`DROP FUNCTION IF EXISTS refuse CASCADE;
-      CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
+    pg.exec(`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
       CREATE TRIGGER refuse BEFORE UPDATE ON invocations FOR EACH ROW ${which} EXECUTE FUNCTION refuse();`)
   it.each([
     ['the server stops right after the charge', chargeAndStop],
@@ -312,17 +310,16 @@ describe('the fraud check on the SDK path', () => {
     await vi.waitFor(async () => expect(await openChecks()).toEqual([{ n: 0 }]), 10_000)
   }, 30_000)
 
-  it('gets to a later check in the next run if the oldest ones fail and take up the whole minute', async () => {
-    await add(3, { cost: 7, ago: '40 days', metadata: open })
+  it('gets to a later check in one of the next runs if older ones fail each time and take up the whole minute', async () => {
+    await add(5, { cost: 7, ago: '40 days', metadata: open })
     await add(1, { metadata: open })
-    await refuseUpdates(`WHEN (OLD.cost_cents = 7 AND NEW.metadata -> 'settlegridFraudCheck' IS NULL)`)
+    await refuseUpdates('WHEN (OLD.cost_cents = 7)') // nothing at all can be stored about these
     const now = performance.now.bind(performance)
     const failures = () => vi.mocked(logger.error).mock.calls.filter(([what]) => what === 'fraud.open_check_failed').length
     const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + 25_000 * failures())
-    for (const n of [4, 3]) {
-      await runJob()
-      expect(await openChecks()).toEqual([{ n }])
-    }
+    // A run gets to three of them.
+    for (let run = 0; run < 40 && (await openChecks())[0].n > 5; run++) await runJob()
+    expect(await openChecks()).toEqual([{ n: 5 }])
     clock.mockRestore()
     await pg.exec('DROP FUNCTION refuse CASCADE')
   })
@@ -383,10 +380,15 @@ describe('the fraud check on the SDK path', () => {
     }
   })
 
-  it('takes no notes about a call from its metadata', async () => {
-    const metadata = { mine: 1, settlegridFraudCheck: {}, settlegridRefusedUntil: Date.now() + 60_000 }
-    for (const costCents of [0, 5]) expect((await meterWithMetadata(post('meter-with-metadata', { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents, metadata }))).status).toBe(200)
-    expect((await pg.query('SELECT DISTINCT metadata FROM invocations')).rows).toEqual([{ metadata: { mine: 1 } }])
+  it('takes no notes about a call from its metadata, so its paid calls count in a late check', async () => {
+    const metadata = { mine: 1, proxyRegion: 'eu', proxy: true, settlegridFraudCheck: {}, settlegridRefusedUntil: Date.now() + 60_000 }
+    const send = async (costCents: number) => (await meterWithMetadata(post('meter-with-metadata', { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents, metadata }))).status
+    for (let i = 0; i < 45; i++) expect(await send(i ? 5 : 0)).toBe(200)
+    expect((await pg.query('SELECT DISTINCT metadata FROM invocations')).rows).toEqual([{ metadata: { mine: 1, proxyRegion: 'eu' } }])
+    await chargeAndStop({ costCents: 2000 })
+    await twoMinutesPass()
+    await runJob()
+    expect(await books()).toMatchObject({ calls: 46, flagged: 1 })
   })
 
   it('tells the caller again, when a charge is repeated, that the key checks are refused', async () => {
@@ -394,8 +396,7 @@ describe('the fraud check on the SDK path', () => {
     const answer = async () => (await charge(theCall)).json()
     const first = await answer()
     expect(first).toMatchObject({ isFlagged: true, rateLimited: true })
-    const [before, count] = [await books(), holder.entries.get(`fraud:rate:${BUYER}`)?.value]
-    expect(count).toBe(106)
+    const [before, count] = [await books(), 106]
     expect(await answer()).toEqual(first)
     expect([await books(), holder.entries.get(`fraud:rate:${BUYER}`)?.value]).toEqual([before, count])
     vi.setSystemTime(Date.now() + 61_000)

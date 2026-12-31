@@ -1,4 +1,4 @@
-import { and, asc, eq, notInArray, sql } from 'drizzle-orm'
+import { and, eq, notInArray, sql } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { finishAfterReply } from './after-reply'
 import { db } from './db'
@@ -50,8 +50,8 @@ const inTime = <T>(work: PromiseLike<T>, ms = STEP_MS) =>
 
 /**
  * For the scheduled job: does the checks that are still open, for up to a minute, and gives their number. A check stays open
- * until its result is stored. The call that has waited longest since it was made, or last tried, comes first. So one that
- * fails or gets no answer is tried again, but after those that were waiting, in the next run too.
+ * until its result is stored. They come in random order, so calls whose check keeps failing can't keep taking up the minute
+ * before the others, and nothing has to be stored about a try for that.
  */
 export async function doOpenFraudChecks(): Promise<number> {
   const stopAt = performance.now() + WORK_MS
@@ -62,7 +62,6 @@ export async function doOpenFraudChecks(): Promise<number> {
     for (const { createdAt, keyCreatedAt, keyLastUsedAt, ...call } of calls) {
       if (performance.now() > stopAt) return done
       try {
-        await inTime(noteTry(call.id))
         const past = { ...(await inTime(usageUpTo(call.id))), at: createdAt }
         const check = detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, past })
         await inTime(check.then((result) => closeFraudCheck(call, result)))
@@ -77,10 +76,6 @@ export async function doOpenFraudChecks(): Promise<number> {
   return done
 }
 
-const noteTry = (id: string) =>
-  db.update(invocations).set({ metadata: sql`jsonb_set(${invocations.metadata}, '{settlegridFraudCheck,triedAt}', to_jsonb(${Date.now()}::bigint))` }).where(and(eq(invocations.id, id), isOpen))
-const waitingSince = sql`coalesce(${invocations.metadata} -> 'settlegridFraudCheck' -> 'triedAt', to_jsonb(extract(epoch FROM ${invocations.createdAt}) * 1000))`
-
 /** Only calls that are two minutes old: the request that charged a newer one may still be at work on its check. */
 const openChecks = (failed: string[]) =>
   db
@@ -93,7 +88,7 @@ const openChecks = (failed: string[]) =>
     .innerJoin(tools, eq(tools.id, invocations.toolId))
     .innerJoin(apiKeys, eq(apiKeys.id, invocations.apiKeyId))
     .where(and(isOpen, sql`${invocations.createdAt} <= now() - interval '2 minutes'`, notInArray(invocations.id, failed)))
-    .orderBy(asc(waitingSince))
+    .orderBy(sql`random()`)
     .limit(BATCH)
 
 /**

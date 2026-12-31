@@ -34,8 +34,7 @@ export interface PastUsage {
   callsPerHour: number
   centsPerHour: number
   isDuplicate: boolean
-  /** Of the last 20 calls to the tool within 24 hours, the latest first */
-  amounts: number[]
+  amounts: number[] // of the last 20 calls to the tool within 24 hours, the latest first
 }
 
 /** Runs Redis commands. Together they get half a second: one that fails or is late gives null, and the counters in memory are used. */
@@ -99,10 +98,8 @@ export async function detectFraud(params: {
   keyCreatedAt?: Date
   keyLastUsedAt?: Date | null
   method?: string
-  /** The proxy keeps its own counters: its unpaid calls must not refuse the buyer's SDK calls. */
-  isProxy?: boolean
-  /** Checks a call as of then, and counts nothing. Its address isn't known any more. */
-  past?: PastUsage
+  isProxy?: boolean // The proxy keeps its own counters: its unpaid calls must not refuse the buyer's SDK calls.
+  past?: PastUsage // Checks a call as of then, and counts nothing. Its address isn't known any more.
 }): Promise<FraudResult> {
   const { consumerId, toolId, costCents, ip, keyId, keyCreatedAt, keyLastUsedAt, past } = params
   const now = past?.at.getTime() ?? Date.now()
@@ -324,18 +321,13 @@ export async function detectFraud(params: {
 export const REFUSED_SECONDS = 60
 const WARNED_SECONDS = 24 * 60 * 60
 
-/**
- * Refuse the buyer's key checks for the next minute. /sdk/meter calls this: it runs after
- * the tool has answered, so it charges the call that scored too high.
- */
+/** Refuses the buyer's key checks for the next minute. /sdk/meter calls this after it charged the call that scored too high. */
 export async function refuseKeyChecks(consumerId: string): Promise<void> {
   await getRedis().set(`fraud:refused:${consumerId}`, '1', { ex: REFUSED_SECONDS })
 }
 
-/**
- * Whether Redis or a stored call says so, since either may have missed it. Fails if the calls can't be read. A call is scored
- * within the minute that /sdk/meter can run, and the refusal lasts a minute from then: so only the last two minutes matter.
- */
+/** Whether Redis or a stored call says so, since either may have missed it. Fails if the calls can't be read. A call is scored
+ * within the minute that /sdk/meter can run, and the refusal lasts a minute from then: so only the last two minutes matter. */
 export async function areKeyChecksRefused(consumerId: string): Promise<boolean> {
   const refuses = sql`${invocations.createdAt} > now() - interval '2 minutes' AND ${invocations.metadata} -> 'settlegridRefusedUntil' > to_jsonb(${Date.now()}::bigint)`
   const [inRedis, calls] = await Promise.all([
