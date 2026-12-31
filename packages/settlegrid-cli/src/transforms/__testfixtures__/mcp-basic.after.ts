@@ -20,20 +20,19 @@ function billed<H extends (...args: any[]) => any>(handler: H, options: { method
   // Shared by all files, so that a call is charged once when its handler runs another billed one.
   const running = ((globalThis as any)[Symbol.for("settlegrid.running:mcp-basic")] ??= new CallStorage())
   return (async (...args: any[]) => {
-    const extra = args[args.length - 1]
-    const metadata = extra?._meta
-    const header = extra?.requestInfo?.headers['x-api-key']
+    const { _meta: metadata, requestInfo, signal } = args[args.length - 1] ?? {}
+    const header = requestInfo?.headers['x-api-key']
     const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
     const outer = running.getStore()
-    if (outer?.isRunning && outer.apiKey === (apiKey ?? outer.apiKey) && outer.request === (extra?.requestInfo ?? outer.request)) return handler(...args)
-    const call = { apiKey, request: extra?.requestInfo, isRunning: true }
+    if (signal && outer?.signal === signal && outer.isRunning && outer.apiKey === (apiKey ?? outer.apiKey)) return handler(...args)
+    const call = { apiKey, signal, isRunning: true }
     const failed = new Error('the tool reported an error')
     let result: any
     try {
       return await sg.wrap(async () => {
         result = await running.run(call, async () => handler(...args)).finally(() => { call.isRunning = false })
         // Don't charge for a failed call, or one the client gave up on.
-        if (result?.isError || extra?.signal?.aborted) throw failed
+        if (result?.isError || signal?.aborted) throw failed
         return result
       }, options)({}, { metadata, headers: { 'x-api-key': header } })
     } catch (error) {

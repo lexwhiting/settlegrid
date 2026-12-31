@@ -478,8 +478,7 @@ app.listen(3000)
 
   it('add-rest: converts a .ts file with a `<type>value` cast', () => {
     const before = "import express from 'express'\nconst port = <string>process.env.PORT\nconst app = express()\napp.get('/things', handler)\n"
-    const after = addRestTransform(before, { filename: 'app.ts', toolSlug: 'x' })
-    expect(after).toContain("app.get('/things', billed(handler, {")
+    expect(addRestTransform(before, { filename: 'app.ts', toolSlug: 'x' })).toContain("app.get('/things', billed(handler, {")
   })
 
   const MCP = "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'; import { CallToolRequestSchema as Call, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'; "
@@ -536,17 +535,16 @@ app.listen(3000)
     ["import { AsyncLocalStorage } from 'node:async_hooks'", 'a.ts', "import { AsyncLocalStorage as CallStorage } from 'node:async_hooks'"],
     ["const { AsyncLocalStorage } = require('node:async_hooks')", 'a.cjs', "const { AsyncLocalStorage: CallStorage } = require('node:async_hooks')"],
   ])('add-mcp: converts a file with its own %j', (line, filename, added) => {
-    const source = `${line}\nserver.setRequestHandler('tools/call', run)\n`
-    expect(addMcpTransform(source, { filename, toolSlug: 'x' })).toContain(added)
+    expect(addMcpTransform(`${line}\nserver.setRequestHandler('tools/call', run)\n`, { filename, toolSlug: 'x' })).toContain(added)
   })
 
   it('add-mcp: lists a method that is passed on', () => {
     expect(mcp('const add = server.registerTool.bind(server)\nserver.tool.call(server, x)').reports.join()).toContain('registerTool (line 3), tool (line 4)')
   })
 
-  it.each(['added.update(changes)', 'added.update({ ...changes })', 'added.update({ [key]: run })', 'added.handler = run', 'added.callback = run'])('add-mcp: lists a new handler for a tool that is billed: %s', (change) => {
+  it.each(['added.update(changes)', 'added.update({ ...changes })', 'added.update({ [key]: run })', 'added.handler = run', 'added.callback = run', "added['handler'] = run", "added['callback'] = run", 'added[key] = run', 'Object.assign(added, { handler: run })', "Reflect.set(added, 'handler', run)"])('add-mcp: lists a new handler for a tool that is billed: %s', (change) => {
     const { billed, reports } = mcp(`const added = new McpServer(info).registerTool('x', {}, run)\n${change}; added.update({ title: 'X' })`)
-    expect([billed.length, reports.join()]).toEqual([1, expect.stringMatching(/not converted: (update\(\)|a new handler) \(line 4\)$/)])
+    expect([billed.length, reports.join()]).toEqual([1, expect.stringMatching(/not converted: ((update|assign|set)\(\)|a new handler) \(line 4\)$/)])
   })
 
   it('add-mcp: leaves other calls alone', () => {

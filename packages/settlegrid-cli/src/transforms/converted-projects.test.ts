@@ -253,8 +253,7 @@ process.exit()
   it('Server: bills tools/call and leaves tools/list free', async () => {
     const failing = "const failed = await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })\nconsole.log(failed.isError, failed.content[0].text)\nprocess.exit()"
     const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: SERVER }, calls.replace('process.exit()', failing))
-    // A tool that reports an error is not charged
-    expect(output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true echo fail'])
+    expect(output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true echo fail']) // an error isn't charged
   }, 30_000)
 
   it('Server in a .cts file with type imports: stays CommonJS', async () => {
@@ -290,10 +289,7 @@ const http = createServer((req, res) => transport.handleRequest(req, res)).liste
   }, 30_000)
 
   it('McpServer: bills registerTool() and tool() callbacks under the name of the tool', async () => {
-    const output = await convertAndRun({
-      type: 'mcp-server',
-      file: 'server.ts',
-      source: `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+    const source = `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 const app = new McpServer({ name: 'x', version: '1.0.0' })
 app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }] }))
@@ -303,13 +299,10 @@ class Tools {
 }
 new Tools(app).tool('ping', async () => ({ content: [{ type: 'text', text: 'pong' }] }))
 export default app
-`,
-    }, calls)
-    expect(output).toEqual([
-      'echo,ping',
-      'metered echo 1', 'echo hi', 'refused', 'refused', 'refused',
-      'metered ping 1', 'pong', 'refused', 'refused', 'refused',
-    ])
+`
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source }, calls)
+    const refused = ['refused', 'refused', 'refused']
+    expect(output).toEqual(['echo,ping', 'metered echo 1', 'echo hi', ...refused, 'metered ping 1', 'pong', ...refused])
   }, 30_000)
 
   // The handler for all calls is in one file, and the tool it runs in another
@@ -334,6 +327,18 @@ export default app
     const failing = "console.log((await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })).isError)\nprocess.exit()"
     const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source: forward(extra), others: { 'tools.ts': TOOLS } }, calls.replace('process.exit()', failing))
     expect(output).toEqual(['echo', ...expected])
+  }, 30_000)
+
+  it('checks and bills a request by itself that starts while another one runs, also without a key', async () => {
+    const source = `${TOOLS.replace('=> ({', '=> (await (globalThis as any).meanwhile(text), {')}export default app`
+    const output = await convertAndRun({ type: 'mcp-server', file: 'server.ts', source }, calls.replace(/for \([^]*process/, `
+const call = (text, key) => client.callTool({ name: 'echo', arguments: { text }, _meta: key && { 'settlegrid-api-key': key } })
+  .then((result) => console.log(result.isError ? text + ' refused' : result.content[0].text))
+const queue = [() => call('second'), () => call('third', 'good')]
+globalThis.meanwhile = async (text) => { while (text === 'first' && queue.length) await queue.shift()() }
+await call('first', 'good')
+process`))
+    expect(output).toEqual(['echo', 'second refused', 'metered echo 1', 'echo third', 'metered echo 1', 'echo first'])
   }, 30_000)
 
   it('bills a tool that a handler in another file runs after its own call is done', async () => {

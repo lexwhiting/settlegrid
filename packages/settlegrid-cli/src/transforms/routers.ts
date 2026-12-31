@@ -71,7 +71,7 @@ function orType(status: RouterStatus, type: RouterStatus): RouterStatus {
 
 /** The name in `a.name` or `a['name']`, or of a property. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function keyName(node: any): string | undefined {
+export function keyName(node: any): string | undefined {
   const key = node.property ?? node.key
   if (key.type === 'StringLiteral') return key.value
   return node.computed ? undefined : key.name

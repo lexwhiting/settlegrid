@@ -1,6 +1,6 @@
 import type { ASTPath, CallExpression, JSCodeshift, MemberExpression } from 'jscodeshift'
 import { buildBilledCall, monetize, usesName } from './billing.js'
-import { findMethodCalls } from './routers.js'
+import { findMethodCalls, keyName } from './routers.js'
 import { looksLikeFunction } from './shared.js'
 import type { Codemod } from './runner.js'
 
@@ -8,20 +8,19 @@ import type { Codemod } from './runner.js'
  * The server passes a handler `(request, extra)`, and a tool's callback `(args, extra)` or, for a tool without
  * parameters, `(extra)`. The key comes from `extra` only: `args` is what the caller entered for the tool.
  */
-const HELPER_BODY = `    const extra = args[args.length - 1]
-    const metadata = extra?._meta
-    const header = extra?.requestInfo?.headers['x-api-key']
+const HELPER_BODY = `    const { _meta: metadata, requestInfo, signal } = args[args.length - 1] ?? {}
+    const header = requestInfo?.headers['x-api-key']
     const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
     const outer = running.getStore()
-    if (outer?.isRunning && outer.apiKey === (apiKey ?? outer.apiKey) && outer.request === (extra?.requestInfo ?? outer.request)) return handler(...args)
-    const call = { apiKey, request: extra?.requestInfo, isRunning: true }
+    if (signal && outer?.signal === signal && outer.isRunning && outer.apiKey === (apiKey ?? outer.apiKey)) return handler(...args)
+    const call = { apiKey, signal, isRunning: true }
     const failed = new Error('the tool reported an error')
     let result/*: any*/
     try {
       return await sg.wrap(async () => {
         result = await running.run(call, async () => handler(...args)).finally(() => { call.isRunning = false })
         // Don't charge for a failed call, or one the client gave up on.
-        if (result?.isError || extra?.signal?.aborted) throw failed
+        if (result?.isError || signal?.aborted) throw failed
         return result
       }, options)({}, { metadata, headers: { 'x-api-key': header } })
     } catch (error) {
@@ -31,8 +30,8 @@ const HELPER_BODY = `    const extra = args[args.length - 1]
 
 /**
  * A handler can run a tool that another file registers, and both are billed. So the helpers of all files share
- * the call that is running, and one that is run by it, with the same key or none, leaves the charge to it. A request
- * over HTTP is a call of its own: the server that takes it may have been started by a running handler.
+ * the call that is running. A tool that is run with the same request, and the same key or none, leaves the charge to it.
+ * The MCP SDK gives each request a `signal` of its own. So one that only starts while another runs is a call of its own.
  */
 const helperSetup = (toolSlug: string) => `  // Shared by all files, so that a call is charged once when its handler runs another billed one.
   const running = ((globalThis/*::  as any*/)[Symbol.for(${JSON.stringify(`settlegrid.running:${toolSlug}`)})] ??= new CallStorage())
@@ -111,6 +110,8 @@ export const addMcpTransform: Codemod = (source, ctx) =>
         // Added to `McpServer` tools or to another such handler, it can run those: that would charge a call twice.
         if (isCall && !hasTools && !hasCallHandler) name = 'call-tool'
         hasCallHandler ||= isCall
+      } else if (/^(assign|defineProperty|defineProperties|set)$/.test(method)) {
+        looksLikeTool = isTool(p, first as object) // `Object.assign(registered, { handler: run })`
       } else if (method === 'update') {
         // A registered tool gets a new handler, or changes that the file doesn't spell out.
         const changes = first?.type === 'ObjectExpression' ? (first.properties as Property[]) : [{}]
@@ -128,14 +129,13 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     })
     // `const add = server.registerTool.bind(server)`
     root.find(j.MemberExpression, { object: { type: 'MemberExpression' } }).forEach(({ node }) => {
-      const { property } = node.object as MemberExpression
-      const isPassedOn = /^(apply|bind|call)$/.test((node.property as { name?: string }).name ?? '')
-      if (isPassedOn && 'name' in property && /^(t|registerT)ool$/.test(String(property.name))) report(node, `${property.name}`)
+      const name = keyName(node.object) ?? ''
+      if (/^(apply|bind|call)$/.test(keyName(node) ?? '') && /^(t|registerT)ool$/.test(name)) report(node, name)
     })
     // `registered.handler = run`, or `callback` before version 1.24 of the MCP SDK
     root.find(j.AssignmentExpression, { left: { type: 'MemberExpression' } }).forEach((p) => {
-      const { object, property } = p.node.left as MemberExpression
-      if (/^(callback|handler)$/.test((property as { name?: string }).name ?? '') && isTool(p, object as object)) report(p.node, 'a new handler')
+      const isTheHandler = /^(callback|handler)$/.test(keyName(p.node.left) ?? 'handler') // `registered[key] = run` can be
+      if (isTheHandler && isTool(p, (p.node.left as MemberExpression).object as object)) report(p.node, 'a new handler')
     })
 
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
