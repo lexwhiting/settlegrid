@@ -10,6 +10,7 @@ import { safeRelativePath } from '@/lib/safe-redirect'
 import { isSystemPrincipal } from '@/lib/system-principal'
 import { ensureDeveloperSlug } from '@/lib/developer-slug'
 import { getAdminEmails } from '@/lib/admin-emails'
+import { needsSecondStep, secondStepUrl } from '@/lib/auth/second-step'
 
 const INVITE_BONUS_OPS = 5000
 
@@ -257,6 +258,12 @@ export async function GET(request: NextRequest) {
     } catch (dbErr) {
       logger.error('auth.consumer_record_failed', { email, userId: user.id }, dbErr as Error)
       // Don't block login
+    }
+
+    // An account with two-factor authentication gives its code first, then goes
+    // on to `next`.
+    if (await needsSecondStep(supabase, user)) {
+      response.headers.set('Location', `${origin}${secondStepUrl(next)}`)
     }
 
     return response

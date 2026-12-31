@@ -1660,19 +1660,20 @@ export default function SettingsPage() {
                   )}
 
                   {mfaQrCode && !mfaEnrolled && (
-                    <div className="space-y-4 p-4 border border-gray-200 dark:border-[#2A2D3E] rounded-lg bg-gray-50 dark:bg-[#1A1F3A]/50">
+                    // ph-no-capture keeps the picture and the secret out of analytics
+                    <div className="ph-no-capture space-y-4 p-4 border border-gray-200 dark:border-[#2A2D3E] rounded-lg bg-gray-50 dark:bg-[#1A1F3A]/50">
                       <p className="text-sm text-gray-700 dark:text-gray-300">
                         Scan this QR code with your authenticator app (e.g. Google Authenticator, Authy):
                       </p>
                       <div className="flex justify-center">
-                        {/* QR code rendered as a URI the user can scan. We use an img tag with a QR API. */}
+                        {/* The picture comes from Supabase as a data: URL. White edge so it scans in dark mode. */}
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img
-                          src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(mfaQrCode)}`}
+                          src={mfaQrCode}
                           alt="TOTP QR Code"
                           width={200}
                           height={200}
-                          className="rounded-md"
+                          className="rounded-md bg-white p-2"
                         />
                       </div>
                       <div>

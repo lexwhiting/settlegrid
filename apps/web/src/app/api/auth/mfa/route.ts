@@ -92,7 +92,8 @@ export async function POST(request: NextRequest) {
 
     return successResponse({
       factorId: data.id,
-      qrCode: data.totp.uri,
+      // An SVG image as a data: URL, drawn by Supabase
+      qrCode: data.totp.qr_code,
       secret: data.totp.secret,
     })
   } catch (error) {
@@ -135,7 +136,10 @@ export async function PUT(request: NextRequest) {
     }
 
     const body = await parseBody(request, verifySchema)
-    const supabase = createSupabaseFromRequest(request)
+    // Giving the code replaces the session. The browser needs the new one, or it
+    // would be asked for a code again right after switching two-factor on.
+    const sessionCookies = NextResponse.next().cookies
+    const supabase = createSupabaseFromRequest(request, sessionCookies)
 
     // Create a challenge for the factor
     const { data: challengeData, error: challengeError } = await supabase.auth.mfa.challenge({
@@ -167,11 +171,13 @@ export async function PUT(request: NextRequest) {
       userAgent: request.headers.get('user-agent') ?? undefined,
     }).catch(() => {/* fire-and-forget */})
 
-    return successResponse({
+    const response = successResponse({
       verified: true,
       factorId: body.factorId,
       session: (verifyData as Record<string, unknown>).session ?? null,
     })
+    sessionCookies.getAll().forEach((cookie) => response.cookies.set(cookie))
+    return response
   } catch (error) {
     return internalErrorResponse(error)
   }
@@ -242,8 +248,10 @@ export async function DELETE(request: NextRequest) {
 
 // ── Supabase client helper ───────────────────────────────────────────────────
 
-function createSupabaseFromRequest(request: NextRequest) {
-  const response = NextResponse.next()
+function createSupabaseFromRequest(
+  request: NextRequest,
+  cookiesOut: NextResponse['cookies'] = NextResponse.next().cookies,
+) {
   return createServerClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
@@ -254,7 +262,7 @@ function createSupabaseFromRequest(request: NextRequest) {
         },
         setAll(cookiesToSet: Array<{ name: string; value: string; options?: Record<string, unknown> }>) {
           cookiesToSet.forEach(({ name, value, options }) => {
-            try { response.cookies.set(name, value, options) } catch { /* ignore */ }
+            try { cookiesOut.set(name, value, options) } catch { /* ignore */ }
           })
         },
       },

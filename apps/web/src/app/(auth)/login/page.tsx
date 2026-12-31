@@ -6,6 +6,7 @@ import Link from 'next/link'
 import { createClient } from '@/lib/supabase/client'
 import { SettleGridLogo } from '@/components/ui/logo'
 import { safeRelativePath } from '@/lib/safe-redirect'
+import { needsSecondStep, secondStepUrl } from '@/lib/auth/second-step'
 
 function LoginForm() {
   const router = useRouter()
@@ -31,7 +32,7 @@ function LoginForm() {
     setLoading(true)
 
     const supabase = createClient()
-    const { error: signInError } = await supabase.auth.signInWithPassword({
+    const { data, error: signInError } = await supabase.auth.signInWithPassword({
       email,
       password,
     })
@@ -42,13 +43,21 @@ function LoginForm() {
       return
     }
 
+    // Validate the user-controlled `redirect` to a same-origin path — an
+    // unvalidated `?redirect=https://evil.com` would phish after sign-in (G2-3).
+    const redirect = safeRelativePath(searchParams.get('redirect'))
+
+    // An account with two-factor authentication gives its code on the next page,
+    // which then records the sign-in and goes on to `redirect`.
+    if (await needsSecondStep(supabase, data.user)) {
+      router.push(secondStepUrl(redirect))
+      return
+    }
+
     // Password sign-ins don't pass through auth/callback, so record the
     // auth.login audit entry here. Best effort: never block the sign-in.
     await fetch('/api/auth/developer/login-event', { method: 'POST' }).catch(() => {})
 
-    // Validate the user-controlled `redirect` to a same-origin path — an
-    // unvalidated `?redirect=https://evil.com` would phish after sign-in (G2-3).
-    const redirect = safeRelativePath(searchParams.get('redirect'))
     router.push(redirect)
     router.refresh()
   }
