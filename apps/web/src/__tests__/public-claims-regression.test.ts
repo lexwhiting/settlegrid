@@ -7,6 +7,7 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { SWITCHES } from '@/lib/feature-switches'
 
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..')
 
@@ -152,5 +153,25 @@ describe('status page', () => {
     expect(repoFile('apps/web/src/app/status/page.tsx')).toContain(
       "export const dynamic = 'force-dynamic'",
     )
+  })
+})
+
+// ─── Behaviour that is switched off (lib/feature-switches.ts) ───────────────
+
+describe('rerouting, credit offers and pack discounts', () => {
+  it('stay off without a reviewed change to this test', () => {
+    expect(SWITCHES).toEqual({ academicCredit: false, referralCredit: false, reroute: false })
+  })
+
+  it.each([
+    ['components/marketing/distribution.tsx', /routes their traffic|failover/i],
+    ['components/marketing/platform/platform-channels.tsx', /routes their traffic|failover/i],
+    ['components/marketing/footer.tsx', /academic/i],
+    ['app/learn/glossary/page.tsx', /manages failover/i],
+    ['app/pricing/page.tsx', /tool failover|bulk discount/i],
+    ['app/(dashboard)/consumer/page.tsx', /in bulk at a discount/i],
+    ['app/(dashboard)/consumer/credits/page.tsx', /in bulk at a discount/i],
+  ])('are not offered in %s', (file, claim) => {
+    expect(repoFile(`apps/web/src/${file}`)).not.toMatch(claim)
   })
 })

@@ -19,6 +19,7 @@ import { requireConsumer } from '@/lib/middleware/auth'
 import { createRateLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { sendEmail } from '@/lib/email'
 import { logger } from '@/lib/logger'
+import { SWITCHES } from '@/lib/feature-switches'
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -58,11 +59,7 @@ const ACADEMIC_SUFFIXES = [
  * both x@myuni-hack.com (substring) and x@uni-hack.attacker.com (a non-SLD
  * label). Plain TS, no PSL dependency.
  *
- * ACCEPTED RESIDUAL (founder-decided; fast-follow = a curated allowlist): this
- * admits ANY `uni-*`/`univ-*` SLD in ANY TLD (uni-grant.com, univ-x.io), not
- * only academic ccTLDs. An attacker can register a ~$10 uni-* domain, confirm a
- * mailbox on it, and claim $500 — the "honest MINIMUM" reduces free-unauth abuse
- * to authed+audit-trailed per grant; it does not eliminate domain-purchase Sybil.
+ * The match is on the label, not on a list of institutions.
  */
 const ACADEMIC_SLD_PREFIXES = ['uni-', 'univ-'] as const
 
@@ -176,6 +173,11 @@ export async function POST(request: NextRequest) {
         { error: 'Too many requests. Please try again tomorrow.' },
         { status: 429 }
       )
+    }
+
+    if (!SWITCHES.academicCredit) {
+      const error = 'The academic program is not open for new applications. Credit you already have stays in your account.'
+      return NextResponse.json({ error, code: 'OFFER_CLOSED' }, { status: 403 })
     }
 
     // Require an authenticated + email-VERIFIED consumer session. Eligibility

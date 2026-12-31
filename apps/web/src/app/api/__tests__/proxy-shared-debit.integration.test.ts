@@ -29,6 +29,7 @@ vi.mock('@/lib/redis', () => ({
   }),
   tryRedis: async (fn: () => Promise<unknown>) => fn().catch(() => null),
 }))
+vi.mock('@/lib/feature-switches', () => ({ SWITCHES: { academicCredit: true, referralCredit: true, reroute: true } })) // off for now
 vi.mock('@/lib/crypto', () => ({ apiKeyHashCandidates: (key: string) => [key] }))
 vi.mock('@/lib/fraud', () => ({
   isIpBlocked: async () => false,
@@ -81,7 +82,7 @@ beforeAll(async () => {
       total_invocations integer NOT NULL DEFAULT 0, total_revenue_cents integer NOT NULL DEFAULT 0,
       updated_at timestamptz
     );
-    CREATE TABLE consumers (id uuid PRIMARY KEY, global_balance_cents integer NOT NULL DEFAULT 0);
+    CREATE TABLE consumers (id uuid PRIMARY KEY, global_balance_cents integer NOT NULL DEFAULT 0, academic_granted_at timestamptz);
     CREATE TABLE consumer_tool_balances (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid NOT NULL, tool_id uuid NOT NULL,
       balance_cents integer NOT NULL DEFAULT 0, current_period_spend_cents integer NOT NULL DEFAULT 0,

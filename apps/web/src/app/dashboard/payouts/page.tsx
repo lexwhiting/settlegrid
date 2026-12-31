@@ -26,6 +26,7 @@ import { developers, payouts as payoutsTable } from '@/lib/db/schema'
 import { requireDeveloper } from '@/lib/middleware/auth'
 import { getStripeClient } from '@/lib/rails'
 import { logger } from '@/lib/logger'
+import { heldEarningsCents } from '@/lib/held-earnings'
 import ScheduleForm from './schedule-form'
 import TriggerPayoutButton from './trigger-button'
 import { SCHEDULE_TTL_MS, nextPayoutDates } from './_lib'
@@ -254,6 +255,8 @@ export default async function PayoutsPage() {
         refreshed: false,
       }
 
+  const heldCents = await heldEarningsCents(auth.id)
+
   const recentPayouts = (await db
     .select({
       id: payoutsTable.id,
@@ -376,6 +379,12 @@ export default async function PayoutsPage() {
               initialWeekday={initialWeekday}
               initialMonthDay={dev.payoutScheduleMonthDay ?? null}
             />
+            {heldCents > 0 && (
+              <p className="text-sm text-gray-700 dark:text-gray-300">
+                <strong>${(heldCents / 100).toFixed(2)}</strong> of your earnings was paid from granted credit and waits
+                for a review by SettleGrid. Once released, it is added to your balance.
+              </p>
+            )}
             {/* Manual trigger — only when Connect is active and balance
                 meets the threshold. Server-side eligibility checks
                 are still authoritative; we hide the button when we

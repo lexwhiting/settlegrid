@@ -11,6 +11,7 @@ import { isSuppressed, listUnsubscribeHeaders } from '@/lib/email-suppression'
 import { hasFeature } from '@/lib/tier-config'
 import { getRedis } from '@/lib/redis'
 import { getAdminAlertEmail } from '@/lib/admin-emails'
+import { listHeldEarnings } from '@/lib/held-earnings'
 
 export const maxDuration = 120
 
@@ -28,6 +29,8 @@ interface WeeklyReportData {
   // Seed/demo traffic (consumers without supabase_user_id)
   seedInvocationsThisWeek: number
   seedRevenueCentsThisWeek: number
+  /** Earnings an admin has to release or keep: /dashboard/admin/held-earnings. */
+  heldEarningsCents: number
   // Real traffic (consumers with supabase_user_id = authenticated users)
   realInvocationsThisWeek: number
   realRevenueCentsThisWeek: number
@@ -103,6 +106,7 @@ ${dividerLine()}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
 ${dataRow('Invocations', report.realInvocationsThisWeek.toLocaleString())}
 ${dataRow('Revenue', formatCents(report.realRevenueCentsThisWeek), true)}
+${dataRow('Earnings waiting for your review', formatCents(report.heldEarningsCents))}
 </table>
 
 <h3 class="sg-heading" style="color:#9ca3af;margin:16px 0 12px;font-size:14px">Seed / Demo Traffic</h3>
@@ -638,6 +642,8 @@ export async function GET(request: NextRequest) {
       .orderBy(desc(sql`avg((${tools.pricingConfig}->>'defaultCostCents')::numeric)`))
       .limit(20)
 
+    const heldEarningsCents = (await listHeldEarnings()).reduce((sum, row) => sum + row.cents, 0)
+
     const report: WeeklyReportData = {
       periodStart,
       periodEnd,
@@ -647,6 +653,7 @@ export async function GET(request: NextRequest) {
       totalRevenueCentsThisWeek,
       seedInvocationsThisWeek,
       seedRevenueCentsThisWeek,
+      heldEarningsCents,
       realInvocationsThisWeek,
       realRevenueCentsThisWeek,
       top5Tools,

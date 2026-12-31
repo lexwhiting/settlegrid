@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server'
-import { eq, and, or, lt, inArray, sql } from 'drizzle-orm'
+import { eq, and, not, or, lt, inArray, sql } from 'drizzle-orm'
 import { db } from '@/lib/db'
 import {
   developers,
@@ -15,6 +15,7 @@ import {
 import { successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
 import { logger } from '@/lib/logger'
 import { verifyCronAuth } from '@/lib/cron-auth'
+import { isHeld } from '@/lib/held-earnings'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { processDataDeletion } from '@/lib/settlement/compliance'
 import {
@@ -88,7 +89,7 @@ export async function GET(request: NextRequest) {
         cutoff.setDate(cutoff.getDate() - logDays)
         const cutoffIso = cutoff.toISOString()
 
-        // Get tool IDs for this developer
+        // Get tool IDs for this developer. Calls whose earnings wait for review are kept.
         const devTools = await db
           .select({ id: tools.id })
           .from(tools)
@@ -105,7 +106,8 @@ export async function GET(request: NextRequest) {
               .where(
                 and(
                   inArray(invocations.toolId, toolIds),
-                  lt(invocations.createdAt, sql`${cutoffIso}::timestamptz`)
+                  lt(invocations.createdAt, sql`${cutoffIso}::timestamptz`),
+                  not(isHeld())
                 )
               )
               .limit(BATCH_SIZE)

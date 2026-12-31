@@ -172,7 +172,7 @@ function creditPurchaseEvent(id: string): FakeStripeEvent {
 }
 
 // A completed credit-PACK checkout session (global balance credit path).
-// pack_100 → priceCents 9500 / creditCents 10000.
+// pack_100 → earlierPriceCents 9500 / creditCents 10000.
 function creditPackEvent(id: string): FakeStripeEvent {
   return {
     id,
@@ -311,6 +311,24 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
       expect(res.status).toBe(200)
       expect(mockDb.delete).not.toHaveBeenCalled()
       expect(creditWriteCount('globalBalanceCents')).toBe(1)
+    })
+
+    // The earlier price is still on checkouts opened before the packs went to face value.
+    it.each([
+      ['pack_100', 10000, 9500],
+      ['pack_500', 50000, 45000],
+      ['pack_1000', 100000, 85000],
+    ])('%s is credited at its price and its earlier price, and at no other', async (packId, price, earlier) => {
+      for (const [paid, credits] of [[price, 1], [earlier, 1], [earlier - 1, 0], [price - 1, 0]]) {
+        mockDb.set.mockClear()
+        const event = creditPackEvent(`evt_${packId}_${paid}`)
+        Object.assign(event.data.object, { amount_total: paid })
+        Object.assign(event.data.object.metadata as object, { packId, creditAmountCents: String(price) })
+        mockEvent(event)
+        mockDb.returning.mockResolvedValueOnce([{ eventId: event.id }]) // not duplicate
+        expect((await webhookPOST(makeRequest('{}'))).status).toBe(200)
+        expect(creditWriteCount('globalBalanceCents')).toBe(credits)
+      }
     })
   })
 

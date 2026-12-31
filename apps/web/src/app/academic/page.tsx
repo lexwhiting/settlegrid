@@ -3,12 +3,19 @@ import Link from 'next/link'
 import { Navbar } from '@/components/marketing/navbar'
 import { Footer } from '@/components/marketing/footer'
 import { createServerSupabaseClient } from '@/lib/supabase/server'
+import { SWITCHES } from '@/lib/feature-switches'
 import { AcademicSignupForm } from './academic-signup-form'
 
 // Reads the session (cookies) to gate the claim form → dynamic render.
 export const dynamic = 'force-dynamic'
 
-export const metadata: Metadata = {
+const CLOSED: Metadata = {
+  title: 'Academic Program | SettleGrid',
+  description: 'The SettleGrid academic program is not open for new applications.',
+  alternates: { canonical: 'https://settlegrid.ai/academic' },
+}
+
+const OPEN: Metadata = {
   title: 'Academic Program | SettleGrid — Free AI Tools for Researchers & Students',
   description:
     'Free access to SettleGrid for academic researchers and students. $500 in credits, Scale-tier features, and 500K operations per month with .edu email verification.',
@@ -34,6 +41,8 @@ export const metadata: Metadata = {
     description: 'Free access to the SettleGrid marketplace of AI tools for academic researchers and students.',
   },
 }
+
+export const metadata: Metadata = SWITCHES.academicCredit ? OPEN : CLOSED
 
 const BENEFITS = [
   {
@@ -92,7 +101,26 @@ const BENEFITS = [
   },
 ]
 
+function ClosedPage() {
+  return (
+    <>
+      <Navbar />
+      <main className="min-h-screen bg-white dark:bg-[#0C0E14]">
+        <section className="mx-auto max-w-2xl px-6 pt-32 pb-20 text-center">
+          <h1 className="text-4xl font-bold tracking-tight text-indigo dark:text-gray-100">Academic Program</h1>
+          <p className="mt-6 text-lg text-gray-600 dark:text-gray-400">
+            The program is not open for new applications. Credit already added to an account stays there and does not expire.
+          </p>
+        </section>
+      </main>
+      <Footer />
+    </>
+  )
+}
+
 export default async function AcademicPage() {
+  if (!SWITCHES.academicCredit) return <ClosedPage />
+
   // G3-1: the claim endpoint now requires an authenticated + email-verified
   // session, so the public unauthenticated funnel would 401 on every submit.
   // Gate the form behind sign-in — signed-out visitors get a "sign in to

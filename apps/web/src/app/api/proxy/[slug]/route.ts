@@ -20,6 +20,8 @@ import {
   addFailoverHeaders,
   logFailoverEvent,
 } from '@/lib/failover'
+import { HELD_MARK } from '@/lib/held-earnings'
+import { SWITCHES } from '@/lib/feature-switches'
 import { safeFetch, assertSafeUrlSync, SsrfBlockedError } from '@/lib/safe-egress'
 import { isMppRequest, validateMppPayment, generateMpp402Response } from '@/lib/mpp'
 import { isX402Request, validateX402Payment, generateX402_402Response } from '@/lib/x402-proxy'
@@ -359,13 +361,14 @@ const LIMIT_REACHED = 'Spending budget exceeded for this billing period.'
  * tool, or else whole from general credit, and never past the buyer's limit for the
  * tool. Both are checked as the money moves, so overlapping calls can leave nothing
  * to take. `cents` is what was really taken; callers credit the developer with that,
- * never with the price.
+ * never with the price. With `isHeld` the buyer was granted credit: callers mark the call
+ * record instead of crediting the developer (see held-earnings.ts).
  */
 async function collectFromBuyer(params: {
   consumerId: string
   toolId: string
   costCents: number
-}): Promise<{ cents: number; from: 'per_tool' | 'global' | 'none'; limitReached?: boolean }> {
+}): Promise<{ cents: number; from: 'per_tool' | 'global' | 'none'; limitReached?: boolean; isHeld?: boolean }> {
   const { consumerId, toolId, costCents } = params
   const held = heldForTool(consumerId, toolId)
 
@@ -393,11 +396,11 @@ async function collectFromBuyer(params: {
       .update(consumers)
       .set({ globalBalanceCents: sql`${consumers.globalBalanceCents} - ${costCents}` })
       .where(and(eq(consumers.id, consumerId), sql`${consumers.globalBalanceCents} >= ${costCents}`))
-      .returning({ globalBalanceCents: consumers.globalBalanceCents })
+      .returning({ grantedAt: consumers.academicGrantedAt })
     if (!globalDebit) return { cents: 0, from: 'none' }
 
     if (row) await tx.update(consumerToolBalances).set(countInPeriod(costCents)).where(held)
-    return { cents: costCents, from: 'global' }
+    return { cents: costCents, from: 'global', isHeld: !!globalDebit.grantedAt }
   })
 }
 
@@ -406,7 +409,11 @@ async function collectFromBuyer(params: {
  * the reply is sent, which drops writes still in flight. A failure is logged and
  * never costs the buyer the reply.
  */
-async function storeBeforeReply(write: PromiseLike<unknown>, context: { slug: string; requestId: string; what: string }) {
+async function storeBeforeReply(
+  write: PromiseLike<unknown>,
+  /** `heldCents`: earnings whose only record is this write. */
+  context: { slug: string; requestId: string; what: string; heldCents?: number },
+) {
   try {
     await write
   } catch (err) {
@@ -894,6 +901,7 @@ async function handleProxy(
       if (cached) {
         // Cache HIT — still meter the invocation
         const latencyMs = Date.now() - startTime
+        let paid: Awaited<ReturnType<typeof collectFromBuyer>> | null = null
 
         if (!auth.isTestKey && costCents > 0) {
           const collected = await collectFromBuyer({ consumerId: auth.consumerId, toolId: auth.toolId, costCents })
@@ -910,6 +918,7 @@ async function handleProxy(
               { requiredCents: costCents }
             )
           }
+          paid = collected
 
           // Awaited — see proxy.billing_update_error rationale above.
           try {
@@ -919,7 +928,7 @@ async function handleProxy(
                 totalRevenueCents: sql`${tools.totalRevenueCents} + ${costCents}`,
                 updatedAt: new Date(),
               }).where(eq(tools.id, auth.toolId)),
-              db.update(developers).set({
+              !collected.isHeld && db.update(developers).set({
                 balanceCents: sql`${developers.balanceCents} + ${costCents}`,
                 updatedAt: new Date(),
               }).where(eq(developers.id, auth.tool.developerId)),
@@ -941,9 +950,15 @@ async function handleProxy(
             status: 'success',
             isTest: auth.isTestKey,
             isFlagged: fraudResult.flagged,
-            metadata: { proxy: true, cached: true, toolSlug: slug },
+            metadata: {
+              proxy: true,
+              cached: true,
+              toolSlug: slug,
+              ...(paid ? { collectedFrom: paid.from } : {}),
+              ...(paid?.isHeld ? HELD_MARK : {}),
+            },
           }),
-          { slug, requestId, what: 'cached call record' },
+          { slug, requestId, what: 'cached call record', ...(paid?.isHeld ? { heldCents: paid.cents } : {}) },
         )
 
         const cacheHeaders = new Headers()
@@ -1024,7 +1039,7 @@ async function handleProxy(
       )
 
       // ── SLA Failover on upstream error ──────────────────────────────
-      if (shouldAttemptFailover(0, isAbort)) {
+      if (SWITCHES.reroute && shouldAttemptFailover(0, isAbort)) {
         const pricingConfig = auth.tool.pricingConfig as Record<string, unknown> | null
         const toolCategory = typeof pricingConfig?.category === 'string'
           ? pricingConfig.category
@@ -1086,7 +1101,7 @@ async function handleProxy(
     const upstreamOk = upstreamStatus >= 200 && upstreamStatus < 300
 
     // ── SLA Failover on 5xx response ──────────────────────────────────
-    if (!upstreamOk && shouldAttemptFailover(upstreamStatus, false)) {
+    if (SWITCHES.reroute && !upstreamOk && shouldAttemptFailover(upstreamStatus, false)) {
       const effectiveCategory = await getToolCategory(auth.toolId)
       if (effectiveCategory) {
         const canAfford = auth.isTestKey || costCents <= 0 || await consumerCanAffordFailover(auth.consumerId, costCents)
@@ -1131,11 +1146,13 @@ async function handleProxy(
     // on `actualCost > 0` regardless of whether the money actually moved.
     let collectedCents = 0
     let collectedFrom: 'per_tool' | 'global' | 'none' = 'none'
+    let isHeld = false
 
     if (actualCost > 0) {
       const collected = await collectFromBuyer({ consumerId: auth.consumerId, toolId: auth.toolId, costCents: actualCost })
       collectedCents = collected.cents
       collectedFrom = collected.from
+      isHeld = !!collected.isHeld
 
       if (collectedCents === 0) {
         // Nothing was taken — a concurrent invocation used the consumer's
@@ -1170,7 +1187,7 @@ async function handleProxy(
                 updatedAt: new Date(),
               })
               .where(eq(tools.id, auth.toolId)),
-            db
+            !isHeld && db
               .update(developers)
               .set({
                 balanceCents: sql`${developers.balanceCents} + ${collectedCents}`,
@@ -1230,11 +1247,12 @@ async function handleProxy(
             intendedCostCents: actualCost,
             collectedCostCents: collectedCents,
             collectedFrom,
+            ...(isHeld ? HELD_MARK : {}),
             ...(auth.isTestKey ? { isTest: true } : {}),
             ...(fraudResult.flagged ? { fraudRiskScore: fraudResult.riskScore, fraudSignals: fraudResult.signals } : {}),
           },
         }),
-      { slug, requestId, what: 'call record' },
+      { slug, requestId, what: 'call record', ...(isHeld ? { heldCents: collectedCents } : {}) },
     )
 
     // Log the proxy call
@@ -2925,9 +2943,9 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
     const actualCost = !isTestKey ? costCents : 0
 
     // Bill at original tool's rate, and credit only what was collected.
-    const { cents: collectedCents, from: collectedFrom, limitReached } = actualCost > 0
+    const { cents: collectedCents, from: collectedFrom, limitReached, isHeld } = actualCost > 0
       ? await collectFromBuyer({ consumerId, toolId, costCents: actualCost })
-      : { cents: 0, from: 'none' as const, limitReached: false }
+      : { cents: 0, from: 'none' as const, limitReached: false, isHeld: false }
 
     if (collectedCents > 0) {
       // Credit the original developer
@@ -2939,7 +2957,7 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
             totalRevenueCents: sql`${tools.totalRevenueCents} + ${collectedCents}`,
             updatedAt: new Date(),
           }).where(eq(tools.id, toolId)),
-          db.update(developers).set({
+          !isHeld && db.update(developers).set({
             balanceCents: sql`${developers.balanceCents} + ${collectedCents}`,
             updatedAt: new Date(),
           }).where(eq(developers.id, developerId)),
@@ -2990,9 +3008,10 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
           intendedCostCents: actualCost,
           collectedCostCents: collectedCents,
           collectedFrom,
+          ...(isHeld ? HELD_MARK : {}),
         },
       }),
-      { slug, requestId, what: 'failover call record' },
+      { slug, requestId, what: 'failover call record', ...(isHeld ? { heldCents: collectedCents } : {}) },
     )
 
     // Log the failover event

@@ -205,16 +205,17 @@ export async function POST(request: NextRequest) {
 
           // Server-side validation: verify the actual amount paid matches expected pack price.
           // This prevents manipulation of the checkout session metadata.
-          const PACK_PRICES: Record<string, { priceCents: number; creditCents: number }> = {
-            pack_100: { priceCents: 9500, creditCents: 10000 },
-            pack_500: { priceCents: 45000, creditCents: 50000 },
-            pack_1000: { priceCents: 85000, creditCents: 100000 },
+          // A checkout opened before the packs went to face value still has the earlier price.
+          const PACK_PRICES: Record<string, { priceCents: number; earlierPriceCents: number; creditCents: number }> = {
+            pack_100: { priceCents: 10000, earlierPriceCents: 9500, creditCents: 10000 },
+            pack_500: { priceCents: 50000, earlierPriceCents: 45000, creditCents: 50000 },
+            pack_1000: { priceCents: 100000, earlierPriceCents: 85000, creditCents: 100000 },
           }
 
           const expectedPack = packId ? PACK_PRICES[packId] : null
           const amountPaid = session.amount_total ?? 0
 
-          if (expectedPack && amountPaid !== expectedPack.priceCents) {
+          if (expectedPack && amountPaid !== expectedPack.priceCents && amountPaid !== expectedPack.earlierPriceCents) {
             logger.error('stripe.webhook.credit_pack_amount_mismatch', {
               sessionId: session.id,
               packId,
