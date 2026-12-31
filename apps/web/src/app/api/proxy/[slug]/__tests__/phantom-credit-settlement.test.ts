@@ -34,6 +34,7 @@ import type { NextRequest } from 'next/server'
 const PAYER = '0x' + '2'.repeat(40)
 const RECIPIENT = '0x' + '1'.repeat(40)
 
+const acp = vi.hoisted(() => ({ on: false }))
 const H = vi.hoisted(() => {
   // lookupToolBySlug: db.select().from().innerJoin().where().limit() → [toolRow]
   const selectLimit = vi.fn()
@@ -126,6 +127,11 @@ const H = vi.hoisted(() => {
 })
 
 vi.mock('@/lib/db', () => ({ db: H.db }))
+// The real switches, except in the one test where ACP is on.
+vi.mock('@/lib/env', async (original) => {
+  const env = await original<typeof import('@/lib/env')>()
+  return { ...env, isAcpSettlementEnabled: () => acp.on || env.isAcpSettlementEnabled() }
+})
 vi.mock('@/lib/redis', () => ({
   getRedis: () => ({ get: vi.fn(), set: vi.fn(), del: vi.fn() }),
   tryRedis: async () => null,
@@ -315,6 +321,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  acp.on = false
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
 })
@@ -353,7 +360,7 @@ describe('phantom-credit dark-gate — 8 no-money rails refuse-503 with routing 
 describe('phantom-credit dark-gate — positive guards (no regression on real-money / always-503 rails)', () => {
   it('ACP (real Stripe money) still forwards + credits once it is switched on', async () => {
     vi.stubEnv('ACP_STRIPE_KEY', 'sk_test_acp') // isAcpEnabled routing gate
-    vi.stubEnv('ACP_SETTLEMENT_ENABLED', 'true')
+    acp.on = true
     H.acpReq.mockReturnValue(true)
     H.acpValidate.mockResolvedValue({
       valid: true,

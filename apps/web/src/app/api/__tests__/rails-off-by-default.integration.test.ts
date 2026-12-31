@@ -1,7 +1,9 @@
 /**
  * ACP and AP2 stay off until their *_SETTLEMENT_ENABLED switch is exactly "true", also when
  * their keys are set. Real routes, adapters, credentials and queries on pglite, with a
- * test-only SQL fixture. Redis, the ledger and the outside servers are stand-ins.
+ * test-only SQL fixture. Redis, the ledger and the outside servers are stand-ins. No
+ * settlement switch or key is set in the environment: lib/env's readers stand in for the
+ * keys, and for a switch that is on.
  */
 import { randomUUID } from 'node:crypto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -15,6 +17,9 @@ const H = vi.hoisted(() => ({
   called: [] as string[],
   ledger: vi.fn(async () => {}),
   after: [] as Promise<unknown>[],
+  /** Switches that are on. The others go to the real reader, which finds nothing set. */
+  on: { acp: false, ap2: false },
+  secret: '',
 }))
 
 vi.mock('@/lib/db', () => ({
@@ -22,6 +27,18 @@ vi.mock('@/lib/db', () => ({
     return H.db
   },
 }))
+vi.mock('@/lib/env', async (original) => {
+  const env = await original<typeof import('@/lib/env')>()
+  return {
+    ...env,
+    isAcpEnabled: () => true,
+    getAcpStripeKey: () => 'sk_test_fake',
+    isAp2Enabled: () => true,
+    getAp2SigningSecret: () => H.secret,
+    isAcpSettlementEnabled: () => H.on.acp || env.isAcpSettlementEnabled(),
+    isAp2SettlementEnabled: () => H.on.ap2 || env.isAp2SettlementEnabled(),
+  }
+})
 vi.mock('next/server', async (original) => ({
   ...(await original<typeof import('next/server')>()),
   after: (task: () => Promise<unknown>) => void H.after.push(Promise.resolve(task())),
@@ -78,12 +95,9 @@ beforeEach(async () => {
   H.called = []
   H.after = []
   H.ledger.mockClear()
-  vi.unstubAllEnvs()
+  H.on = { acp: false, ap2: false }
+  H.secret = randomUUID()
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://settlegrid.ai')
-  vi.stubEnv('ACP_STRIPE_KEY', 'sk_test_fake')
-  vi.stubEnv('AP2_SIGNING_SECRET', randomUUID())
-  vi.stubEnv('AP2_VERIFICATION_KEY', 'set')
-  vi.stubEnv('AP2_PROVIDER_KEY', 'set')
   vi.stubGlobal('fetch', async (url: string) => {
     H.called.push(new URL(url).hostname)
     return Response.json({ id: 'cs_1', payment_status: 'paid', payment_intent: 'pi_1', amount_total: 200, currency: 'usd' })
@@ -123,12 +137,14 @@ const provision = () =>
 const credential = () => provisionCredentials(BUYER, 'settlegrid_balance', 500, 'USD', 'settlegrid_platform').vdc
 const ap2Call = () => ({ protocol: 'ap2', toolSlug: 'demo', method: 'default', paymentContext: { payment: { type: 'vdc', proof: credential() } } })
 
-describe.each([['not set', undefined], ['empty', ''], ['"false"', 'false'], ['"1"', '1'], ['"TRUE"', 'TRUE']])('when the switches are %s', (_name, value) => {
-  beforeEach(() => {
-    vi.stubEnv('ACP_SETTLEMENT_ENABLED', value)
-    vi.stubEnv('AP2_SETTLEMENT_ENABLED', value)
-  })
+it.each([
+  [undefined, false], ['', false], ['false', false], ['1', false], ['TRUE', false], [' true', false], ['true', true],
+])('a switch with the value %j counts as on: %s', async (value, on) => {
+  const { isAcpSettlementEnabled, isAp2SettlementEnabled } = await vi.importActual<typeof import('@/lib/env')>('@/lib/env')
+  expect([isAcpSettlementEnabled(value), isAp2SettlementEnabled(value)]).toEqual([on, on])
+})
 
+describe('when the switches are not set', () => {
   it('a paid ACP checkout is refused before Stripe or the tool is called', async () => {
     const reply = await viaProxy({ 'x-acp-token': 'cs_1' })
     expect([reply.status, (await reply.json()).code]).toEqual([503, 'SETTLEMENT_NOT_CONFIGURED'])
@@ -148,16 +164,16 @@ describe.each([['not set', undefined], ['empty', ''], ['"false"', 'false'], ['"1
   })
 })
 
-describe('when a switch is "true"', () => {
+describe('when a switch is on', () => {
   it('ACP: the checkout is looked up, the tool is called and the developer is credited; AP2 stays off', async () => {
-    vi.stubEnv('ACP_SETTLEMENT_ENABLED', 'true')
+    H.on.acp = true
     expect((await viaProxy({ 'x-acp-token': 'cs_1' })).status).toBe(200)
     expect([H.called, await earned(), await callsRecorded()]).toEqual([['api.stripe.com', 'main.example'], 200, 1])
     expect((await provision()).status).toBe(503)
   })
 
   it('AP2: a credential is given out and accepted; ACP stays off', async () => {
-    vi.stubEnv('AP2_SETTLEMENT_ENABLED', 'true')
+    H.on.ap2 = true
     expect((await (await provision()).json()).data.vdc).toBeTruthy()
     expect(await (await verify(post(ap2Call()))).json()).toMatchObject({ valid: true })
     expect((await settle(post(ap2Call()))).status).toBe(200)

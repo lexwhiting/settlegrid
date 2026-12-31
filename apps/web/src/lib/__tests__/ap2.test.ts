@@ -18,6 +18,13 @@ vi.mock('@/lib/rate-limit', () => ({
   checkRateLimit: vi.fn().mockResolvedValue({ success: true, limit: 100, remaining: 99, reset: Date.now() + 60000 }),
 }))
 
+// The real switch, except in the one test where AP2 is on.
+const ap2 = vi.hoisted(() => ({ on: false }))
+vi.mock('@/lib/env', async (original) => {
+  const env = await original<typeof import('@/lib/env')>()
+  return { ...env, isAp2SettlementEnabled: () => ap2.on || env.isAp2SettlementEnabled() }
+})
+
 // ─── Imports ────────────────────────────────────────────────────────────────
 
 import type {
@@ -881,8 +888,8 @@ describe('POST /api/a2a/skills', () => {
   })
 
   it('dispatches provision_credentials once AP2 is switched on', async () => {
-    vi.stubEnv('AP2_SETTLEMENT_ENABLED', 'true')
-    onTestFinished(() => void vi.unstubAllEnvs())
+    ap2.on = true
+    onTestFinished(() => void (ap2.on = false))
     const req = await createSkillRequest({
       skill: 'provision_credentials',
       params: {
