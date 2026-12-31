@@ -112,6 +112,7 @@ app.get('/then-route', (req, res, next) => { res.send('sent'); next('route') })
 app.get('/then-fails', (req, res, next) => { res.send('sent'); next('route') })
 app.use('/then-fails', (req, res) => { res.statusCode = 500 })
 app.get('/then-missing', (req, res, next) => { res.send('sent'); next() })
+app.use('/older', (req, res, next) => { req[Symbol.for('settlegrid.charged')] = false; next() }); app.get('/older', (req, res) => { res.send('newer') }) // as a route converted by an older version does
 app.use('/then-missing', (req, res) => { res.statusCode = 404 })
 const inner = express.Router()
 inner.get('/nested', (req, res) => { res.send('once') })
@@ -139,7 +140,7 @@ app.use(['/falls-through', '/later-on', '/headed', '/prepares', '/fails-to-write
 app.use(['/then-next', '/then-route', '/answered', '/ends-again'], () => {})
 app.use((error, req, res, next) => { res.headersSent ? next(error) : res.status(req.path === '/handled-file' ? 200 : 500).end('handled') })
 `
-const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/short': 'short', '/long': 'long', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/then-missing': 'sent', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
+const EXPRESS_CHARGED = { '/items/7': '{"id":"7"}', '/short': 'short', '/long': 'long', '/named': 'named', '/chained': 'chained', '/later': 'later', '/then-next': 'sent', '/then-route': 'sent', '/then-missing': 'sent', '/older': 'newer', '/nested': 'once', '/flushed': 'paid', '/cut-off': 'cut off' }
 // A handler that fails, answers with an error or passes the request on, at once or later, is not charged
 const EXPRESS_FREE = { '/then-fails': '500', '/list-file': '500', '/list-view': '500', '/free': 'free', '/open': 'open', '/throws': '500', '/next-error': '500', '/later-error': '500', '/later-on': 'fell through', '/falls-through': 'fell through', '/headed': 'fell through', '/prepares': 'fell through', '/prepares-cut': 'cut off', '/answered': 'by middleware', '/ends-again': 'by middleware', '/fails-to-write': 'fell through', '/writes-nothing': 'fell through', '/writes-part': 'part, fell through', '/writes-nothing-cut': 'cut off', '/destroyed': 'cut off', '/disconnected': 'cut off', '/not-found': '404', '/own-error': 'mine', '/handled-file': 'handled', '/no-file': '500' }
 
@@ -350,11 +351,11 @@ export default app
     expect(await convertAndRun({ type: 'mcp-server', file: 'server.ts', source }, calls)).toEqual(['add', 'metered add 1', 'refused', 'refused', 'refused', 'refused'])
   }, 30_000)
 
-  it('registers and bills a tool under one name, which is read once and before the other arguments', async () => {
+  it('registers and bills a tool under one name, which is read once, after the method and before the other arguments', async () => {
     const source = `import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 const app = new McpServer({ name: 'x', version: '1.0.0' })
 let reads = 0
-const definition = { get name() { return 'read-' + ++reads } }
+const definition = { get name() { app.tool = () => { throw new Error('replaced') }; return 'read-' + ++reads } }
 let current = 'first'
 const config = () => { current = 'second'; return {} }
 const run = async () => ({ content: [{ type: 'text' as const, text: 'ran' }] })

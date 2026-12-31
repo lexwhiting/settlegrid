@@ -43,8 +43,8 @@ const helperSetup = (toolSlug: string) => `  // Shared by all files, so that a c
 
 /**
  * An expression for the name of the tool that `path` registers, which its billing options can use too. The code that
- * gives the name must run once, and before the other arguments. So what is not a string or a `const` moves into a
- * `const` before the statement. Gives undefined if there is no place for one.
+ * gives the name must run once, after the method is looked up and before the other arguments. So what is not a string or
+ * a `const` stays where it is, and is kept in a variable. Gives undefined if there is no place to declare one.
  */
 function toolName(j: JSCodeshift, path: ASTPath<CallExpression>) {
   const args = path.node.arguments
@@ -54,16 +54,16 @@ function toolName(j: JSCodeshift, path: ASTPath<CallExpression>) {
   const isConst = ({ parent }: ASTPath) => parent.node.type === 'VariableDeclarator' && parent.parent.node.kind === 'const'
   if (bindings.length > 0 && bindings.every(isConst)) return first
 
-  // `server.tool(…)`, `return server.tool(…)` or `const x = server.tool(…)`, on a server that is found without running other code
+  // `server.tool(…)`, `return server.tool(…)` or `const x = server.tool(…)`
   const { type, declarations } = path.parent.node.type === 'VariableDeclarator' ? path.parent.parent.node : path.parent.node
   const statement = /^(Expression|Return)Statement$/.test(type) ? path.parent : declarations?.length === 1 ? path.parent.parent : undefined
   const body = statement?.parent.node.body
-  if (!Array.isArray(body) || !/^(this\.)?[\w$]+!?\.\w+$/.test(j(path.node.callee).toSource())) return undefined
+  if (!Array.isArray(body)) return undefined
   const root = j(path.scope.getGlobalScope().path)
   let name = 'toolName'
   for (let i = 2; usesName(j, root, name); i++) name = `toolName${i}`
-  body.splice(body.indexOf(statement.node), 0, j.variableDeclaration('const', [j.variableDeclarator(j.identifier(name), first as never)]))
-  args[0] = j.identifier(name)
+  body.splice(body.indexOf(statement.node), 0, j.variableDeclaration('let', [j.variableDeclarator(j.identifier(name))]))
+  args[0] = j.assignmentExpression('=', j.identifier(name), first as never)
   return j.identifier(name)
 }
 
