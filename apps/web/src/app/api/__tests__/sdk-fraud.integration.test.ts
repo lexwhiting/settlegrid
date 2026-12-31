@@ -10,7 +10,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
 
-const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, stuckResults: 0, silentCommand: '', sendsTwice: false, entries: new Map<string, { value: unknown; until: number }>() }))
+const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, stuckResults: 0, sendsTwice: false, entries: new Map<string, { value: unknown; until: number }>() }))
 
 vi.mock('@/lib/db', () => ({
   get db() {
@@ -66,7 +66,7 @@ vi.mock('@/lib/redis', () => {
       Object.entries(commands).map(([name, run]) => [
         name,
         async (...args: unknown[]) => {
-          if (holder.isStoreSilent || holder.silentCommand === name) await new Promise(() => {})
+          if (holder.isStoreSilent) await new Promise(() => {})
           if (holder.isStoreDown) throw new Error('store down')
           if (holder.sendsTwice) (run as Command)(...args) // the client does this if the answer is lost
           return (run as Command)(...args)
@@ -143,7 +143,7 @@ beforeEach(async () => {
   start += 7 * 24 * 3600_000 // later than what the server remembers of the last test
   vi.useFakeTimers({ toFake: ['Date'], now: start })
   holder.entries.clear()
-  Object.assign(holder, { isStoreDown: false, isStoreSilent: false, sendsTwice: false, silentCommand: '', stuckResults: 0 })
+  Object.assign(holder, { isStoreDown: false, isStoreSilent: false, sendsTwice: false, stuckResults: 0 })
   vi.mocked(sendNotificationEmail).mockClear()
   await pg.exec(`
     TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
@@ -269,11 +269,10 @@ describe('the fraud check on the SDK path', () => {
   const twoMinutesPass = () => pg.exec(`UPDATE invocations SET created_at = created_at - interval '2 minutes'`)
   const openChecks = async () => (await pg.query(`SELECT count(*)::int AS n FROM invocations WHERE metadata -> 'settlegridFraudCheck' IS NOT NULL`)).rows
 
-  /** The charge is stored, and nothing after it: as if the server stopped there. */
-  async function chargeAndStop(extra = {}) {
-    holder.isStoreSilent = true
-    expect((await inTime(charge(extra)))?.status).toBe(200)
-    holder.isStoreSilent = false
+  /** The charge is stored, and the result of its check never is: as if the server stopped there. */
+  async function chargeAndStop(extra = {}, stuckResults = 1) {
+    holder.stuckResults = stuckResults
+    expect((await charge(extra)).status).toBe(200)
   }
   const refuseUpdates = (which = '') =>
     pg.exec(`
@@ -281,17 +280,13 @@ describe('the fraud check on the SDK path', () => {
       CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
       CREATE TRIGGER refuse BEFORE UPDATE ON invocations FOR EACH ROW ${which} EXECUTE FUNCTION refuse();
     `)
-  async function chargeWithoutStoringTheResult(extra = {}) {
-    await refuseUpdates()
-    expect((await charge(extra)).status).toBe(200)
-    await pg.exec('DROP FUNCTION refuse CASCADE')
-  }
   it.each([
     ['the server stops right after the charge', chargeAndStop],
-    ['the result cannot be stored', chargeWithoutStoringTheResult],
+    ['the result cannot be stored', (extra: object) => refuseUpdates().then(() => chargeAndStop(extra, 0)).then(() => pg.exec('DROP FUNCTION refuse CASCADE'))],
   ])('if %s, the scheduled job checks the call as of then, and no money moves again', async (_name, cutOff) => {
     await calls(50, 0.5)
     await cutOff(theCall)
+    await vi.waitFor(() => expect(emails()).toBe(1))
     vi.mocked(sendNotificationEmail).mockClear()
     const counted = holder.entries.get(`fraud:rate:${BUYER}`)?.value
     const charged = { buyer: 10000 - 50 * 5 - 5000, developer: 50 * 5 + 5000, calls: 51 }
@@ -334,7 +329,7 @@ describe('the fraud check on the SDK path', () => {
     await vi.waitFor(async () => expect(await openChecks()).toEqual([{ n: 101 }]), 10_000)
     await pg.exec('DROP FUNCTION refuse CASCADE')
     holder.stuckResults = 1
-    await runJob()
+    expect((await inTime(runJob()))?.status).toBe(200)
     await vi.waitFor(() => expect(logger.info).toHaveBeenCalledWith('cron.anomaly.fraud_checks_done', { done: 100 }), 10_000)
     expect(await openChecks()).toEqual([{ n: 1 }])
     await runJob()
@@ -359,10 +354,13 @@ describe('the fraud check on the SDK path', () => {
   })
 
   it('does its other work also if the open checks cannot be read', async () => {
+    await charge()
+    vi.mocked(logger.error).mockClear()
     await pg.exec('ALTER TABLE invocations RENAME COLUMN metadata TO hidden')
     const reply = await runJob()
     await pg.exec('ALTER TABLE invocations RENAME COLUMN hidden TO metadata')
-    expect(reply.status).toBe(200)
+    expect(await reply.json()).toMatchObject({ toolsChecked: 1 })
+    expect(logger.error).toHaveBeenCalledWith('after_reply.failed', { what: 'cron.anomaly.open_fraud_checks' }, expect.any(Error))
   })
 
   it('tells the caller that the key checks are refused also while the result cannot be stored, and again for a repeat', async () => {
@@ -373,19 +371,11 @@ describe('the fraud check on the SDK path', () => {
     expect((await checkKey()).status).toBe(429)
   })
 
-  it('tells the caller to check the key again if the fraud check has no result in time', async () => {
-    holder.isStoreSilent = true
-    for (let i = 0; i < 2; i++) expect(await (await inTime(charge(theCall)))?.json()).toMatchObject({ success: true, rateLimited: true })
-    expect(await books()).toMatchObject({ calls: 1 })
-  })
-
-  it('lets the scheduled job do its other work if an open check gets no answer', async () => {
-    await chargeAndStop()
-    await twoMinutesPass()
-    holder.silentCommand = 'get'
-    const reply = await inTime(runJob())
-    expect(reply?.status).toBe(200)
-    expect(await reply?.json()).toMatchObject({ toolsChecked: 1 })
+  it('tells the caller to check the key again if neither Redis nor the database stores the refusal in time', async () => {
+    holder.isStoreDown = true
+    await calls(100, 0.5)
+    holder.stuckResults = 1
+    expect(await (await inTime(charge()))?.json()).toMatchObject({ success: true, rateLimited: true })
   })
 
   it('tells the caller again, when a charge is repeated, that the key checks are refused', async () => {
@@ -401,24 +391,25 @@ describe('the fraud check on the SDK path', () => {
     expect(await answer()).not.toHaveProperty('rateLimited')
   })
 
-  it('without its store, charges the calls and lets the key check through', async () => {
+  it.each(['isStoreDown', 'isStoreSilent'] as const)('charges a burst and refuses the key check for a minute also with %s, and when the store works again', async (outage) => {
     holder.isStoreDown = true
-    expect((await calls(110, 0.5)).statuses).toEqual({ 200: 110 })
+    await calls(100, 0.5)
+    Object.assign(holder, { isStoreDown: false, [outage]: true })
+    for (let i = 0; i < 2; i++) expect(await (await inTime(charge()))?.json()).toMatchObject({ success: true, isFlagged: true, rateLimited: true })
+    expect(await books()).toMatchObject({ buyer: 10000 - 102 * 5, developer: 102 * 5, calls: 102 })
+    expect((await inTime(checkKey()))?.status).toBe(429)
+    Object.assign(holder, { isStoreDown: false, isStoreSilent: false })
+    expect((await checkKey()).status).toBe(429)
+    vi.setSystemTime(Date.now() + 61_000)
     expect((await checkKey()).status).toBe(200)
-    expect(emails()).toBeLessThanOrEqual(1)
-  })
-
-  it('answers a charge while its store gives no answer, so the caller has no reason to send it again', async () => {
-    holder.isStoreSilent = true
-    const reply = await inTime(charge())
-    expect(await books()).toEqual({ buyer: 9995, developer: 5, calls: 1, flagged: 0 })
-    expect(reply?.status).toBe(200)
   }, 20_000)
 
   it.each([
-    ['a new SDK instance refuses such a buyer', false, 1],
-    ['one that has saved the key check refuses such a buyer after one more charged call', true, 2],
-  ])('%s before the tool runs, and no money moves', async (_name, isReused, runs) => {
+    ['a new SDK instance refuses such a buyer', false, 1, false],
+    ['one that has saved the key check refuses such a buyer after one more charged call', true, 2, false],
+    ['while Redis fails, one that has saved the key check refuses such a buyer after one more charged call', true, 2, true],
+  ])('%s before the tool runs, and no money moves', async (_name, isReused, runs, isStoreDown) => {
+    Object.assign(holder, { isStoreDown })
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       const path = url.split('/api/sdk/')[1]
       return path === 'validate-key' ? checkKey() : path === 'meter' ? meter(new NextRequest(url, init as never)) : new Response('{}')

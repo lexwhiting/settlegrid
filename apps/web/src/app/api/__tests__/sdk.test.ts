@@ -133,9 +133,7 @@ vi.mock('@/lib/fraud', () => ({
   detectFraud: mockDetectFraud,
   isIpBlocked: vi.fn().mockResolvedValue(false),
   trackFailedAuth: vi.fn().mockResolvedValue(undefined),
-  areKeyChecksRefused: vi.fn().mockResolvedValue(false),
-  refuseKeyChecks: vi.fn().mockResolvedValue(undefined),
-  claimDailyWarning: vi.fn().mockResolvedValue(false),
+  areKeyChecksRefused: vi.fn().mockResolvedValue(false), refuseKeyChecks: vi.fn().mockResolvedValue(undefined), claimDailyWarning: vi.fn().mockResolvedValue(false),
 }))
 
 vi.mock('@/lib/logger', () => ({

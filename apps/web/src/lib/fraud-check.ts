@@ -27,7 +27,7 @@ interface Call {
   costCents: number
 }
 
-/** Stores the result of a call's check, and warns the buyer if the score is above 80. */
+/** Stores the result of a call's check, and warns the buyer if the score is above 80. Above 95 it refuses key checks for a minute after the call. */
 export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult): Promise<void> {
   if (riskScore > 80) {
     logger.warn('fraud.flagged', { ...call, riskScore, reasons })
@@ -35,7 +35,7 @@ export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons 
   }
   await db
     .update(invocations)
-    .set({ metadata: sql`${invocations.metadata} - 'settlegridFraudCheck'`, ...(flagged ? { isFlagged: true } : {}) })
+    .set({ metadata: sql`${invocations.metadata} - 'settlegridFraudCheck' || ${JSON.stringify(riskScore > 95 ? { settlegridRefusesKeyChecks: true } : {})}::jsonb`, ...(flagged ? { isFlagged: true } : {}) })
     .where(and(eq(invocations.id, call.id), isOpen))
 }
 

@@ -351,14 +351,15 @@ export const POST = withCors(async function POST(request: NextRequest) {
       })
       if (fraudResult.flagged) charge.isFlagged = true
       const call = { id: charge.id, consumerId, toolId, developerId: toolDev.developerId, costCents }
-      // The reply doesn't wait for this: it must not keep the refusal below from the caller.
-      finishAfterReply('sdk.close_fraud_check', closeFraudCheck(call, fraudResult))
+      const closing = closeFraudCheck(call, fraudResult)
+      finishAfterReply('sdk.close_fraud_check', closing)
 
       // If risk score > 95, refuse the buyer's next key checks, before the tool runs
       const isSuspicious = fraudResult.riskScore > 95
       if (isSuspicious) {
         logger.warn('fraud.key_checks_refused', { ...call, ip, riskScore: fraudResult.riskScore, reasons: fraudResult.reasons })
-        await refuseKeyChecks(consumerId)
+        // The caller checks its key next. By then the refusal is in Redis or stored with the call.
+        await Promise.any([refuseKeyChecks(consumerId), closing])
       }
       return isSuspicious
     }

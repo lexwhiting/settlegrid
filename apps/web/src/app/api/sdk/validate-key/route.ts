@@ -12,7 +12,6 @@ import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { spendablePerCallCents } from '../general-credit'
 import { leftInPeriodCents } from '../spending-limit'
 import { rememberCheckedKey } from '../checked-key'
-import { waitASecond } from '@/lib/after-reply'
 
 export const maxDuration = 60
 export { corsOptions as OPTIONS }
@@ -109,7 +108,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     const [checks, calls, isSuspicious] = await Promise.all([
       checkTieredRateLimit(`sdk-validate:${row.consumerId}`, tier, 'sdk', dev?.isFoundingMember),
       checkTieredRateLimit(`sdk-meter:${row.consumerId}`, tier, 'sdk', dev?.isFoundingMember, { count: false }),
-      waitASecond('sdk.are_key_checks_refused', areKeyChecksRefused(row.consumerId), false),
+      areKeyChecksRefused(row.consumerId),
       rememberCheckedKey(body.apiKey, row.consumerId),
     ])
     if (isSuspicious) {

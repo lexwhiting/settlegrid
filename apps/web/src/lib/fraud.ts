@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { getRedis, tryRedis } from './redis'
+import { and, eq, sql } from 'drizzle-orm'
+import { db } from './db'
+import { invocations } from './db/schema'
+import { getRedis, tryRedis as tryRedisForLong } from './redis'
 import { logger } from './logger'
 import { accountLockedEmail, sendEmail } from './email'
 
@@ -35,6 +38,12 @@ export interface PastUsage {
   amounts: number[]
 }
 
+/** Runs Redis commands. Together they get half a second: one that fails or is late gives null, and the counters in memory are used. */
+function redisForHalfASecond() {
+  const timeIsUp = new Promise<null>((done) => setTimeout(done, 500, null))
+  return <T>(run: () => Promise<T>) => Promise.race([tryRedisForLong(run), timeIsUp])
+}
+const tryRedis = <T>(run: () => Promise<T>) => redisForHalfASecond()(run)
 // In-memory fallback counters (used when Redis is unavailable)
 const memoryCounters = new Map<string, { count: number; resetAt: number }>()
 const memoryDuplicates = new Map<string, number>()
@@ -97,6 +106,7 @@ export async function detectFraud(params: {
 }): Promise<FraudResult> {
   const { consumerId, toolId, costCents, ip, keyId, keyCreatedAt, keyLastUsedAt, past } = params
   const now = past?.at.getTime() ?? Date.now()
+  const tryRedis = redisForHalfASecond()
   const counters = params.isProxy ? 'fraud:proxy' : 'fraud'
   const reasons: string[] = []
   const signals: FraudSignal[] = []
@@ -319,12 +329,17 @@ const WARNED_SECONDS = 24 * 60 * 60
  * the tool has answered, so it charges the call that scored too high.
  */
 export async function refuseKeyChecks(consumerId: string): Promise<void> {
-  await tryRedis(() => getRedis().set(`fraud:refused:${consumerId}`, '1', { ex: REFUSED_SECONDS }))
+  await getRedis().set(`fraud:refused:${consumerId}`, '1', { ex: REFUSED_SECONDS })
 }
 
-/** If the store fails, the key check goes through, and its calls are charged and flagged. */
+/** Whether Redis or a stored call of the last minute says so, since either may have missed it. Fails if the calls can't be read. */
 export async function areKeyChecksRefused(consumerId: string): Promise<boolean> {
-  return (await tryRedis(() => getRedis().exists(`fraud:refused:${consumerId}`))) === 1
+  const refuses = sql`${invocations.createdAt} > now() - interval '1 minute' AND ${invocations.metadata} ->> 'settlegridRefusesKeyChecks' = 'true'`
+  const [inRedis, calls] = await Promise.all([
+    tryRedis(() => getRedis().exists(`fraud:refused:${consumerId}`)),
+    db.select({ id: invocations.id }).from(invocations).where(and(eq(invocations.consumerId, consumerId), refuses)).limit(1),
+  ])
+  return inRedis === 1 || calls.length > 0
 }
 
 /** True once a day per buyer: whether to send the warning email now. */
