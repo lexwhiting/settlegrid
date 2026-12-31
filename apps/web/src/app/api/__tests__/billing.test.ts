@@ -286,6 +286,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
       data: {
         object: {
           id: 'cs_test_123',
+          payment_status: 'paid',
           payment_intent: 'pi_test_123',
           metadata: {
             purchaseId: 'purchase-1',
@@ -321,6 +322,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
       data: {
         object: {
           id: 'cs_test_456',
+          payment_status: 'paid',
           payment_intent: 'pi_test_456',
           metadata: {
             purchaseId: 'purchase-2',
@@ -386,6 +388,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
       data: {
         object: {
           id: 'cs_dup',
+          payment_status: 'paid',
           payment_intent: 'pi_dup',
           metadata: {
             purchaseId: 'purchase-dup',

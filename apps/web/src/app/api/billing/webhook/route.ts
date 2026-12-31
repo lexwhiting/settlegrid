@@ -63,6 +63,23 @@ async function lookupConsumerAndTool(
   }
 }
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+/**
+ * Stripe can report one checkout in more than one event, each with its own id. The checkout is
+ * recorded in the transaction that adds its credit, so it is credited once. A second event for
+ * it waits for that transaction. False: it already has its credit.
+ */
+async function isFirstCredit(tx: Transaction, sessionId: string, eventType: string): Promise<boolean> {
+  const added = await tx
+    .insert(processedWebhookEvents)
+    .values({ eventId: `credited:${sessionId}`, source: 'stripe', eventType })
+    .onConflictDoNothing({ target: processedWebhookEvents.eventId })
+    .returning({ eventId: processedWebhookEvents.eventId })
+  if (added.length === 0) logger.info('stripe.webhook.checkout_already_credited', { sessionId, eventType })
+  return added.length > 0
+}
+
 export async function POST(request: NextRequest) {
   try {
     // Light rate limiting to prevent DoS (high limit since Stripe sends bursts)
@@ -136,6 +153,8 @@ export async function POST(request: NextRequest) {
     }
 
     switch (event.type) {
+      // A slow payment method completes the checkout first and is paid later.
+      case 'checkout.session.async_payment_succeeded':
       case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session
 
@@ -197,6 +216,12 @@ export async function POST(request: NextRequest) {
           break
         }
 
+        // Credit is added for money that has arrived, never for a checkout that is only complete.
+        if (session.payment_status !== 'paid') {
+          logger.warn('stripe.webhook.checkout_not_paid', { sessionId: session.id, paymentStatus: session.payment_status })
+          break
+        }
+
         // ── Consumer credit pack purchase ──────────────────────────────
         if (session.metadata?.type === 'credit_pack') {
           const cpConsumerId = session.metadata.consumerId
@@ -244,6 +269,7 @@ export async function POST(request: NextRequest) {
             // re-throw so Stripe's retry re-credits (exactly once).
             try {
               await db.transaction(async (tx) => {
+                if (!(await isFirstCredit(tx, session.id, event.type))) return
                 await tx
                   .update(consumers)
                   .set({
@@ -311,8 +337,11 @@ export async function POST(request: NextRequest) {
         // atomic. The credit is the last write, but the logger.info goes
         // INSIDE the tx so a throwing log-meta rolls the credit back instead
         // of deleting-the-marker-after-commit → double-credit (DC-06).
+        let credited = false
         try {
           await db.transaction(async (tx) => {
+            if (!(await isFirstCredit(tx, session.id, event.type))) return
+            credited = true
             // Update purchase status to completed
             await tx
               .update(purchases)
@@ -375,6 +404,8 @@ export async function POST(request: NextRequest) {
             })
           throw handlerErr
         }
+
+        if (!credited) break
 
         // Fire-and-forget credit purchase confirmation email
         lookupConsumerAndTool(consumerId, toolId).then((info) => {

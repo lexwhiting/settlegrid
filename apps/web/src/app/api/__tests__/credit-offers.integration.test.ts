@@ -88,7 +88,7 @@ import { POST as buyPack } from '@/app/api/consumer/credit-packs/route'
 import { POST as stripeWebhook } from '@/app/api/billing/webhook/route'
 
 const id = (group: number, n: number) => `${group}0000000-0000-4000-8000-00000000000${n}`
-const [DEV, OTHER_DEV, TOOL, OTHER_TOOL, BUYER, INVITER, KEY_ID] = [id(1, 1), id(1, 2), id(2, 1), id(2, 2), id(3, 1), id(3, 2), id(4, 1)]
+const [DEV, OTHER_DEV, TOOL, OTHER_TOOL, BUYER, INVITER, KEY_ID, PURCHASE] = [id(1, 1), id(1, 2), id(2, 1), id(2, 2), id(3, 1), id(3, 2), id(4, 1), id(5, 1)]
 const WEBHOOK_SECRET = `whsec_${randomUUID()}`
 const pg = new PGlite()
 
@@ -110,12 +110,15 @@ beforeAll(async () => {
       referral_code text, referred_by_consumer_id uuid);
     CREATE TABLE consumer_tool_balances (${row}, consumer_id uuid, tool_id uuid, balance_cents int DEFAULT 0,
       current_period_spend_cents int DEFAULT 0, spending_limit_cents int, spending_limit_period text,
-      period_reset_at timestamptz);
+      period_reset_at timestamptz, auto_refill boolean DEFAULT false, auto_refill_amount_cents int DEFAULT 2000,
+      auto_refill_threshold_cents int DEFAULT 500, alert_at_pct int);
     CREATE TABLE api_keys (${row}, consumer_id uuid, tool_id uuid, key_hash text, status text DEFAULT 'active',
       is_test_key boolean DEFAULT false, ip_allowlist jsonb, last_used_at timestamptz);
     CREATE TABLE invocations (${row}, tool_id uuid, consumer_id uuid, api_key_id uuid, method text, cost_cents int,
       latency_ms int, status text, session_id text, is_test boolean DEFAULT false, referral_code text,
       is_flagged boolean DEFAULT false, metadata jsonb);
+    CREATE TABLE purchases (${row}, consumer_id uuid, tool_id uuid, amount_cents int, stripe_session_id text,
+      stripe_payment_intent_id text, status text DEFAULT 'pending', reminder_sent_at timestamptz);
     CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text, event_type text NOT NULL,
       processed_at timestamptz NOT NULL DEFAULT now());
   `)
@@ -134,7 +137,7 @@ async function setup() {
   H.sendEmail.mockClear()
   H.openCheckout.mockClear()
   await pg.exec(`
-    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations, processed_webhook_events;
+    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations, purchases, processed_webhook_events;
     INSERT INTO developers (id, slug, email, stripe_connect_id) VALUES
       ('${DEV}', 'dev', 'dev@example.com', 'acct_1'), ('${OTHER_DEV}', 'other', 'other@example.com', 'acct_2');
     INSERT INTO tools (id, developer_id, slug, name, category, proxy_endpoint, pricing_config) VALUES
@@ -200,16 +203,14 @@ describe('closed credit offers', () => {
 })
 
 describe('credit packs', () => {
-  /** What Stripe sends once a checkout is paid, with a real signature. */
-  const paid = (event: string, amount: number, metadata: object) => {
-    const body = JSON.stringify({
-      id: event,
-      type: 'checkout.session.completed',
-      data: { object: { id: 'cs_1', object: 'checkout.session', amount_total: amount, metadata } },
-    })
+  /** What Stripe sends about a checkout, with a real signature. */
+  const send = (event: string, type: string, checkout: object) => {
+    const body = JSON.stringify({ id: event, type, data: { object: { object: 'checkout.session', mode: 'payment', ...checkout } } })
     const signature = Stripe.webhooks.generateTestHeaderString({ payload: body, secret: WEBHOOK_SECRET })
     return stripeWebhook(new NextRequest('https://settlegrid.ai/', { method: 'POST', body, headers: { 'stripe-signature': signature } }))
   }
+  const paid = (event: string, id: string, amount: number, metadata: object) =>
+    send(event, 'checkout.session.completed', { id, payment_status: 'paid', amount_total: amount, metadata })
   /** Buys the pack through the route, and returns what Stripe was asked to charge and to remember. */
   async function open(packId: string) {
     expect((await buyPack(post({ packId }))).status).toBe(200)
@@ -225,18 +226,18 @@ describe('credit packs', () => {
   ])('%s costs its face value and is credited once, also at the earlier price', async (packId, faceValue, earlierPrice) => {
     const { price, metadata } = await open(packId)
     expect(price).toBe(faceValue)
-    // Stripe can send an event more than once, also at the same time.
-    for (let i = 0; i < 2; i++) expect((await paid('evt_1', price, metadata)).status).toBe(200)
+    // Stripe can send an event more than once, and one checkout in more than one event.
+    for (const event of ['evt_1', 'evt_1', 'evt_2']) expect((await paid(event, 'cs_1', price, metadata)).status).toBe(200)
     expect(await credit()).toBe(1000 + faceValue)
 
-    // A checkout that was opened before the price changed.
-    await Promise.all([paid('evt_2', earlierPrice, metadata), paid('evt_2', earlierPrice, metadata)])
+    // Another checkout, opened before the price changed. Its events arrive at the same time.
+    await Promise.all(['evt_3', 'evt_3', 'evt_4'].map((event) => paid(event, 'cs_2', earlierPrice, metadata)))
     expect(await credit()).toBe(1000 + 2 * faceValue)
 
     for (const [i, amount] of [0, earlierPrice - 1, faceValue - 1, faceValue + 1].entries()) {
-      expect((await paid(`evt_other_${i}`, amount, metadata)).status).toBe(200)
+      expect((await paid(`evt_other_${i}`, `cs_other_${i}`, amount, metadata)).status).toBe(200)
     }
-    await paid('evt_more', price, { ...metadata, creditAmountCents: String(faceValue + 1) })
+    await paid('evt_more', 'cs_more', price, { ...metadata, creditAmountCents: String(faceValue + 1) })
     expect([await credit(), await credit(INVITER)]).toEqual([1000 + 2 * faceValue, 0])
   })
 
@@ -246,10 +247,37 @@ describe('credit packs', () => {
       CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
       CREATE TRIGGER refuse BEFORE UPDATE ON consumers FOR EACH ROW EXECUTE FUNCTION refuse();
     `)
-    expect((await paid('evt_1', price, metadata)).status).toBe(500)
+    expect((await paid('evt_1', 'cs_1', price, metadata)).status).toBe(500)
     await pg.exec('DROP FUNCTION refuse CASCADE')
     expect(await credit()).toBe(1000)
-    for (let i = 0; i < 2; i++) await paid('evt_1', price, metadata)
+    for (const event of ['evt_1', 'evt_1', 'evt_2']) await paid(event, 'cs_1', price, metadata)
     expect(await credit()).toBe(11000)
+  })
+
+  it('takes only payment methods that are paid at once', async () => {
+    await open('pack_20')
+    expect(H.openCheckout.mock.calls[0][0]).toMatchObject({ mode: 'payment', payment_method_types: ['card'] })
+  })
+
+  /** A pack, and credit for one tool. */
+  const kinds = [
+    ['a pack', async () => (await open('pack_20')).metadata, credit],
+    ['credit for one tool', async () => {
+      await pg.exec(`INSERT INTO purchases (id, consumer_id, tool_id, amount_cents) VALUES ('${PURCHASE}', '${BUYER}', '${TOOL}', 2000)`)
+      return { purchaseId: PURCHASE, consumerId: BUYER, toolId: TOOL, amountCents: '2000' }
+    }, async () => 1000 + ((await one('SELECT sum(balance_cents)::int v FROM consumer_tool_balances')) ?? 0)],
+  ] as const
+
+  it.each(kinds)('%s: a complete checkout adds nothing until it is paid, then once', async (_kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, metadata: await buy() }
+    for (const [i, payment_status] of ['unpaid', 'no_payment_required', undefined].entries()) {
+      expect((await send(`evt_open_${i}`, 'checkout.session.completed', { ...checkout, payment_status })).status).toBe(200)
+    }
+    expect([await total(), await one("SELECT count(*)::int v FROM purchases WHERE status = 'completed'")]).toEqual([1000, 0])
+
+    const settled = { ...checkout, payment_status: 'paid' }
+    await Promise.all(['evt_paid', 'evt_paid_again'].map((event) => send(event, 'checkout.session.async_payment_succeeded', settled)))
+    await send('evt_late', 'checkout.session.completed', settled)
+    expect(await total()).toBe(3000)
   })
 })

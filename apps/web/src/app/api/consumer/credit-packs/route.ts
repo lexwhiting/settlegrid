@@ -171,6 +171,8 @@ export async function POST(request: NextRequest) {
     const session = await stripe.checkout.sessions.create({
       customer: customerId,
       mode: 'payment',
+      // Paid at once, like the other credit checkout.
+      payment_method_types: ['card'],
       line_items: [
         {
           price_data: {

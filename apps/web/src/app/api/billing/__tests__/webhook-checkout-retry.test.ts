@@ -159,6 +159,7 @@ function creditPurchaseEvent(id: string): FakeStripeEvent {
       object: {
         id: 'cs_purchase',
         mode: 'payment',
+        payment_status: 'paid',
         payment_intent: 'pi_123',
         metadata: {
           purchaseId: 'pur-1',
@@ -181,6 +182,7 @@ function creditPackEvent(id: string): FakeStripeEvent {
       object: {
         id: 'cs_pack',
         mode: 'payment',
+        payment_status: 'paid',
         amount_total: 9500,
         metadata: {
           type: 'credit_pack',
