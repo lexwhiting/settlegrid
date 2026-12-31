@@ -789,19 +789,18 @@ export async function processDataDeletion(
     }
 
     await db.transaction(async (tx) => {
-      // A checkout can finish after the subscriptions were listed. Don't wipe an
-      // id nobody has cancelled: fail here, and the retry cancels that one too.
-      // The lock makes the billing webhook wait until this transaction is over.
-      if (dev.stripeCustomerId || dev.stripeSubscriptionId) {
-        const [current] = await tx
-          .select({ stripeSubscriptionId: developers.stripeSubscriptionId })
-          .from(developers)
-          .where(eq(developers.id, developerId))
-          .for('update')
-        const currentId = current?.stripeSubscriptionId
-        if (currentId && !handledSubscriptionIds.includes(currentId)) {
-          throw new Error(`A subscription was added during the deletion: ${currentId}`)
-        }
+      // A checkout can finish after the subscriptions were listed, also the first
+      // one of an account that had no Stripe ids. Don't wipe an id nobody has
+      // cancelled: fail here, and the retry cancels that one too. The lock makes
+      // the billing webhook wait until this transaction is over.
+      const [current] = await tx
+        .select({ stripeSubscriptionId: developers.stripeSubscriptionId })
+        .from(developers)
+        .where(eq(developers.id, developerId))
+        .for('update')
+      const currentId = current?.stripeSubscriptionId
+      if (currentId && !handledSubscriptionIds.includes(currentId)) {
+        throw new Error(`A subscription was added during the deletion: ${currentId}`)
       }
 
       // ── 1. Anonymize developer profile ─────────────────────────────

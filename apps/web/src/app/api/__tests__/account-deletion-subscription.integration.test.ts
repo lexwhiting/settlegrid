@@ -2,17 +2,15 @@
  * Deleting an account ends its plan subscription at Stripe.
  *
  * Runs the real account routes, the data-retention cron, the billing webhook and
- * change-plan on pglite. Stripe is a small in-memory stand-in; the login service,
- * rate limiting, email, audit and logging are mocked.
+ * change-plan on pglite, with the schema's tables. Stripe is a small in-memory
+ * stand-in; the login service, rate limiting, email, audit and logging are mocked.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createRequire } from 'node:module'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
-import { eq } from 'drizzle-orm'
+import { eq, is, SQL } from 'drizzle-orm'
+import { getTableConfig, PgDialect, PgTable } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
-
-const { pushSchema } = createRequire(import.meta.url)('drizzle-kit/api') as typeof import('drizzle-kit/api')
 
 const H = vi.hoisted(() => {
   process.env.STRIPE_PRICE_SCALE = 'price_scale_test' // read when change-plan is loaded
@@ -23,15 +21,15 @@ const H = vi.hoisted(() => {
     if (!sub) throw missing()
     return sub
   }
-  const list = vi.fn((params: { customer: string }) => ({
-    async *[Symbol.asyncIterator]() {
-      const found = [...subs.values()].filter((s) => s.customer === params.customer)
-      if (found.length === 0) throw missing()
-      yield* found
-    },
-  }))
+  // Like Stripe: cancelled ones are left out, and a page can have more after it.
+  const list = vi.fn(async (params: { customer: string; starting_after?: string }) => {
+    const all = [...subs.values()].filter((s) => s.customer === params.customer && s.status !== 'canceled')
+    if (all.length === 0) throw missing()
+    const from = all.findIndex((s) => s.id === params.starting_after) + 1
+    return { data: all.slice(from, from + 2), has_more: from + 2 < all.length }
+  })
   const retrieve = vi.fn(async (id: string) => ({ ...get(id), items: { data: [{ id: 'si_1' }] } }))
-  const cancel = vi.fn(async (id: string) => {
+  const cancel = vi.fn(async (id: string, _params?: object, _options?: { timeout?: number }) => {
     const sub = get(id)
     if (sub.status === 'canceled') throw missing()
     sub.status = 'canceled'
@@ -97,6 +95,7 @@ import { DELETE as deleteConsumer } from '@/app/api/consumer/account/route'
 import { GET as retentionCron } from '@/app/api/cron/data-retention/route'
 import { POST as billingWebhook } from '@/app/api/billing/webhook/route'
 import { POST as changePlan } from '@/app/api/billing/change-plan/route'
+import { cancelSubscriptions } from '@/lib/account-subscriptions'
 import * as schema from '@/lib/db/schema'
 
 const DEV = '00000000-0000-0000-0000-0000000000a1'
@@ -107,10 +106,23 @@ const LOGIN = 'login-1'
 let pg: PGlite
 let db: ReturnType<typeof drizzle>
 
+/** SQL for the tables of lib/db/schema: columns, defaults and uniqueness, no indexes or foreign keys. */
+function tablesSql(): string {
+  const literal = (value: unknown) =>
+    is(value, SQL) ? new PgDialect().sqlToQuery(value).sql : `'${typeof value === 'object' ? JSON.stringify(value) : value}'`
+  return Object.values(schema).filter((t) => is(t, PgTable)).map((table) => {
+    const { name, columns } = getTableConfig(table)
+    return `CREATE TABLE "${name}" (${columns.map((c) => [
+      `"${c.name}" ${c.getSQLType()}`, c.primary && 'PRIMARY KEY', c.notNull && 'NOT NULL', c.isUnique && 'UNIQUE',
+      c.default !== undefined && `DEFAULT ${literal(c.default)}`,
+    ].filter(Boolean).join(' ')).join(', ')});`
+  }).join('\n')
+}
+
 beforeAll(async () => {
   pg = new PGlite()
   db = drizzle(pg, { schema })
-  await (await pushSchema(schema as Record<string, unknown>, db as never)).apply()
+  await pg.exec(tablesSql())
   H.db = db
 }, 60_000)
 
@@ -289,9 +301,55 @@ describe('when a step fails', () => {
   })
 })
 
+describe('when Stripe is slow', () => {
+  afterEach(() => void vi.useRealTimers())
+
+  it('the deletion stops in time and is recorded as failed, and the cron ends the subscriptions that are left', async () => {
+    await seed()
+    for (let i = 1; i <= 12; i++) addSub(`sub_${i}`)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    /** Every call takes three seconds, or as long as it was allowed to. */
+    const slowly = <A extends unknown[], R>(answer: (...args: A) => R) => (...args: A): R => {
+      const { timeout } = args.at(-1) as { timeout: number }
+      vi.setSystemTime(Date.now() + Math.min(3_000, timeout))
+      if (timeout < 3_000) throw new Error('Request timed out')
+      return answer(...args)
+    }
+    const [list, cancel] = [H.list.getMockImplementation()!, H.cancel.getMockImplementation()!]
+    H.list.mockImplementation(slowly(list))
+    H.cancel.mockImplementation(slowly(cancel))
+    const start = Date.now()
+
+    expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
+
+    expect(Date.now() - start).toBeLessThanOrEqual(25_000)
+    expect(H.list).toHaveBeenCalledTimes(6)
+    expect(['sub_1', 'sub_2', 'sub_3'].map(status)).toEqual(['canceled', 'canceled', 'active'])
+    expect(await deletionStatuses()).toEqual(['failed'])
+    expect(await developer()).toMatchObject({ email: 'person@example.com', stripeSubscriptionId: 'sub_1' })
+    expect(H.deleteLogin).not.toHaveBeenCalled()
+
+    // Each retry gets further, also while Stripe stays slow.
+    for (let run = 0; run < 3; run++) await runCron()
+
+    expect([...H.subs.values()].filter((s) => s.status !== 'canceled')).toEqual([])
+    expect(await deletionStatuses()).toEqual(['completed'])
+    await expectWiped()
+    H.list.mockImplementation(list)
+    H.cancel.mockImplementation(cancel)
+  })
+
+  it.each([['listing', H.list], ['cancelling', H.cancel]])('%s that never answers is given up', async (_call, mock) => {
+    addSub('sub_1')
+    mock.mockImplementationOnce(() => new Promise<never>(() => {}))
+    await expect(cancelSubscriptions({ customerId: 'cus_1' }, 50)).rejects.toThrow('too long')
+    expect(status('sub_1')).toBe('active')
+  })
+})
+
 describe('other requests at the same time', () => {
-  it('a checkout that completes during the deletion is not wiped uncancelled', async () => {
-    await seed({ stripeSubscriptionId: null })
+  it.each([['with a Stripe customer', 'cus_1'], ['without any Stripe id', null]])('a checkout that completes during the deletion is not wiped uncancelled, for an account %s', async (_ids, stripeCustomerId) => {
+    await seed({ stripeCustomerId, stripeSubscriptionId: null })
     H.deleteLogin.mockImplementationOnce(async () => {
       addSub('sub_new')
       await checkoutCompleted('evt_during', 'sub_new')
@@ -299,6 +357,7 @@ describe('other requests at the same time', () => {
 
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
     expect((await developer()).stripeSubscriptionId).toBe('sub_new')
+    expect([status('sub_new'), await deletionStatuses()]).toEqual(['active', ['failed']])
 
     await runCron()
 
