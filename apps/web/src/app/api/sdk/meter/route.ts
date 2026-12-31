@@ -339,19 +339,11 @@ export const POST = withCors(async function POST(request: NextRequest) {
     // Scores calls that moved money, once each. Requests that are refused, or that repeat
     // a charge, cost nothing to send, so they must not count against the buyer.
     const scoreCall = async () => {
-      const fraudResult = await detectFraud({
-        consumerId,
-        toolId,
-        costCents,
-        ip,
-        keyId: body.keyId,
-        keyCreatedAt: keyInfo?.createdAt ? new Date(keyInfo.createdAt) : undefined,
-        keyLastUsedAt: keyInfo?.lastUsedAt ? new Date(keyInfo.lastUsedAt) : null,
-        method: body.method,
-      })
+      const key = { keyId: body.keyId, keyCreatedAt: keyInfo?.createdAt, keyLastUsedAt: keyInfo?.lastUsedAt }
+      const fraudResult = await detectFraud({ consumerId, toolId, costCents, ip, ...key, method: body.method })
       if (fraudResult.flagged) charge.isFlagged = true
       const call = { id: charge.id, consumerId, toolId, developerId: toolDev.developerId, costCents }
-      const closing = closeFraudCheck(call, fraudResult)
+      const closing = closeFraudCheck(call, fraudResult, true)
       finishAfterReply('sdk.close_fraud_check', closing)
 
       // If risk score > 95, refuse the buyer's next key checks, before the tool runs

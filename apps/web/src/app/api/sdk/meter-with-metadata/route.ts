@@ -24,7 +24,8 @@ const meterWithMetadataSchema = z.object({
   method: z.string().min(1, 'Method is required').max(200),
   costCents: z.number().int().min(0, 'Cost must be non-negative'),
   latencyMs: z.number().int().min(0).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  // Names that start with "settlegrid" are for the platform's own notes about a call.
+  metadata: z.record(z.unknown()).transform((own) => Object.fromEntries(Object.entries(own).filter(([name]) => !name.startsWith('settlegrid')))).optional(),
 })
 
 const MAX_METADATA_BYTES = 1024

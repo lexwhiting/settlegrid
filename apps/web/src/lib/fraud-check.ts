@@ -4,7 +4,7 @@ import { finishAfterReply } from './after-reply'
 import { db } from './db'
 import { apiKeys, consumers, invocations, tools } from './db/schema'
 import { suspiciousActivityEmail } from './email'
-import { claimDailyWarning, detectFraud, type FraudResult, type PastUsage } from './fraud'
+import { claimDailyWarning, detectFraud, REFUSED_SECONDS, type FraudResult, type PastUsage } from './fraud'
 import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
 
@@ -15,27 +15,23 @@ import { sendNotificationEmail } from './notifications'
  */
 export const openFraudCheck = (keyLastUsedAt: Date | null | undefined) => ({ settlegridFraudCheck: { keyLastUsedAt: keyLastUsedAt ?? null } })
 const isOpen = sql`${invocations.metadata} -> 'settlegridFraudCheck' IS NOT NULL`
-const BATCH = 100
-const WORK_MS = 60_000
-const STEP_MS = 2_000
+const [BATCH, WORK_MS, STEP_MS] = [100, 60_000, 2_000]
 
-interface Call {
-  id: string
-  consumerId: string
-  toolId: string
-  developerId: string
-  costCents: number
-}
+type Call = Record<'id' | 'consumerId' | 'toolId' | 'developerId', string> & { costCents: number }
 
-/** Stores the result of a call's check, and warns the buyer if the score is above 80. Above 95 it refuses key checks for a minute after the call. */
-export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult): Promise<void> {
+/**
+ * Stores the result of a call's check, and warns the buyer if the score is above 80. If `isLive`, a score above 95 also refuses
+ * key checks for a minute from now. A check that the scheduled job does comes too late for that.
+ */
+export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, isLive = false): Promise<void> {
+  const refusal = isLive && riskScore > 95 ? { settlegridRefusedUntil: Date.now() + REFUSED_SECONDS * 1000 } : {}
   if (riskScore > 80) {
     logger.warn('fraud.flagged', { ...call, riskScore, reasons })
     finishAfterReply('sdk.fraud_warning', warnBuyer(call, riskScore, reasons))
   }
   await db
     .update(invocations)
-    .set({ metadata: sql`${invocations.metadata} - 'settlegridFraudCheck' || ${JSON.stringify(riskScore > 95 ? { settlegridRefusesKeyChecks: true } : {})}::jsonb`, ...(flagged ? { isFlagged: true } : {}) })
+    .set({ metadata: sql`${invocations.metadata} - 'settlegridFraudCheck' || ${JSON.stringify(refusal)}::jsonb`, ...(flagged ? { isFlagged: true } : {}) })
     .where(and(eq(invocations.id, call.id), isOpen))
 }
 
@@ -53,8 +49,9 @@ const inTime = <T>(work: PromiseLike<T>, ms = STEP_MS) =>
   Promise.race([work, new Promise<never>((_done, fail) => setTimeout(fail, ms, new Error('no answer in time')))])
 
 /**
- * For the scheduled job: does the checks that are still open, the oldest first, for up to a minute. Gives their number.
- * A check stays open until its result is stored. One that fails or gets no answer is left for the next run.
+ * For the scheduled job: does the checks that are still open, for up to a minute, and gives their number. A check stays open
+ * until its result is stored. The call that has waited longest since it was made, or last tried, comes first. So one that
+ * fails or gets no answer is tried again, but after those that were waiting, in the next run too.
  */
 export async function doOpenFraudChecks(): Promise<number> {
   const stopAt = performance.now() + WORK_MS
@@ -65,6 +62,7 @@ export async function doOpenFraudChecks(): Promise<number> {
     for (const { createdAt, keyCreatedAt, keyLastUsedAt, ...call } of calls) {
       if (performance.now() > stopAt) return done
       try {
+        await inTime(noteTry(call.id))
         const past = { ...(await inTime(usageUpTo(call.id))), at: createdAt }
         const check = detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, past })
         await inTime(check.then((result) => closeFraudCheck(call, result)))
@@ -79,24 +77,23 @@ export async function doOpenFraudChecks(): Promise<number> {
   return done
 }
 
+const noteTry = (id: string) =>
+  db.update(invocations).set({ metadata: sql`jsonb_set(${invocations.metadata}, '{settlegridFraudCheck,triedAt}', to_jsonb(${Date.now()}::bigint))` }).where(and(eq(invocations.id, id), isOpen))
+const waitingSince = sql`coalesce(${invocations.metadata} -> 'settlegridFraudCheck' -> 'triedAt', to_jsonb(extract(epoch FROM ${invocations.createdAt}) * 1000))`
+
 /** Only calls that are two minutes old: the request that charged a newer one may still be at work on its check. */
 const openChecks = (failed: string[]) =>
   db
     .select({
-      id: invocations.id,
-      consumerId: invocations.consumerId,
-      toolId: invocations.toolId,
-      developerId: tools.developerId,
-      costCents: invocations.costCents,
-      createdAt: invocations.createdAt,
-      keyCreatedAt: apiKeys.createdAt,
+      ...{ id: invocations.id, consumerId: invocations.consumerId, toolId: invocations.toolId, developerId: tools.developerId },
+      ...{ costCents: invocations.costCents, createdAt: invocations.createdAt, keyCreatedAt: apiKeys.createdAt },
       keyLastUsedAt: sql<string | null>`${invocations.metadata} -> 'settlegridFraudCheck' ->> 'keyLastUsedAt'`,
     })
     .from(invocations)
     .innerJoin(tools, eq(tools.id, invocations.toolId))
     .innerJoin(apiKeys, eq(apiKeys.id, invocations.apiKeyId))
     .where(and(isOpen, sql`${invocations.createdAt} <= now() - interval '2 minutes'`, notInArray(invocations.id, failed)))
-    .orderBy(asc(invocations.createdAt))
+    .orderBy(asc(waitingSince))
     .limit(BATCH)
 
 /**
@@ -117,14 +114,8 @@ async function usageUpTo(id: string): Promise<Omit<PastUsage, 'at'>> {
       amounts: sql<number[]>`to_json((array_agg(${prior.costCents} ORDER BY ${prior.id} = ${invocations.id} DESC, ${prior.createdAt} DESC) FILTER (WHERE ${isSameTool}))[1:20])`,
     })
     .from(invocations)
-    .innerJoin(prior, and(
-      eq(prior.consumerId, invocations.consumerId),
-      sql`${prior.createdAt} <= ${invocations.createdAt}`,
-      within('24 hours'),
-      sql`${prior.costCents} > 0`,
-      eq(prior.isTest, false),
-      sql`${prior.metadata} ->> 'proxy' IS DISTINCT FROM 'true'`,
-    ))
+    .innerJoin(prior, and(eq(prior.consumerId, invocations.consumerId), sql`${prior.createdAt} <= ${invocations.createdAt}`, within('24 hours'),
+      sql`${prior.costCents} > 0`, eq(prior.isTest, false), sql`${prior.metadata} ->> 'proxy' IS DISTINCT FROM 'true'`))
     .where(eq(invocations.id, id))
   return usage
 }

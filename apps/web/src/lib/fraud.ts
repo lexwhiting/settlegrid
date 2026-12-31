@@ -321,7 +321,7 @@ export async function detectFraud(params: {
 
 // ── What follows from a high score ──────────────────────────────────────────
 
-const REFUSED_SECONDS = 60
+export const REFUSED_SECONDS = 60
 const WARNED_SECONDS = 24 * 60 * 60
 
 /**
@@ -332,9 +332,12 @@ export async function refuseKeyChecks(consumerId: string): Promise<void> {
   await getRedis().set(`fraud:refused:${consumerId}`, '1', { ex: REFUSED_SECONDS })
 }
 
-/** Whether Redis or a stored call of the last minute says so, since either may have missed it. Fails if the calls can't be read. */
+/**
+ * Whether Redis or a stored call says so, since either may have missed it. Fails if the calls can't be read. A call is scored
+ * within the minute that /sdk/meter can run, and the refusal lasts a minute from then: so only the last two minutes matter.
+ */
 export async function areKeyChecksRefused(consumerId: string): Promise<boolean> {
-  const refuses = sql`${invocations.createdAt} > now() - interval '1 minute' AND ${invocations.metadata} ->> 'settlegridRefusesKeyChecks' = 'true'`
+  const refuses = sql`${invocations.createdAt} > now() - interval '2 minutes' AND ${invocations.metadata} -> 'settlegridRefusedUntil' > to_jsonb(${Date.now()}::bigint)`
   const [inRedis, calls] = await Promise.all([
     tryRedis(() => getRedis().exists(`fraud:refused:${consumerId}`)),
     db.select({ id: invocations.id }).from(invocations).where(and(eq(invocations.consumerId, consumerId), refuses)).limit(1),

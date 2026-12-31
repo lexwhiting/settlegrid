@@ -45,8 +45,6 @@ vi.mock('@/lib/redis', () => {
     },
     del: (key: string) => (entries.delete(key) ? 1 : 0),
     incr: (key: string) => change<number>(key, (n = 0) => n + 1),
-    incrby: (key: string, by: number) => change<number>(key, (n = 0) => n + by),
-    decrby: (key: string, by: number) => change<number>(key, (n = 0) => n - by),
     incrbyfloat: (key: string, by: number) => change<number>(key, (n = 0) => n + by),
     expire: (key: string, seconds: number, option?: 'NX') => {
       const entry = read(key)
@@ -62,17 +60,12 @@ vi.mock('@/lib/redis', () => {
   }
   type Command = (...args: unknown[]) => unknown
   const client = {
-    ...Object.fromEntries(
-      Object.entries(commands).map(([name, run]) => [
-        name,
-        async (...args: unknown[]) => {
-          if (holder.isStoreSilent) await new Promise(() => {})
-          if (holder.isStoreDown) throw new Error('store down')
-          if (holder.sendsTwice) (run as Command)(...args) // the client does this if the answer is lost
-          return (run as Command)(...args)
-        },
-      ]),
-    ),
+    ...Object.fromEntries(Object.entries(commands).map(([name, run]) => [name, async (...args: unknown[]) => {
+      if (holder.isStoreSilent) await new Promise(() => {})
+      if (holder.isStoreDown) throw new Error('store down')
+      if (holder.sendsTwice) (run as Command)(...args) // the client does this if the answer is lost
+      return (run as Command)(...args)
+    }])),
     pipeline: () => {
       const queue: (() => unknown)[] = []
       return new Proxy({}, {
@@ -88,13 +81,8 @@ vi.mock('@/lib/redis', () => {
   return { getRedis: () => client, tryRedis: (run: () => Promise<unknown>) => run().catch(() => null) }
 })
 vi.mock('@/lib/crypto', () => ({ apiKeyHashCandidates: (key: string) => [key] }))
-vi.mock('@/lib/rate-limit', () => ({
-  sdkLimiter: {},
-  apiLimiter: {},
-  checkRateLimit: async () => ({ success: true }),
-  checkTieredRateLimit: async () => ({ success: true }),
-  getClientIp: () => '203.0.113.9',
-}))
+const allow = vi.hoisted(() => async () => ({ success: true }))
+vi.mock('@/lib/rate-limit', () => ({ sdkLimiter: {}, apiLimiter: {}, checkRateLimit: allow, checkTieredRateLimit: allow, getClientIp: () => '203.0.113.9' }))
 vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: () => ({ subject: 's', html: 'h' }), baseEmailTemplate: () => '', accountLockedEmail: vi.fn(), sendEmail: vi.fn() }))
 vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn(async () => undefined), notifyDeveloper: vi.fn(async () => undefined) }))
 vi.mock('@/lib/cron-auth', () => ({ verifyCronAuth: () => 'ok' }))
@@ -104,6 +92,7 @@ vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: 
 import { settlegrid, RateLimitedError } from '@settlegrid/mcp'
 import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
 import { POST as meter } from '@/app/api/sdk/meter/route'
+import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/route'
 import { POST as proxy } from '@/app/api/proxy/[slug]/route'
 import { GET as detectAnomalies } from '@/app/api/cron/anomaly-detection/route'
 import { invocations } from '@/lib/db/schema'
@@ -123,13 +112,11 @@ beforeAll(async () => {
   await pg.exec(`
     CREATE TABLE developers (id uuid PRIMARY KEY, slug text, tier text DEFAULT 'free', is_founding_member boolean DEFAULT false,
       balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz);
-    CREATE TABLE tools (id uuid PRIMARY KEY, developer_id uuid, slug text, name text, category text, proxy_endpoint text,
-      status text DEFAULT 'active', pricing_config jsonb,
+    CREATE TABLE tools (id uuid PRIMARY KEY, developer_id uuid, slug text, name text, category text, proxy_endpoint text, status text DEFAULT 'active', pricing_config jsonb,
       total_invocations integer DEFAULT 0, total_revenue_cents integer DEFAULT 0, verified boolean DEFAULT false, updated_at timestamptz);
     CREATE TABLE consumers (id uuid PRIMARY KEY, email text, global_balance_cents integer NOT NULL DEFAULT 0);
     CREATE TABLE consumer_tool_balances (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid, tool_id uuid,
-      balance_cents integer NOT NULL, spending_limit_cents integer, spending_limit_period text,
-      current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz);
+      balance_cents integer NOT NULL, spending_limit_cents integer, spending_limit_period text, current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz);
     CREATE TABLE api_keys (id uuid PRIMARY KEY, consumer_id uuid, tool_id uuid, key_hash text, status text DEFAULT 'active',
       is_test_key boolean DEFAULT false, ip_allowlist jsonb, last_used_at timestamptz, created_at timestamptz DEFAULT now());
     CREATE TABLE invocations (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tool_id uuid, consumer_id uuid, api_key_id uuid,
@@ -147,17 +134,13 @@ beforeEach(async () => {
   vi.mocked(sendNotificationEmail).mockClear()
   await pg.exec(`
     TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
-    INSERT INTO developers (id) VALUES ('${DEV}');
+    INSERT INTO developers (id) VALUES ('${DEV}'); INSERT INTO consumers (id, email) VALUES ('${BUYER}', 'buyer@example.com');
     INSERT INTO tools (id, developer_id, slug, pricing_config) VALUES ('${TOOL}', '${DEV}', 'my-tool', '{"defaultCostCents":5}');
-    INSERT INTO consumers (id, email) VALUES ('${BUYER}', 'buyer@example.com');
     INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
     INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 10000);
   `)
 })
-afterEach(() => {
-  vi.unstubAllGlobals()
-  vi.useRealTimers()
-})
+afterEach(() => void vi.unstubAllGlobals().useRealTimers())
 
 const post = (path: string, body: unknown) =>
   new NextRequest(`https://settlegrid.ai/api/sdk/${path}`, { method: 'POST', headers: { 'x-api-key': KEY }, body: JSON.stringify(body) })
@@ -179,10 +162,9 @@ async function calls(count: number, seconds: number) {
   return { statuses, last }
 }
 async function books() {
-  const { rows } = await pg.query(`SELECT b.balance_cents AS buyer, d.balance_cents AS developer,
+  return (await pg.query(`SELECT b.balance_cents AS buyer, d.balance_cents AS developer,
     (SELECT count(*)::int FROM invocations) AS calls, (SELECT count(*)::int FROM invocations WHERE is_flagged) AS flagged
-    FROM consumer_tool_balances b, developers d`)
-  return rows[0]
+    FROM consumer_tool_balances b, developers d`)).rows[0]
 }
 const emails = () => vi.mocked(sendNotificationEmail).mock.calls.length
 
@@ -246,16 +228,13 @@ describe('the fraud check on the SDK path', () => {
 
   it('sends the warning also if the answer to its claim is lost', async () => {
     await calls(100, 0.5)
-    expect(emails()).toBe(0)
     holder.sendsTwice = true
+    expect(emails()).toBe(0)
     await calls(5, 0.5)
     expect(emails()).toBe(1)
   }, 20_000)
 
-  it.each([
-    ['fails first and then works', true],
-    ['works first and then fails', false],
-  ])('sends the buyer one warning a day if its store %s', async (_name, failsFirst) => {
+  it.each([['fails first and then works', true], ['works first and then fails', false]])('sends the buyer one warning a day if its store %s', async (_name, failsFirst) => {
     for (const isStoreDown of [failsFirst, !failsFirst]) {
       holder.isStoreDown = isStoreDown
       await calls(110, 0.5)
@@ -275,11 +254,9 @@ describe('the fraud check on the SDK path', () => {
     expect((await charge(extra)).status).toBe(200)
   }
   const refuseUpdates = (which = '') =>
-    pg.exec(`
-      DROP FUNCTION IF EXISTS refuse CASCADE;
+    pg.exec(`DROP FUNCTION IF EXISTS refuse CASCADE;
       CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
-      CREATE TRIGGER refuse BEFORE UPDATE ON invocations FOR EACH ROW ${which} EXECUTE FUNCTION refuse();
-    `)
+      CREATE TRIGGER refuse BEFORE UPDATE ON invocations FOR EACH ROW ${which} EXECUTE FUNCTION refuse();`)
   it.each([
     ['the server stops right after the charge', chargeAndStop],
     ['the result cannot be stored', (extra: object) => refuseUpdates().then(() => chargeAndStop(extra, 0)).then(() => pg.exec('DROP FUNCTION refuse CASCADE'))],
@@ -317,8 +294,7 @@ describe('the fraud check on the SDK path', () => {
 
   const open = '{"settlegridFraudCheck":{"keyLastUsedAt":null}}'
   const add = (count: number, { metadata = '{}', cost = 5, test = false, buyer = BUYER, ago = '72 hours 1 second' }) =>
-    pg.exec(`
-      INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents, is_test, metadata, created_at)
+    pg.exec(`INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents, is_test, metadata, created_at)
       SELECT '${TOOL}', '${buyer}', '${KEY_ID}', 'search', ${cost}, ${test}, '${metadata}', now() - interval '${ago}' FROM generate_series(1, ${count})`)
 
   it('gets to every open check, however old, also past a batch of them that fails and one that gets no answer', async () => {
@@ -335,6 +311,21 @@ describe('the fraud check on the SDK path', () => {
     await runJob()
     await vi.waitFor(async () => expect(await openChecks()).toEqual([{ n: 0 }]), 10_000)
   }, 30_000)
+
+  it('gets to a later check in the next run if the oldest ones fail and take up the whole minute', async () => {
+    await add(3, { cost: 7, ago: '40 days', metadata: open })
+    await add(1, { metadata: open })
+    await refuseUpdates(`WHEN (OLD.cost_cents = 7 AND NEW.metadata -> 'settlegridFraudCheck' IS NULL)`)
+    const now = performance.now.bind(performance)
+    const failures = () => vi.mocked(logger.error).mock.calls.filter(([what]) => what === 'fraud.open_check_failed').length
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + 25_000 * failures())
+    for (const n of [4, 3]) {
+      await runJob()
+      expect(await openChecks()).toEqual([{ n }])
+    }
+    clock.mockRestore()
+    await pg.exec('DROP FUNCTION refuse CASCADE')
+  })
 
   it.each([
     ["the buyer's paid calls just before", 1, {}],
@@ -376,6 +367,26 @@ describe('the fraud check on the SDK path', () => {
     await calls(100, 0.5)
     holder.stuckResults = 1
     expect(await (await inTime(charge()))?.json()).toMatchObject({ success: true, rateLimited: true })
+  })
+
+  it('refuses the key check for a minute from when the score is ready, also if that takes long and only the database stores it', async () => {
+    holder.isStoreDown = true
+    await calls(100, 0.1)
+    holder.isStoreSilent = true
+    const answer = charge(theCall)
+    await vi.waitFor(async () => expect(await books()).toMatchObject({ calls: 101 }))
+    vi.setSystemTime(Date.now() + 40_000)
+    expect(await (await answer).json()).toMatchObject({ rateLimited: true })
+    for (const [seconds, status] of [[59, 429], [2, 200]]) {
+      vi.setSystemTime(Date.now() + seconds * 1000)
+      expect((await checkKey()).status).toBe(status)
+    }
+  })
+
+  it('takes no notes about a call from its metadata', async () => {
+    const metadata = { mine: 1, settlegridFraudCheck: {}, settlegridRefusedUntil: Date.now() + 60_000 }
+    for (const costCents of [0, 5]) expect((await meterWithMetadata(post('meter-with-metadata', { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents, metadata }))).status).toBe(200)
+    expect((await pg.query('SELECT DISTINCT metadata FROM invocations')).rows).toEqual([{ metadata: { mine: 1 } }])
   })
 
   it('tells the caller again, when a charge is repeated, that the key checks are refused', async () => {
