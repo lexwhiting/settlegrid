@@ -386,10 +386,6 @@ export function getDrainChannelAddress(): string | undefined {
 export function isAp2SettlementEnabled(value = process.env.AP2_SETTLEMENT_ENABLED): boolean {
   return value === 'true'
 }
-/** ACP is off by default. ACP_STRIPE_KEY alone does not turn it on. */
-export function isAcpSettlementEnabled(value = process.env.ACP_SETTLEMENT_ENABLED): boolean {
-  return value === 'true'
-}
 export function isUcpSettlementEnabled(): boolean {
   return process.env.UCP_SETTLEMENT_ENABLED === 'true'
 }

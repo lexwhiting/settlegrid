@@ -32,7 +32,7 @@ import { minimizeInvocationMetadata } from '@/lib/settlement/invocations-payer-m
 import { parseCircleNanoProof } from '@settlegrid/mcp'
 import { isAp2Request, validateAp2Payment, generateAp2_402Response } from '@/lib/ap2-proxy'
 import { isVisaTapRequest, validateVisaTapPayment, generateVisaTap402Response } from '@/lib/visa-tap-proxy'
-import { isAcpRequest, validateAcpPayment, generateAcp402Response } from '@/lib/acp-proxy'
+import { isAcpRequest } from '@/lib/acp-proxy'
 import { isUcpRequest, isUcpEnabled, validateUcpPayment, generateUcp402Response } from '@/lib/ucp-proxy'
 import { isMastercardRequest, isMastercardEnabled, mastercardAdapter, validateMastercardPayment, generateMastercard402Response } from '@/lib/mastercard-proxy'
 import { isCircleNanoRequest, validateCircleNanoCredentialString, generateCircleNano402Response } from '@/lib/circle-nano-proxy'
@@ -54,7 +54,6 @@ import {
   isVisaTapEnabled,
   isAcpEnabled,
   isAp2SettlementEnabled,
-  isAcpSettlementEnabled,
   isUcpSettlementEnabled,
   isDrainSettlementEnabled,
   isVisaTapSettlementEnabled,
@@ -550,8 +549,8 @@ async function tryUnifiedAdapterDispatch(
       return handleAp2Proxy(request, slug, requestId, startTime)
     case 'visa-tap':
       return handleVisaTapProxy(request, slug, requestId, startTime)
-    case 'acp': // like the chain below: handleAcpProxy checks the ACP switch first
-      return handleAcpProxy(request, slug, requestId, startTime)
+    case 'acp':
+      return refuseAcp(slug, requestId)
     case 'ucp':
       return handleProtocolProxy(request, slug, requestId, startTime, 'ucp')
     case 'mastercard-vi':
@@ -665,9 +664,9 @@ async function handleProxy(
       return handleAp2Proxy(request, slug, requestId, startTime)
     }
 
-    // 6. ACP (Agentic Commerce Protocol — Stripe + OpenAI): the same handler as in the unified dispatch
+    // 6. ACP (Agentic Commerce Protocol — Stripe + OpenAI)
     if (isAcpEnabled() && isAcpRequest(request)) {
-      return handleAcpProxy(request, slug, requestId, startTime)
+      return refuseAcp(slug, requestId)
     }
 
     // 7. UCP (Universal Commerce Protocol)
@@ -2571,59 +2570,13 @@ async function handleVisaTapProxy(
 
 // ─── ACP Proxy Handler ──────────────────────────────────────────────────────
 
-async function handleAcpProxy(
-  request: NextRequest,
-  slug: string,
-  requestId: string,
-  startTime: number
-): Promise<NextResponse> {
-  // Off by default, like the other methods with an *_SETTLEMENT_ENABLED switch.
-  // Refused before the payment is looked up and before the tool is called.
-  if (!isAcpSettlementEnabled()) {
-    logger.info('proxy.acp_settlement_not_configured', { slug, requestId })
-    return errorResponse('ACP settlement is not currently available on this SettleGrid instance.', 503, 'SETTLEMENT_NOT_CONFIGURED', requestId)
-  }
-
-  const lookup = await lookupToolBySlug(slug, requestId)
-  if (!lookup.ok) return lookup.error
-  const { toolRow } = lookup
-
-  const costCents = getCostCents(toolRow.pricingConfig)
-
-  const acpResult = await validateAcpPayment(request, {
-    slug: toolRow.slug,
-    costCents,
-    displayName: toolRow.name,
-    recipientId: process.env.ACP_RECIPIENT_ID,
-  })
-
-  if (!acpResult.valid) {
-    logger.info('proxy.acp_payment_required', {
-      slug,
-      costCents,
-      errorCode: acpResult.error?.code,
-      requestId,
-    })
-
-    const acpResponse = generateAcp402Response(toolRow.slug, costCents, toolRow.name)
-    const body = await acpResponse.text()
-    const headers = new Headers(acpResponse.headers)
-    if (requestId) headers.set('x-request-id', requestId)
-    return new NextResponse(body, { status: 402, headers })
-  }
-
-  return forwardAndBill(
-    request, toolRow, 'acp', costCents, slug, requestId, startTime,
-    acpResult.paymentIntentId ?? acpResult.checkoutSessionId,
-    acpResult.customerId,
-    {
-      ...(acpResult.checkoutSessionId ? { 'X-SettleGrid-ACP-Session-Id': acpResult.checkoutSessionId } : {}),
-    },
-    {
-      acpCheckoutSessionId: acpResult.checkoutSessionId ?? null,
-      acpPaymentIntentId: acpResult.paymentIntentId ?? null,
-    }
-  )
+/**
+ * ACP is off, and no setting turns it on: this version has no code that takes an ACP payment.
+ * A request is refused before Stripe or the tool is called, also when ACP_STRIPE_KEY is set.
+ */
+function refuseAcp(slug: string, requestId: string): NextResponse {
+  logger.info('proxy.acp_settlement_not_configured', { slug, requestId })
+  return errorResponse('ACP settlement is not currently available on this SettleGrid instance.', 503, 'SETTLEMENT_NOT_CONFIGURED', requestId)
 }
 
 // ─── Generic Protocol Proxy Handler (UCP, Mastercard, Circle Nano) ──────────

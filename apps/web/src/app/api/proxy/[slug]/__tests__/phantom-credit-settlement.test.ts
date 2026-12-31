@@ -20,7 +20,7 @@
  * credit + forward → this test FAILS RED. So a green run proves predicate
  * distinctness, not merely a 503.
  *
- * POSITIVE GUARDS (no regression): ACP + x402 (real-money rails) still credit;
+ * POSITIVE GUARDS (no regression): x402 (a real-money rail) still credits, ACP is off;
  * Mastercard-VI still 503s via its OWN detection-stub path (never gated by us).
  *
  * Template: the real-POST-with-mocks x402-proxy-settlement.test.ts — drives the
@@ -34,7 +34,6 @@ import type { NextRequest } from 'next/server'
 const PAYER = '0x' + '2'.repeat(40)
 const RECIPIENT = '0x' + '1'.repeat(40)
 
-const acp = vi.hoisted(() => ({ on: false }))
 const H = vi.hoisted(() => {
   // lookupToolBySlug: db.select().from().innerJoin().where().limit() → [toolRow]
   const selectLimit = vi.fn()
@@ -127,11 +126,6 @@ const H = vi.hoisted(() => {
 })
 
 vi.mock('@/lib/db', () => ({ db: H.db }))
-// The real switches, except in the one test where ACP is on.
-vi.mock('@/lib/env', async (original) => {
-  const env = await original<typeof import('@/lib/env')>()
-  return { ...env, isAcpSettlementEnabled: () => acp.on || env.isAcpSettlementEnabled() }
-})
 vi.mock('@/lib/redis', () => ({
   getRedis: () => ({ get: vi.fn(), set: vi.fn(), del: vi.fn() }),
   tryRedis: async () => null,
@@ -321,7 +315,6 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  acp.on = false
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
 })
@@ -358,9 +351,8 @@ describe('phantom-credit dark-gate — 8 no-money rails refuse-503 with routing 
 })
 
 describe('phantom-credit dark-gate — positive guards (no regression on real-money / always-503 rails)', () => {
-  it('ACP (real Stripe money) still forwards + credits once it is switched on', async () => {
+  it('ACP is off: a valid payment → 503, NO lookup, NO credit, NO upstream forward', async () => {
     vi.stubEnv('ACP_STRIPE_KEY', 'sk_test_acp') // isAcpEnabled routing gate
-    acp.on = true
     H.acpReq.mockReturnValue(true)
     H.acpValidate.mockResolvedValue({
       valid: true,
@@ -369,9 +361,11 @@ describe('phantom-credit dark-gate — positive guards (no regression on real-mo
       customerId: 'cus_1',
     })
     const res = await callPost(makeReq())
-    expect(res.status).toBe(200)
-    expect(globalThis.fetch).toHaveBeenCalledTimes(1) // forwarded
-    expect(H.dbUpdate).toHaveBeenCalled() // legacy dev+tool credit issued
+    expect(res.status).toBe(503)
+    expect((await res.json()).code).toBe('SETTLEMENT_NOT_CONFIGURED')
+    expect(H.acpValidate).not.toHaveBeenCalled()
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+    expect(H.dbUpdate).not.toHaveBeenCalled()
   })
 
   it('x402 (real on-chain money) still settles + credits — NOT gated', async () => {

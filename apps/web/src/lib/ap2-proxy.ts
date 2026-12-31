@@ -4,6 +4,7 @@
  * @see packages/mcp/src/adapters/ap2.ts
  */
 
+import { createHash } from 'node:crypto'
 import {
   AP2Adapter,
   isAp2Request as isAp2RequestCore,
@@ -46,6 +47,8 @@ export async function validateAp2Payment(
  * which receive the VDC in `paymentContext.payment.proof` rather than in
  * request headers. Injects the same env-derived secret + enablement +
  * logger as the request-based wrapper, so both paths validate identically.
+ * The transaction id is made from the credential, so one that is sent again
+ * is the same transaction: settle records it once.
  */
 export async function validateAp2CredentialString(
   credential: string | null,
@@ -53,12 +56,13 @@ export async function validateAp2CredentialString(
 ): Promise<Ap2PaymentResult> {
   // Same enablement-gated fetch as validateAp2Payment (see note there).
   const enabled = isAp2Enabled()
-  return validateAp2CredentialStringCore(credential, {
+  const result = await validateAp2CredentialStringCore(credential, {
     enabled,
     toolConfig,
     signingSecret: enabled ? getAp2SigningSecret() : '',
     logger: appLogger,
   })
+  return result.valid ? { ...result, transactionId: createHash('sha256').update(`ap2:${credential}`).digest('hex') } : result
 }
 
 export function generateAp2_402Response(

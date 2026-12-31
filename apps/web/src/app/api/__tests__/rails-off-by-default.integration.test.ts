@@ -1,9 +1,8 @@
 /**
- * ACP and AP2 stay off until their *_SETTLEMENT_ENABLED switch is exactly "true", also when
- * their keys are set. Real routes, adapters, credentials and queries on pglite, with a
- * test-only SQL fixture. Redis, the ledger and the outside servers are stand-ins. No
- * settlement switch or key is set in the environment: lib/env's readers stand in for the
- * keys, and for a switch that is on.
+ * ACP is off. AP2 stays off until its switch is exactly "true". Both also when their keys are
+ * set. Real routes, adapters, credentials, queries and ledger on pglite, with a test-only SQL
+ * fixture. Redis and the outside servers are stand-ins. No settlement switch or key is set in
+ * the environment: lib/env's readers stand in for the keys, and for a switch that is on.
  */
 import { randomUUID } from 'node:crypto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -15,10 +14,9 @@ const H = vi.hoisted(() => ({
   db: null as unknown,
   /** Every outside server that was called. */
   called: [] as string[],
-  ledger: vi.fn(async () => {}),
   after: [] as Promise<unknown>[],
-  /** Switches that are on. The others go to the real reader, which finds nothing set. */
-  on: { acp: false, ap2: false },
+  /** Whether AP2 is on. If not, the real reader is asked, which finds nothing set. */
+  isAp2On: false,
   /** The proxy's routing mode: the adapter registry, or the older chain of checks. */
   unified: true,
   secret: '',
@@ -38,8 +36,7 @@ vi.mock('@/lib/env', async (original) => {
     isAp2Enabled: () => true,
     getAp2SigningSecret: () => H.secret,
     useUnifiedAdapters: () => H.unified,
-    isAcpSettlementEnabled: () => H.on.acp || env.isAcpSettlementEnabled(),
-    isAp2SettlementEnabled: () => H.on.ap2 || env.isAp2SettlementEnabled(),
+    isAp2SettlementEnabled: () => H.isAp2On || env.isAp2SettlementEnabled(),
   }
 })
 vi.mock('next/server', async (original) => ({
@@ -56,10 +53,6 @@ vi.mock('@/lib/rate-limit', () => ({
   checkTieredRateLimit: async () => ({ success: true }),
 }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
-vi.mock('@/lib/settlement/ledger', async (original) => ({
-  ...(await original<typeof import('@/lib/settlement/ledger')>()),
-  recordSettlementEntry: H.ledger,
-}))
 vi.mock('@/lib/safe-egress', () => ({
   SsrfBlockedError: class SsrfBlockedError extends Error {},
   assertSafeUrlSync: () => {},
@@ -92,14 +85,18 @@ beforeAll(async () => {
     CREATE TABLE invocations (${row}, tool_id uuid, consumer_id uuid, api_key_id uuid, method text, cost_cents int,
       latency_ms int, status text, session_id text, is_test boolean DEFAULT false, referral_code text,
       is_flagged boolean DEFAULT false, metadata jsonb);
+    CREATE TABLE ledger_entries (${row}, account_id uuid NOT NULL, entry_type text NOT NULL, amount_cents int NOT NULL CHECK (amount_cents > 0),
+      currency_code text NOT NULL, category text NOT NULL, operation_id text, batch_id text, counterparty_account_id uuid, description text NOT NULL,
+      metadata jsonb, tax_cents int NOT NULL DEFAULT 0, tax_jurisdiction text, session_id uuid, rail text, protocol text, take_bps int, take_cents int,
+      settlement_status text, settled_at timestamptz, external_ref text, last_reconciled_at timestamptz, credited_at timestamptz,
+      authorization_signals jsonb, authorization_artifact text);
   `)
 }, 60_000)
 
 beforeEach(async () => {
   H.called = []
   H.after = []
-  H.ledger.mockClear()
-  H.on = { acp: false, ap2: false }
+  H.isAp2On = false
   H.unified = true
   vi.mocked(logger.info).mockClear()
   H.secret = randomUUID()
@@ -109,7 +106,7 @@ beforeEach(async () => {
     return Response.json({ id: 'cs_1', payment_status: 'paid', payment_intent: 'pi_1', amount_total: 200, currency: 'usd' })
   })
   await pg.exec(`
-    TRUNCATE developers, tools, invocations;
+    TRUNCATE developers, tools, invocations, ledger_entries;
     INSERT INTO developers (id) VALUES ('${DEV}');
     INSERT INTO tools (id, developer_id, slug, name, proxy_endpoint, pricing_config) VALUES
       ('${TOOL}', '${DEV}', 'demo', 'Demo', 'https://main.example', '{"defaultCostCents":200}');
@@ -139,20 +136,23 @@ const one = async (query: string) => (await pg.query<{ v: number }>(query)).rows
 const earned = () => one('SELECT balance_cents v FROM developers')
 const callsRecorded = () => one('SELECT count(*)::int v FROM invocations')
 
+const ledger = async () => (await pg.query('SELECT operation_id, account_id, rail, amount_cents, settlement_status, settled_at IS NOT NULL AS is_settled FROM ledger_entries ORDER BY operation_id')).rows
+
 const provision = () =>
   skills(post({
     skill: 'provision_credentials',
     params: { consumerId: BUYER, paymentMethodType: 'settlegrid_balance', amountCents: 500, currency: 'USD', merchantId: 'settlegrid_platform' },
   }))
 /** A correctly signed credential, made without the route. */
-const credential = () => provisionCredentials(BUYER, 'settlegrid_balance', 500, 'USD', 'settlegrid_platform').vdc
+const made = (amountCents: number) => provisionCredentials(BUYER, 'settlegrid_balance', amountCents, 'USD', 'settlegrid_platform')
+const credential = () => made(500).vdc
 const ap2Call = () => ({ protocol: 'ap2', toolSlug: 'demo', method: 'default', paymentContext: { payment: { type: 'vdc', proof: credential() } } })
 
 it.each([
   [undefined, false], ['', false], ['false', false], ['1', false], ['TRUE', false], [' true', false], ['true', true],
-])('a switch with the value %j counts as on: %s', async (value, on) => {
-  const { isAcpSettlementEnabled, isAp2SettlementEnabled } = await vi.importActual<typeof import('@/lib/env')>('@/lib/env')
-  expect([isAcpSettlementEnabled(value), isAp2SettlementEnabled(value)]).toEqual([on, on])
+])('the AP2 switch with the value %j counts as on: %s', async (value, on) => {
+  const { isAp2SettlementEnabled } = await vi.importActual<typeof import('@/lib/env')>('@/lib/env')
+  expect(isAp2SettlementEnabled(value)).toBe(on)
 })
 
 describe('when the switches are not set', () => {
@@ -172,27 +172,46 @@ describe('when the switches are not set', () => {
     expect([checked.status, await checked.json()]).toEqual([200, expect.objectContaining({ valid: false, code: 'AP2_NOT_CONFIGURED' })])
     expect((await settle(post(ap2Call()))).status).toBe(503)
     expect((await viaProxy({ 'x-settlegrid-protocol': 'ap2', 'x-ap2-credential': credential() })).status).toBe(503)
-    expect(H.ledger).not.toHaveBeenCalled()
-    expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
+    await Promise.all(H.after)
+    expect([H.called, await earned(), await callsRecorded(), await ledger()]).toEqual([[], 0, 0, []])
   })
 })
 
-describe('when a switch is on', () => {
-  it.each(MODES)('ACP: the checkout is looked up, the tool is called and the developer is credited; AP2 stays off (%s)', async (route) => {
-    H.on.acp = true
-    H.unified = route === 'unified-adapter'
-    expect((await viaProxy({ 'x-acp-token': 'cs_1' })).status).toBe(200)
-    expect(routes()).toEqual([route])
-    expect([H.called, await earned(), await callsRecorded()]).toEqual([['api.stripe.com', 'main.example'], 200, 1])
-    expect((await provision()).status).toBe(503)
-  })
+describe('when the AP2 switch is on', () => {
+  beforeEach(() => void (H.isAp2On = true))
 
-  it('AP2: a credential is given out and accepted; ACP stays off', async () => {
-    H.on.ap2 = true
+  it('a credential is given out and accepted, and ACP stays off', async () => {
     expect((await (await provision()).json()).data.vdc).toBeTruthy()
     expect(await (await verify(post(ap2Call()))).json()).toMatchObject({ valid: true })
-    expect((await settle(post(ap2Call()))).status).toBe(200)
-    expect((await viaProxy({ 'x-acp-token': 'cs_1' })).status).toBe(503)
+    for (const mode of MODES) {
+      H.unified = mode === MODES[0]
+      expect((await viaProxy({ 'x-acp-token': 'cs_1' })).status).toBe(503)
+    }
+    expect([H.called, await earned(), await callsRecorded(), await ledger()]).toEqual([[], 0, 0, []])
+  })
+
+  it('a credential is recorded as settled once, however often it is sent, and settling adds nothing to a balance', async () => {
+    const [call, other] = [ap2Call(), ap2Call()]
+    const replies = await Promise.all([call, call, other, call].map(async (body) => (await settle(post(body))).json()))
+    replies.push(await (await settle(post(call))).json())
+    await Promise.all(H.after)
+    const [first, , second] = replies.map(({ operationId }) => operationId as string)
+    expect(replies.map(({ operationId }) => operationId)).toEqual([first, first, second, first, first])
+    const row = { account_id: DEV, rail: 'ap2', amount_cents: 200, settlement_status: 'settled', is_settled: true }
+    expect(await ledger()).toEqual([first, second].sort().map((operation_id) => ({ operation_id, ...row })))
+    expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
+  })
+
+  it.each([
+    ['is signed with another key', () => { const { vdc } = made(500); H.secret = randomUUID(); return vdc }],
+    ['is changed', () => made(500).vdc.replace(/\.[^.]+\./, (part) => part.replace(/.(.)\.$/, 'A$1.'))],
+    ['is for less than the price', () => made(199).vdc],
+    ['has expired', () => { vi.useFakeTimers({ toFake: ['Date'], now: Date.now() - 30 * 24 * 3600_000 }); const { vdc } = made(500); vi.useRealTimers(); return vdc }],
+    ['is missing', () => undefined],
+  ])('a credential that %s is not settled', async (_name, proof) => {
+    const reply = await settle(post({ ...ap2Call(), paymentContext: { payment: { type: 'vdc', proof: proof() } } }))
+    await Promise.all(H.after)
+    expect([reply.status, H.called, await earned(), await ledger()]).toEqual([402, [], 0, []])
   })
 })
 

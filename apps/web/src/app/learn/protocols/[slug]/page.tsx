@@ -251,7 +251,7 @@ const compare = sg.wrap(async (args: { products: string[] }) => {
     howItWorks:
       'ACP defines a three-party model: the Consumer Agent (acting on behalf of a user), the Service Provider (offering a tool or service), and the Payment Facilitator (Stripe). The consumer agent discovers available services through ACP-compatible registries, evaluates them based on price, quality, and trust signals, and initiates a transaction.\n\nWhen the agent decides to purchase, it sends an ACP transaction request containing the service ID, the user\'s payment authorization, and any negotiated terms. Stripe processes the payment, the service provider fulfills the request, and the agent receives the result — all in a single round-trip.\n\nACP includes built-in dispute resolution, refund flows, and trust scoring. Agents build reputation over time based on payment history and behavior, which service providers can use to offer preferential pricing or priority access.',
     integration:
-      "SettleGrid's ACP support is in development and switched off. The hosted proxy has an ACP adapter that looks up the checkout with Stripe before it calls your tool, but it does not accept ACP payments yet.",
+      "SettleGrid's ACP support is in development and switched off. The hosted proxy recognizes an ACP request, but it does not accept ACP payments yet.",
     detectionHeader: 'Authorization: ACP <transaction-id>',
     identityType: 'acp-transaction',
     paymentType: 'stripe-acp',
