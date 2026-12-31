@@ -258,7 +258,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
             ...(fromTool ? {} : { collectedFrom: 'global' }),
             // For the reply to a repeat of this call.
             ...(body.idempotencyKey ? { remainingBalanceCents } : {}),
-            ...openFraudCheck(keyInfo?.lastUsedAt),
+            ...openFraudCheck(id, keyInfo?.lastUsedAt),
           },
         })
         .onConflictDoNothing({ target: invocations.id })

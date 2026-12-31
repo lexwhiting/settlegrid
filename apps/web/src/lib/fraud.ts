@@ -27,15 +27,9 @@ export interface FraudResult {
   riskScore: number // 0-100
 }
 
-/** A buyer's use up to a call that is checked later, by when the counters have moved on. */
-export interface PastUsage {
-  at: Date
-  callsPerMinute: number
-  callsPerHour: number
-  centsPerHour: number
-  isDuplicate: boolean
-  amounts: number[] // of the last 20 calls to the tool within 24 hours, the latest first
-}
+/** A buyer's use up to a call that is checked later, by when the counters have moved on. The amounts are those of the last
+ * 20 calls to the tool within 24 hours, the latest first. */
+export type PastUsage = { at: Date; isDuplicate: boolean; amounts: number[] } & Record<'callsPerMinute' | 'callsPerHour' | 'centsPerHour', number>
 
 /** Runs Redis commands. Together they get half a second: one that fails or is late gives null, and the counters in memory are used. */
 function redisForHalfASecond() {
@@ -317,7 +311,6 @@ export async function detectFraud(params: {
 }
 
 // ── What follows from a high score ──────────────────────────────────────────
-
 export const REFUSED_SECONDS = 60
 const WARNED_SECONDS = 24 * 60 * 60
 
@@ -329,7 +322,7 @@ export async function refuseKeyChecks(consumerId: string): Promise<void> {
 /** Whether Redis or a stored call says so, since either may have missed it. Fails if the calls can't be read. A call is scored
  * within the minute that /sdk/meter can run, and the refusal lasts a minute from then: so only the last two minutes matter. */
 export async function areKeyChecksRefused(consumerId: string): Promise<boolean> {
-  const refuses = sql`${invocations.createdAt} > now() - interval '2 minutes' AND ${invocations.metadata} -> 'settlegridRefusedUntil' > to_jsonb(${Date.now()}::bigint)`
+  const refuses = sql`${invocations.createdAt} > now() - interval '2 minutes' AND ${invocations.metadata} #>> '{settlegrid,id}' = ${invocations.id}::text AND ${invocations.metadata} #> '{settlegrid,refusedUntil}' > to_jsonb(${Date.now()}::bigint)`
   const [inRedis, calls] = await Promise.all([
     tryRedis(() => getRedis().exists(`fraud:refused:${consumerId}`)),
     db.select({ id: invocations.id }).from(invocations).where(and(eq(invocations.consumerId, consumerId), refuses)).limit(1),

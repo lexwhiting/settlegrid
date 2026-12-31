@@ -1,9 +1,6 @@
 /**
- * What the fraud check does to charges on the SDK path. Runs the real validate-key and
- * meter routes on pglite with the real fraud check, one case each with the real proxy, SDK and
- * anomaly detection job.
- * Redis is a stand-in that expires keys by the faked clock. Rate limits, key hashing,
- * email and logging are faked.
+ * What the fraud check does to charges on the SDK path: the real routes, fraud check, SDK, proxy and anomaly detection job on
+ * pglite. Redis is a stand-in that expires keys by the faked clock. Rate limits, key hashing, email and logging are faked.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
@@ -25,15 +22,13 @@ vi.mock('@/lib/db', () => ({
 vi.mock('@/lib/redis', () => {
   const { entries } = holder
   const read = (key: string) => {
-    const entry = entries.get(key)
-    if (entry && entry.until <= Date.now()) entries.delete(key)
+    if ((entries.get(key)?.until ?? 0) <= Date.now()) entries.delete(key)
     return entries.get(key)
   }
   const change = <T>(key: string, by: (old: T | undefined) => T) => {
-    const entry = read(key)
-    const value = by(entry?.value as T | undefined)
-    entries.set(key, { value, until: entry?.until ?? Infinity })
-    return value
+    const { value: old, until = Infinity } = read(key) ?? {}
+    entries.set(key, { value: by(old as T | undefined), until })
+    return entries.get(key)!.value as T
   }
   const commands = {
     exists: (key: string) => (read(key) ? 1 : 0),
@@ -110,15 +105,13 @@ beforeAll(async () => {
   pg = new PGlite()
   holder.db = drizzle(pg)
   await pg.exec(`
-    CREATE TABLE developers (id uuid PRIMARY KEY, slug text, tier text DEFAULT 'free', is_founding_member boolean DEFAULT false,
-      balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz);
+    CREATE TABLE developers (id uuid PRIMARY KEY, slug text, tier text DEFAULT 'free', is_founding_member boolean DEFAULT false, balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz);
     CREATE TABLE tools (id uuid PRIMARY KEY, developer_id uuid, slug text, name text, category text, proxy_endpoint text, status text DEFAULT 'active', pricing_config jsonb,
       total_invocations integer DEFAULT 0, total_revenue_cents integer DEFAULT 0, verified boolean DEFAULT false, updated_at timestamptz);
     CREATE TABLE consumers (id uuid PRIMARY KEY, email text, global_balance_cents integer NOT NULL DEFAULT 0);
     CREATE TABLE consumer_tool_balances (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid, tool_id uuid,
       balance_cents integer NOT NULL, spending_limit_cents integer, spending_limit_period text, current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz);
-    CREATE TABLE api_keys (id uuid PRIMARY KEY, consumer_id uuid, tool_id uuid, key_hash text, status text DEFAULT 'active',
-      is_test_key boolean DEFAULT false, ip_allowlist jsonb, last_used_at timestamptz, created_at timestamptz DEFAULT now());
+    CREATE TABLE api_keys (id uuid PRIMARY KEY, consumer_id uuid, tool_id uuid, key_hash text, status text DEFAULT 'active', is_test_key boolean DEFAULT false, ip_allowlist jsonb, last_used_at timestamptz, created_at timestamptz DEFAULT now());
     CREATE TABLE invocations (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tool_id uuid, consumer_id uuid, api_key_id uuid,
       method text, cost_cents integer, latency_ms integer, status text, session_id text, is_test boolean DEFAULT false,
       referral_code text, is_flagged boolean DEFAULT false, metadata jsonb, created_at timestamptz DEFAULT now());
@@ -162,9 +155,8 @@ async function calls(count: number, seconds: number) {
   return { statuses, last }
 }
 async function books() {
-  return (await pg.query(`SELECT b.balance_cents AS buyer, d.balance_cents AS developer,
-    (SELECT count(*)::int FROM invocations) AS calls, (SELECT count(*)::int FROM invocations WHERE is_flagged) AS flagged
-    FROM consumer_tool_balances b, developers d`)).rows[0]
+  return (await pg.query(`SELECT b.balance_cents AS buyer, d.balance_cents AS developer, i.* FROM consumer_tool_balances b, developers d,
+    (SELECT count(*)::int AS calls, (count(*) FILTER (WHERE is_flagged))::int AS flagged FROM invocations) i`)).rows[0]
 }
 const emails = () => vi.mocked(sendNotificationEmail).mock.calls.length
 
@@ -172,8 +164,7 @@ describe('the fraud check on the SDK path', () => {
   it('leaves a buyer alone who makes a call every 10 seconds, however long that goes on', async () => {
     expect((await calls(520, 10)).statuses).toEqual({ 200: 520 })
     expect(await books()).toEqual({ buyer: 10000 - 520 * 5, developer: 520 * 5, calls: 520, flagged: 0 })
-    expect((await checkKey()).status).toBe(200)
-    expect(emails()).toBe(0)
+    expect([(await checkKey()).status, emails()]).toEqual([200, 0])
   }, 60_000)
 
   it('charges and flags the calls of a burst, and refuses the key check for the next minute', async () => {
@@ -187,7 +178,6 @@ describe('the fraud check on the SDK path', () => {
     vi.setSystemTime(Date.now() + 61_000)
     expect((await checkKey()).status).toBe(200)
   })
-
   it.each([
     ['calls that the buyer cannot pay', { costCents: 9_000_000 }, 402, 0],
     ['one call that is sent again and again', { idempotencyKey: 'the-same-call-0001' }, 200, 1],
@@ -195,16 +185,13 @@ describe('the fraud check on the SDK path', () => {
     for (let i = 0; i < 110; i++) expect((await charge(extra)).status).toBe(status)
     expect((await charge()).status).toBe(200)
     expect(await books()).toEqual({ buyer: 10000 - (charged + 1) * 5, developer: (charged + 1) * 5, calls: charged + 1, flagged: 0 })
-    expect((await checkKey()).status).toBe(200)
-    expect(emails()).toBe(0)
+    expect([(await checkKey()).status, emails()]).toEqual([200, 0])
   })
 
   it('does not count unpaid calls through the proxy against the buyer', async () => {
     const [proxied, proxyKey] = [id(5), 'sg_live_key_for_the_proxied_tool']
-    await pg.exec(`
-      INSERT INTO tools (id, developer_id, slug, name, proxy_endpoint, pricing_config) VALUES ('${proxied}', '${DEV}', 'proxied', 'Proxied', 'https://tool.example', '{"defaultCostCents":60}');
-      INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${id(6)}', '${BUYER}', '${proxied}', '${proxyKey}');
-    `)
+    await pg.exec(`INSERT INTO tools (id, developer_id, slug, name, proxy_endpoint, pricing_config) VALUES ('${proxied}', '${DEV}', 'proxied', 'Proxied', 'https://tool.example', '{"defaultCostCents":60}');
+      INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${id(6)}', '${BUYER}', '${proxied}', '${proxyKey}')`)
     for (let i = 0; i < 110; i++) {
       const request = new NextRequest('https://settlegrid.ai/api/proxy/proxied', { method: 'POST', headers: { 'x-api-key': proxyKey }, body: '{}' })
       expect((await proxy(request, { params: Promise.resolve({ slug: 'proxied' }) })).status).toBe(402)
@@ -245,7 +232,7 @@ describe('the fraud check on the SDK path', () => {
   const theCall = { idempotencyKey: 'the-same-call-0001', costCents: 5000 }
   const runJob = () => detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
   const twoMinutesPass = () => pg.exec(`UPDATE invocations SET created_at = created_at - interval '2 minutes'`)
-  const openChecks = async () => (await pg.query<{ n: number }>(`SELECT count(*)::int AS n FROM invocations WHERE metadata -> 'settlegridFraudCheck' IS NOT NULL`)).rows
+  const openChecks = async () => (await pg.query<{ n: number }>(`SELECT count(*)::int AS n FROM invocations WHERE metadata #> '{settlegrid,fraudCheck}' IS NOT NULL`)).rows
 
   /** The charge is stored, and the result of its check never is: as if the server stopped there. */
   async function chargeAndStop(extra = {}, stuckResults = 1) {
@@ -286,18 +273,17 @@ describe('the fraud check on the SDK path', () => {
     await twoMinutesPass()
     await runJob()
     expect(await openChecks()).toEqual([{ n: 0 }])
-    expect(await books()).toMatchObject({ calls: 1, flagged: 0 })
-    expect(emails()).toBe(0)
+    expect([await books(), emails()]).toEqual([expect.objectContaining({ calls: 1, flagged: 0 }), 0])
   })
 
-  const open = '{"settlegridFraudCheck":{"keyLastUsedAt":null}}'
-  const add = (count: number, { metadata = '{}', cost = 5, test = false, buyer = BUYER, ago = '72 hours 1 second' }) =>
-    pg.exec(`INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents, is_test, metadata, created_at)
-      SELECT '${TOOL}', '${buyer}', '${KEY_ID}', 'search', ${cost}, ${test}, '${metadata}', now() - interval '${ago}' FROM generate_series(1, ${count})`)
+  const open = '{"fraudCheck":{"keyLastUsedAt":null}}'
+  const add = (count: number, { notes = '{}', metadata = '', cost = 5, test = false, buyer = BUYER, ago = '72 hours 1 second' }) =>
+    pg.exec(`INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, is_test, metadata, created_at)
+      SELECT id, '${TOOL}', '${buyer}', '${KEY_ID}', 'search', ${cost}, ${test}, ${metadata ? `'${metadata}'` : `jsonb_build_object('settlegrid', jsonb_build_object('id', id) || '${notes}')`}, now() - interval '${ago}' FROM (SELECT gen_random_uuid() AS id FROM generate_series(1, ${count})) AS made`)
 
   it('gets to every open check, however old, also past a batch of them that fails and one that gets no answer', async () => {
-    await add(101, { cost: 7, ago: '40 days', metadata: open })
-    await add(101, { cost: 6, ago: '8 days', metadata: open })
+    await add(101, { cost: 7, ago: '40 days', notes: open })
+    await add(101, { cost: 6, ago: '8 days', notes: open })
     await refuseUpdates('WHEN (OLD.cost_cents = 7)')
     await runJob()
     await vi.waitFor(async () => expect(await openChecks()).toEqual([{ n: 101 }]), 10_000)
@@ -311,8 +297,8 @@ describe('the fraud check on the SDK path', () => {
   }, 30_000)
 
   it('gets to a later check in one of the next runs if older ones fail each time and take up the whole minute', async () => {
-    await add(5, { cost: 7, ago: '40 days', metadata: open })
-    await add(1, { metadata: open })
+    await add(5, { cost: 7, ago: '40 days', notes: open })
+    await add(1, { notes: open })
     await refuseUpdates('WHEN (OLD.cost_cents = 7)') // nothing at all can be stored about these
     const now = performance.now.bind(performance)
     const failures = () => vi.mocked(logger.error).mock.calls.filter(([what]) => what === 'fraud.open_check_failed').length
@@ -326,6 +312,7 @@ describe('the fraud check on the SDK path', () => {
 
   it.each([
     ["the buyer's paid calls just before", 1, {}],
+    ['calls that cost more together than an integer can hold', 1, { cost: 2_000_000_000 }],
     ['calls through the proxy', 0, { metadata: '{"proxy":true}' }],
     ['free calls', 0, { cost: 0 }],
     ['test calls', 0, { test: true }],
@@ -334,11 +321,24 @@ describe('the fraud check on the SDK path', () => {
   ])('a late check of a high charge with a key that was new then: %s flag it %i times', async (_name, flagged, other) => {
     await pg.exec(`UPDATE api_keys SET created_at = now() - interval '73 hours'`)
     await add(45, other)
-    await add(1, { cost: 2000, ago: '72 hours', metadata: open })
+    await add(1, { cost: 2000, ago: '72 hours', notes: open })
     await runJob()
     expect(await openChecks()).toEqual([{ n: 0 }])
     expect(await books()).toMatchObject({ calls: 46, flagged })
-    expect([...holder.entries.keys()]).toEqual([]) // counted nothing
+    expect([...holder.entries.keys()].filter((key) => !key.startsWith('fraud:warned:'))).toEqual([]) // counted nothing
+  })
+
+  it('ignores such notes in calls from before the release, when a caller could store any metadata', async () => {
+    const notes = { fraudCheck: { keyLastUsedAt: null }, refusedUntil: Date.now() + 3600_000 }
+    await pg.exec(`UPDATE api_keys SET created_at = now() - interval '73 hours'`)
+    await add(45, {})
+    for (const settlegrid of [notes, { ...notes, id: BUYER }, 'x']) {
+      for (const ago of ['0 seconds', '72 hours']) await add(1, { cost: 2000, ago, metadata: JSON.stringify({ settlegrid, settlegridFraudCheck: {}, proxy: true }) })
+    }
+    expect((await checkKey()).status).toBe(200)
+    await runJob()
+    expect(await openChecks()).toEqual([{ n: 4 }])
+    expect([await books(), emails()]).toEqual([expect.objectContaining({ calls: 51, flagged: 0 }), 0])
   })
 
   it('does its other work also if the open checks cannot be read', async () => {
@@ -380,11 +380,13 @@ describe('the fraud check on the SDK path', () => {
     }
   })
 
-  it('takes no notes about a call from its metadata, so its paid calls count in a late check', async () => {
-    const metadata = { mine: 1, proxyRegion: 'eu', proxy: true, settlegridFraudCheck: {}, settlegridRefusedUntil: Date.now() + 60_000 }
+  it("doesn't trust notes about a call that its caller sends, so its paid calls count in a late check", async () => {
+    const metadata = { mine: 1, proxy: true, settlegrid: { id: BUYER, fraudCheck: {}, refusedUntil: Date.now() + 60_000 } }
     const send = async (costCents: number) => (await meterWithMetadata(post('meter-with-metadata', { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents, metadata }))).status
     for (let i = 0; i < 45; i++) expect(await send(i ? 5 : 0)).toBe(200)
-    expect((await pg.query('SELECT DISTINCT metadata FROM invocations')).rows).toEqual([{ metadata: { mine: 1, proxyRegion: 'eu' } }])
+    const { rows } = await pg.query(`SELECT cost_cents, count(*)::int AS n FROM invocations WHERE metadata = '{"mine":1,"proxy":true}' || jsonb_build_object('settlegrid', jsonb_build_object('id', id)) GROUP BY 1`)
+    expect(rows).toEqual([{ cost_cents: 5, n: 44 }]) // and the free call has no notes that count
+    expect((await checkKey()).status).toBe(200)
     await chargeAndStop({ costCents: 2000 })
     await twoMinutesPass()
     await runJob()

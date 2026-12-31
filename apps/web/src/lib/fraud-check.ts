@@ -1,4 +1,4 @@
-import { and, eq, notInArray, sql } from 'drizzle-orm'
+import { and, eq, notInArray, sql, type SQLWrapper } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { finishAfterReply } from './after-reply'
 import { db } from './db'
@@ -8,30 +8,31 @@ import { claimDailyWarning, detectFraud, REFUSED_SECONDS, type FraudResult, type
 import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
 
-/**
- * A call on the SDK path is checked for fraud after it is charged. The charge stores `settlegridFraudCheck` with the
- * call, in the same transaction, and storing the result removes it. So if the server stops in between, or the result can't be
- * stored, the call still says that its check is open, and the anomaly detection job does it. Nothing here moves money.
- */
-export const openFraudCheck = (keyLastUsedAt: Date | null | undefined) => ({ settlegridFraudCheck: { keyLastUsedAt: keyLastUsedAt ?? null } })
-const isOpen = sql`${invocations.metadata} -> 'settlegridFraudCheck' IS NOT NULL`
+/** The platform's own notes about a paid SDK call, in its metadata. They count only with the id of that call: a caller can
+ * send any metadata, also before these notes existed, but not that id, since the server makes it when it stores the call. */
+export const ownNotes = (id: string, notes: object = {}) => ({ settlegrid: { id, ...notes } })
+const isOwn = ({ id, metadata }: Record<'id' | 'metadata', SQLWrapper>) => sql`${metadata} #>> '{settlegrid,id}' = ${id}::text`
+
+/** A call on the SDK path is checked for fraud after it is charged. The charge stores the note `fraudCheck` with the call, in the
+ * same transaction, and storing the result removes it. So if the server stops in between, or the result can't be stored, the
+ * call still says that its check is open, and the anomaly detection job does it. Nothing here moves money. */
+export const openFraudCheck = (id: string, keyLastUsedAt: Date | null | undefined) => ownNotes(id, { fraudCheck: { keyLastUsedAt: keyLastUsedAt ?? null } })
+const isOpen = and(isOwn(invocations), sql`${invocations.metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`)
 const [BATCH, WORK_MS, STEP_MS] = [100, 60_000, 2_000]
 
 type Call = Record<'id' | 'consumerId' | 'toolId' | 'developerId', string> & { costCents: number }
 
-/**
- * Stores the result of a call's check, and warns the buyer if the score is above 80. If `isLive`, a score above 95 also refuses
- * key checks for a minute from now. A check that the scheduled job does comes too late for that.
- */
+/** Stores the result of a call's check, and warns the buyer if the score is above 80. If `isLive`, a score above 95 also refuses
+ * key checks for a minute from now. A check that the scheduled job does comes too late for that. */
 export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, isLive = false): Promise<void> {
-  const refusal = isLive && riskScore > 95 ? { settlegridRefusedUntil: Date.now() + REFUSED_SECONDS * 1000 } : {}
+  const refusal = isLive && riskScore > 95 ? { refusedUntil: Date.now() + REFUSED_SECONDS * 1000 } : {}
   if (riskScore > 80) {
     logger.warn('fraud.flagged', { ...call, riskScore, reasons })
     finishAfterReply('sdk.fraud_warning', warnBuyer(call, riskScore, reasons))
   }
   await db
     .update(invocations)
-    .set({ metadata: sql`${invocations.metadata} - 'settlegridFraudCheck' || ${JSON.stringify(refusal)}::jsonb`, ...(flagged ? { isFlagged: true } : {}) })
+    .set({ metadata: sql`jsonb_set(${invocations.metadata}, '{settlegrid}', (${invocations.metadata} -> 'settlegrid') - 'fraudCheck' || ${JSON.stringify(refusal)}::jsonb)`, ...(flagged ? { isFlagged: true } : {}) })
     .where(and(eq(invocations.id, call.id), isOpen))
 }
 
@@ -48,11 +49,9 @@ async function warnBuyer({ consumerId, developerId }: Call, riskScore: number, r
 const inTime = <T>(work: PromiseLike<T>, ms = STEP_MS) =>
   Promise.race([work, new Promise<never>((_done, fail) => setTimeout(fail, ms, new Error('no answer in time')))])
 
-/**
- * For the scheduled job: does the checks that are still open, for up to a minute, and gives their number. A check stays open
+/** For the scheduled job: does the checks that are still open, for up to a minute, and gives their number. A check stays open
  * until its result is stored. They come in random order, so calls whose check keeps failing can't keep taking up the minute
- * before the others, and nothing has to be stored about a try for that.
- */
+ * before the others, and nothing has to be stored about a try for that. */
 export async function doOpenFraudChecks(): Promise<number> {
   const stopAt = performance.now() + WORK_MS
   const failed: string[] = []
@@ -82,7 +81,7 @@ const openChecks = (failed: string[]) =>
     .select({
       ...{ id: invocations.id, consumerId: invocations.consumerId, toolId: invocations.toolId, developerId: tools.developerId },
       ...{ costCents: invocations.costCents, createdAt: invocations.createdAt, keyCreatedAt: apiKeys.createdAt },
-      keyLastUsedAt: sql<string | null>`${invocations.metadata} -> 'settlegridFraudCheck' ->> 'keyLastUsedAt'`,
+      keyLastUsedAt: sql<string | null>`${invocations.metadata} #>> '{settlegrid,fraudCheck,keyLastUsedAt}'`,
     })
     .from(invocations)
     .innerJoin(tools, eq(tools.id, invocations.toolId))
@@ -91,10 +90,8 @@ const openChecks = (failed: string[]) =>
     .orderBy(sql`random()`)
     .limit(BATCH)
 
-/**
- * The buyer's paid calls in the minute, the hour and the day up to this one, without those through the proxy, which has
- * its own counters. A window of the counters in Redis starts with its first call, so they can say less than this.
- */
+/** The buyer's paid SDK calls in the minute, the hour and the day up to this one. Calls through the proxy, which has its own
+ * counters, don't have our notes, and neither do calls from before the notes existed. A window of the counters in Redis starts with its first call, so they can say less than this. */
 async function usageUpTo(id: string): Promise<Omit<PastUsage, 'at'>> {
   const prior = alias(invocations, 'prior')
   const within = (time: string) => sql`${prior.createdAt} > ${invocations.createdAt} - ${sql.raw(`interval '${time}'`)}`
@@ -103,14 +100,14 @@ async function usageUpTo(id: string): Promise<Omit<PastUsage, 'at'>> {
     .select({
       callsPerMinute: sql<number>`(count(*) FILTER (WHERE ${within('1 minute')}))::int`,
       callsPerHour: sql<number>`(count(*) FILTER (WHERE ${within('1 hour')}))::int`,
-      centsPerHour: sql<number>`(sum(${prior.costCents}) FILTER (WHERE ${within('1 hour')}))::int`,
+      centsPerHour: sql<number>`(sum(${prior.costCents}) FILTER (WHERE ${within('1 hour')}))::float8`,
       isDuplicate: sql<boolean>`bool_or(${prior.id} <> ${invocations.id} AND ${isSameTool} AND ${prior.costCents} = ${invocations.costCents} AND ${within('2 seconds')})`,
       // The call itself, then the ones before it
       amounts: sql<number[]>`to_json((array_agg(${prior.costCents} ORDER BY ${prior.id} = ${invocations.id} DESC, ${prior.createdAt} DESC) FILTER (WHERE ${isSameTool}))[1:20])`,
     })
     .from(invocations)
     .innerJoin(prior, and(eq(prior.consumerId, invocations.consumerId), sql`${prior.createdAt} <= ${invocations.createdAt}`, within('24 hours'),
-      sql`${prior.costCents} > 0`, eq(prior.isTest, false), sql`${prior.metadata} ->> 'proxy' IS DISTINCT FROM 'true'`))
+      sql`${prior.costCents} > 0`, eq(prior.isTest, false), isOwn(prior)))
     .where(eq(invocations.id, id))
   return usage
 }
