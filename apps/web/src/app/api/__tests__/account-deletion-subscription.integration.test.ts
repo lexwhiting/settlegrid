@@ -224,14 +224,35 @@ describe('account deletion ends the plan subscription', () => {
     await expectWiped()
   })
 
-  it('cancels by the stored id when the customer id is not known', async () => {
+  it.each([
+    ['one that runs is stored', 'active', async () => {}],
+    ['one that has ended is stored', 'canceled', async () => {}],
+    ['a late event stores one that has ended over one that runs', 'active', async () => {
+      addSub('sub_old', 'canceled')
+      expect((await checkoutCompleted('evt_late', 'sub_old')).status).toBe(200)
+      expect((await developer()).stripeSubscriptionId).toBe('sub_old')
+    }],
+  ])('cancels every subscription when the customer id is not known: %s', async (_case, stored, arrange) => {
     await seed({ stripeCustomerId: null })
+    addSub('sub_1', stored)
+    addSub('sub_other', 'past_due')
+    H.subs.set('sub_stranger', { id: 'sub_stranger', customer: 'cus_2', status: 'active' })
+    await arrange()
+
+    expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
+
+    expect(['sub_1', 'sub_other', 'sub_stranger'].map(status)).toEqual(['canceled', 'canceled', 'active'])
+    await expectWiped()
+  })
+
+  it('looks under both customers when the stored subscription belongs to another one', async () => {
+    await seed({ stripeCustomerId: 'cus_2' })
+    for (const customer of ['cus_1', 'cus_2']) H.subs.set(`sub_of_${customer}`, { id: `sub_of_${customer}`, customer, status: 'active' })
     addSub('sub_1')
 
     expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
 
-    expect(status('sub_1')).toBe('canceled')
-    await expectWiped()
+    expect([...H.subs.values()].map((sub) => sub.status)).toEqual(['canceled', 'canceled', 'canceled'])
   })
 
   it.each([
@@ -373,8 +394,8 @@ describe('other requests at the same time', () => {
     await expectWiped()
   })
 
-  it('the late event of a cancelled subscription does not hide one that was added during the deletion', async () => {
-    await seed({ stripeSubscriptionId: null })
+  it.each([['with a Stripe customer', 'cus_1'], ['without one', null]])('the late event of a cancelled subscription does not hide one that was added during the deletion, for an account %s', async (_ids, stripeCustomerId) => {
+    await seed({ stripeCustomerId, stripeSubscriptionId: stripeCustomerId ? null : 'sub_1' })
     addSub('sub_1') // its checkout event is still on its way
     H.deleteLogin.mockImplementationOnce(async () => {
       addSub('sub_new')
@@ -383,7 +404,7 @@ describe('other requests at the same time', () => {
     })
 
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
-    expect(await developer()).toMatchObject({ email: 'person@example.com', stripeCustomerId: 'cus_1', stripeSubscriptionId: 'sub_1' })
+    expect(await developer()).toMatchObject({ email: 'person@example.com', stripeCustomerId, stripeSubscriptionId: 'sub_1' })
     expect([status('sub_1'), status('sub_new'), await deletionStatuses()]).toEqual(['canceled', 'active', ['failed']])
 
     await runCron()

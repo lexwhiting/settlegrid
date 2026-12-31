@@ -69,17 +69,21 @@ type Account = { customerId?: string | null; subscriptionId?: string | null }
 /**
  * Subscriptions that have not ended: up to 100 per status of this Stripe
  * customer, and the stored one. Asking by customer finds a subscription whose id
- * never reached our database, or was overwritten there. Ended ones don't take up
- * room in the answers, and the requests run at the same time.
+ * never reached our database, or was overwritten there. The customer is the
+ * stored one and that of the stored subscription, which Stripe still knows when
+ * it has ended: so one of the two is enough. Ended ones don't take up room in the
+ * answers, and the requests for the lists run at the same time.
  */
 async function findRunning({ customerId, subscriptionId }: Account, run: ReturnType<typeof stripeCalls>): Promise<string[]> {
   const stripe = getStripeClient()
-  const [stored, ...pages] = await Promise.all([
-    subscriptionId ? run((options) => stripe.subscriptions.retrieve(subscriptionId, {}, options)) : null,
-    ...(customerId ? RUNNING : []).map((status) =>
-      run((options) => stripe.subscriptions.list({ customer: customerId!, status, limit: 100 }, options)),
+  const stored = subscriptionId ? await run((options) => stripe.subscriptions.retrieve(subscriptionId, {}, options)) : null
+  const owner = typeof stored?.customer === 'string' ? stored.customer : stored?.customer?.id
+  const customers = [...new Set([customerId, owner])].filter((id) => typeof id === 'string')
+  const pages = await Promise.all(
+    customers.flatMap((customer) =>
+      RUNNING.map((status) => run((options) => stripe.subscriptions.list({ customer, status, limit: 100 }, options))),
     ),
-  ])
+  )
   const ids = pages.flatMap((page) => page?.data.map(({ id }) => id) ?? [])
   return [...new Set(stored && !hasEnded(stored) ? [stored.id, ...ids] : ids)]
 }
