@@ -173,7 +173,7 @@ export default async function middleware(request: NextRequest) {
   ) {
     const target = isSignInPage
       ? safeRelativePath(request.nextUrl.searchParams.get('redirect'))
-      : pathname
+      : pathname + request.nextUrl.search
     const redirect = NextResponse.redirect(new URL(secondStepUrl(target), request.url))
     // Keep a session that was renewed during this request.
     supabaseResponse.cookies.getAll().forEach((cookie) => redirect.cookies.set(cookie))

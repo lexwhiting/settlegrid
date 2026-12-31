@@ -218,6 +218,10 @@ describe('middleware', () => {
     ['/consumer', '/login/verify?redirect=%2Fconsumer'],
     ['/onboarding', '/login/verify?redirect=%2Fonboarding'],
     ['/admin/funnel', '/login/verify?redirect=%2Fadmin%2Ffunnel'],
+    // The rest of the address is kept, also when it has a redirect of its own.
+    ['/dashboard/settings?tab=security&note=a%26b', '/login/verify?redirect=%2Fdashboard%2Fsettings%3Ftab%3Dsecurity%26note%3Da%2526b'],
+    ['/admin/funnel?days=30', '/login/verify?redirect=%2Fadmin%2Ffunnel%3Fdays%3D30'],
+    ['/consumer?redirect=//evil.example', '/login/verify?redirect=%2Fconsumer%3Fredirect%3D%2F%2Fevil.example'],
     ['/login?redirect=/academic', '/login/verify?redirect=%2Facademic'],
     ['/login?redirect=//evil.example', '/login/verify?redirect=%2Fdashboard'],
     ['/register', '/login/verify?redirect=%2Fdashboard'],
