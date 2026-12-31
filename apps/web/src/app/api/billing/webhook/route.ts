@@ -207,6 +207,7 @@ export async function POST(request: NextRequest) {
           // This prevents manipulation of the checkout session metadata.
           // A checkout opened before the packs went to face value still has the earlier price.
           const PACK_PRICES: Record<string, { priceCents: number; earlierPriceCents: number; creditCents: number }> = {
+            pack_20: { priceCents: 2000, earlierPriceCents: 2000, creditCents: 2000 },
             pack_100: { priceCents: 10000, earlierPriceCents: 9500, creditCents: 10000 },
             pack_500: { priceCents: 50000, earlierPriceCents: 45000, creditCents: 50000 },
             pack_1000: { priceCents: 100000, earlierPriceCents: 85000, creditCents: 100000 },

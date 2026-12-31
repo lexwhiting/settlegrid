@@ -156,7 +156,7 @@ beforeAll(async () => {
       total_revenue_cents integer NOT NULL DEFAULT 0, verified boolean NOT NULL DEFAULT false,
       updated_at timestamptz NOT NULL DEFAULT now()
     );
-    CREATE TABLE consumers (id uuid PRIMARY KEY, global_balance_cents integer NOT NULL DEFAULT 0, academic_granted_at timestamptz);
+    CREATE TABLE consumers (id uuid PRIMARY KEY, global_balance_cents integer NOT NULL DEFAULT 0);
     CREATE TABLE consumer_tool_balances (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid NOT NULL, tool_id uuid NOT NULL,
       balance_cents integer NOT NULL DEFAULT 0, spending_limit_cents integer, spending_limit_period text,

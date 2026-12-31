@@ -61,7 +61,6 @@ const CENSUS: Record<string, number> = {
   'src/app/api/sdk/meter/route.ts': 1,
   'src/app/api/sdk/meter-with-metadata/route.ts': 1,
   'src/lib/metering.ts': 1,
-  'src/lib/held-earnings.ts': 1, // releaseHeldEarnings: prepaid calls whose credit waited for a review
 }
 
 describe('(T) LB-1 credit-writer census', () => {

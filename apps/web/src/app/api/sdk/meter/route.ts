@@ -10,7 +10,6 @@ import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@
 import { invalidateBalanceCache, syncBudgetToRedis } from '@/lib/metering'
 import { tryRedis } from '@/lib/redis'
 import { detectFraud } from '@/lib/fraud'
-import { HELD_MARK } from '@/lib/held-earnings'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { suspiciousActivityEmail } from '@/lib/email'
@@ -294,13 +293,11 @@ export const POST = withCors(async function POST(request: NextRequest) {
       const [general] = fromTool
         ? []
         : await tx
-            .select({ cents: consumers.globalBalanceCents, grantedAt: consumers.academicGrantedAt })
+            .select({ cents: consumers.globalBalanceCents })
             .from(consumers)
             .where(eq(consumers.id, consumerId))
             .for('no key update')
       const remainingBalanceCents = (fromTool ? held.balanceCents : (general?.cents ?? 0)) - costCents
-      // Paid by a buyer who was granted credit: these earnings wait for a review.
-      const areEarningsHeld = !fromTool && costCents > 0 && !!general?.grantedAt
 
       // Stored before any money moves, so a repeated call stops here.
       const id = body.idempotencyKey ? invocationIdFor(body.keyId, body.idempotencyKey) : randomUUID()
@@ -320,7 +317,6 @@ export const POST = withCors(async function POST(request: NextRequest) {
           metadata: {
             // Same marker the proxy records for a call paid from general credit.
             ...(fromTool ? {} : { collectedFrom: 'global' }),
-            ...(areEarningsHeld ? HELD_MARK : {}),
             // For the reply to a repeat of this call.
             ...(body.idempotencyKey ? { remainingBalanceCents } : {}),
           },
@@ -363,15 +359,13 @@ export const POST = withCors(async function POST(request: NextRequest) {
         .where(eq(tools.id, body.toolId))
 
       // Add developer share (gross — progressive take is applied at payout time)
-      if (!areEarningsHeld) {
-        await tx
-          .update(developers)
-          .set({
-            balanceCents: sql`${developers.balanceCents} + ${body.costCents}`,
-            updatedAt: sql`${now.toISOString()}::timestamptz`,
-          })
-          .where(eq(developers.id, toolDev.developerId))
-      }
+      await tx
+        .update(developers)
+        .set({
+          balanceCents: sql`${developers.balanceCents} + ${body.costCents}`,
+          updatedAt: sql`${now.toISOString()}::timestamptz`,
+        })
+        .where(eq(developers.id, toolDev.developerId))
 
       if (body.referralCode) {
         const commission = sql`(${costCents}::bigint * ${referrals.commissionPct} / 100)::int`

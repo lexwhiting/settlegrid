@@ -50,7 +50,6 @@ export const CONSUMER_AUDIT_ACTIONS = [
 /** Admin actions. */
 export const ADMIN_AUDIT_ACTIONS = [
   'chargeback.unpause',
-  'held_earnings.release',
   'signup_followup.update',
   'review.hide',
   'review.restore',
