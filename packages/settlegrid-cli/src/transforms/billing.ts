@@ -70,10 +70,12 @@ function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: Codemod
   const added = [...parse(imports.map(load).join('\n')), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
 
   const body: ASTNode[] = root.get().node.program.body
-  // Only the ones at the top: a later import can follow a route. `require('./config')` can also be an argument of one.
-  const isRequire = (value?: ASTNode | null): boolean => value?.type === 'MemberExpression' ? isRequire(value.object) : j.CallExpression.check(value) && j.match(value.callee, { name: 'require' } as never)
+  // Only the ones at the top: a later import can follow a route. `require(register())` isn't one: code that runs first can add a route.
+  const isRequire = (value?: ASTNode | null): boolean => value?.type === 'MemberExpression' ? !value.computed && isRequire(value.object)
+    : j.CallExpression.check(value) && j.match(value.callee, { name: 'require' } as never) && value.arguments.every((one) => one.type === 'StringLiteral')
+  const isName = (id: ASTNode) => id.type === 'Identifier' || (id.type === 'ObjectPattern' && id.properties.every((one) => 'value' in one && !('computed' in one && one.computed) && one.value.type === 'Identifier'))
   const isImport = (statement: ASTNode) => commonJs
-    ? /Import/.test(statement.type) || (j.VariableDeclaration.check(statement) && statement.declarations.every((one) => 'init' in one && isRequire(one.init)))
+    ? /Import/.test(statement.type) || (j.VariableDeclaration.check(statement) && statement.declarations.every((one) => 'init' in one && isName(one.id) && isRequire(one.init)))
     : statement.type === 'ImportDeclaration'
   const firstOther = body.findIndex((statement) => !isImport(statement))
   body.splice(firstOther < 0 ? body.length : firstOther, 0, ...added)

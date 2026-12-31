@@ -30,20 +30,16 @@ const HELPER_BODY = `    // Only the server's own argument has a signal. Another
       throw error
     }`
 
-/**
- * A handler can run a tool that another file registers, and both are billed. So the helpers of all files share
- * the call that is running. A tool that is run with the same request, and the same key or none, leaves the charge to it.
- * The MCP SDK gives each request a `signal` of its own. So one that only starts while another runs is a call of its own.
- */
+/** A handler can run a tool that another file registers, and both are billed. So the helpers of all files share the call
+ * that is running. A tool that is run with the same request, and the same key or none, leaves the charge to it. The MCP SDK
+ * gives each request a `signal` of its own. So one that only starts while another runs is a call of its own. */
 const helperSetup = (toolSlug: string) => `  // Shared by all files, so that a call is charged once when its handler runs another billed one.
   const running = ((globalThis/*::  as any*/)[Symbol.for(${JSON.stringify(`settlegrid.running:${toolSlug}`)})] ??= new CallStorage())
 `
 
-/**
- * An expression for the name of the tool that `path` registers, which its billing options can use too. The code that
- * gives the name must run once, after the method is looked up and before the other arguments. So what is not a string or
- * a `const` stays where it is, and is kept in a variable. Gives undefined if there is no place to declare one.
- */
+/** An expression for the name of the tool that `path` registers, which its billing options can use too. The code that gives the
+ * name must run once, after the method is looked up and before the other arguments. So what is not a string or a `const` stays
+ * where it is, and is kept in a variable. Gives undefined if there is no place to declare one. */
 function toolName(j: JSCodeshift, path: ASTPath<CallExpression>) {
   const args = path.node.arguments
   const [first] = args
@@ -73,10 +69,8 @@ type Property = { key?: { name?: string; value?: unknown }; computed?: boolean; 
  *     if the file shows that `server` is an `McpServer`: by how it is created or by its type
  *   - `server.setRequestHandler(CallToolRequestSchema, handler)`
  *
- * Each handler becomes `billed(handler, { method })`. Other requests, such as
- * `tools/list`, stay free: clients send them before any call, without a key.
- *
- * What looks like a tool, but isn't converted, is reported through `ctx.onSkip`.
+ * Each handler becomes `billed(handler, { method })`. Other requests, such as `tools/list`, stay free: clients send them
+ * before any call, without a key. What looks like a tool, but isn't converted, is reported through `ctx.onSkip`.
  */
 export const addMcpTransform: Codemod = (source, ctx) =>
   monetize(source, ctx, (j, root) => {
@@ -141,7 +135,6 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     })
 
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
-    const comment =
-      'Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.'
+    const comment = 'Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.'
     return changed ? [{ name: 'billed', comment, params: ['...args'], setup: helperSetup(ctx.toolSlug), body: HELPER_BODY }] : []
   })

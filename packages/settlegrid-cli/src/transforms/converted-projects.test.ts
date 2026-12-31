@@ -281,10 +281,7 @@ const http = createServer((req, res) => transport.handleRequest(req, res)).liste
 
   it('McpServer: bills registerTool() and tool() callbacks under the name of the tool', async () => {
     const source = `${APP}export const settings = { echo: app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }] })) as any }
-class Tools {
-  constructor(private server: McpServer) {}
-  tool(name: string, handler: () => any) { this.server.tool(name, handler) }
-}
+class Tools { constructor(private server: McpServer) {} tool(name: string, handler: () => any) { this.server.tool(name, handler) } }
 new Tools(app).tool('ping', async () => ({ content: [{ type: 'text', text: 'pong' }] }))`
     const direct = `for (const input of [{ text: 'a', _meta: { 'settlegrid-api-key': 'good' } }, { text: 'a', requestInfo: { headers: { 'x-api-key': 'good' } }, signal: {} }]) {
   console.log(await settings.echo.handler(input).then(() => 'ran', () => 'refused')) // without \`extra\`, the input is the last argument
@@ -297,10 +294,8 @@ process.exit()`
   // The handler for all calls is in one file, and the tool it runs in another
   const TOOLS = `${APP}app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }], isError: text === 'fail' }))`
   const forward = (extra: string) => `import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { app } from './tools.js'
-const run = (app.server as any)._requestHandlers.get('tools/call')
-app.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => run(request, ${extra}))
-export default app
+import { app } from './tools.js'; const run = (app.server as any)._requestHandlers.get('tools/call')
+app.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => run(request, ${extra})); export default app
 `
   const once = ['metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true']
   it.each([
@@ -314,8 +309,7 @@ export default app
 
   it('checks and bills a request by itself that starts while another one runs, also without a key', async () => {
     const output = await bill(TOOLS.replace('=> ({', '=> (await (globalThis as any).meanwhile(text), {'), calls.replace(/for \([^]*process/, `
-const call = (text, key) => client.callTool({ name: 'echo', arguments: { text }, _meta: key && { 'settlegrid-api-key': key } })
-  .then((result) => console.log(result.isError ? text + ' refused' : result.content[0].text))
+const call = (text, key) => client.callTool({ name: 'echo', arguments: { text }, _meta: key && { 'settlegrid-api-key': key } }).then((result) => console.log(result.isError ? text + ' refused' : result.content[0].text))
 const queue = [() => call('second'), () => call('third', 'good')]
 globalThis.meanwhile = async (text) => { while (text === 'first' && queue.length) await queue.shift()() }
 await call('first', 'good')
@@ -334,11 +328,17 @@ process`), { others: { 'tools.ts': TOOLS } })
     expect(output).toEqual(['echo', 'metered call-tool 1', 'metered echo 1', 'ran', 'refused', 'refused'])
   }, 30_000)
 
-  it('CommonJS: bills a tool that is registered in one declaration with the server, with a required configuration', async () => {
-    const source = `const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js'), z = require('zod').z
+  it.each([
+    ['in one declaration with the server, with a required configuration', `, z = require('zod').z
 const server = new McpServer({ name: 'x', version: '1.0.0' }), tool = server.registerTool('echo', require('./config.cjs'), async () => ({ content: [{ type: 'text', text: 'ran' }] }))
-module.exports = server
-`
+module.exports = server`],
+    ...['require(register())', "require('./config.cjs')[register()]", "require('./config.cjs').x, { y = register() } = require('./config.cjs')"].map((value) => [`while ${value} runs`, `
+const loaded = ${value}
+function register() {
+  const app = new McpServer({ name: 'x', version: '1.0.0' }); app.registerTool('echo', {}, async () => ({ content: [{ type: 'text', text: 'ran' }] }))
+  module.exports = app; return './config.cjs'
+}`])])('CommonJS: bills a tool that is registered %s', async (_when, rest) => {
+    const source = `const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js')${rest}\n`
     const load = "import fs from 'node:fs'\nfs.writeFileSync('config.cjs', 'module.exports = {}')\nconst { default: server } = await import('./server.cjs')"
     expect(await bill(source, calls.replace("import server from './server.js'", load), { file: 'server.cjs' })).toEqual(['echo', 'metered echo 1', 'ran', 'refused', 'refused', 'refused'])
   }, 30_000)
@@ -350,12 +350,9 @@ module.exports = server
 
   it('registers and bills a tool under one name, which is read once, after the method and before the other arguments', async () => {
     const source = `${APP}let reads = 0
-const definition = { get name() { app.tool = () => { throw new Error('replaced') }; return 'read-' + ++reads } }
-let current = 'first'
-const config = () => { current = 'second'; return {} }
+const definition = { get name() { app.tool = () => { throw new Error('replaced') }; return 'read-' + ++reads } }; let current = 'first'; const config = () => { current = 'second'; return {} }
 const run = async () => ({ content: [{ type: 'text' as const, text: 'ran' }] })
-app.tool(definition.name, run)
-app.registerTool(current, config(), run)`
+app.tool(definition.name, run); app.registerTool(current, config(), run)`
     expect((await bill(source, calls)).filter((line) => line !== 'refused')).toEqual(['read-1,first', 'metered read-1 1', 'ran', 'metered first 1', 'ran'])
   }, 30_000)
 })

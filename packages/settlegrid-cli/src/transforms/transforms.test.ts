@@ -511,10 +511,12 @@ app.listen(3000)
     'init() { this.server = other; ADD }', 'init() { this.server ||= other; ADD }', "init() { this['server'] = other; ADD }", 'init() { this[key] = other; ADD }', 'init() { [this.server] = list; ADD }',
     'init() { ({ a: this.server = 1 } = other); ADD }', 'init() { for (this.server of list) ADD }', 'init() { Object.assign(this, other); ADD }', 'init() { (this as any).server = other; ADD }',
     'init() { ADD } } const a = new A(); a.server = other; {', 'init() { ADD } } const b = (self: A) => { delete self.server; ',
+    'init() { Object.assign(this as any, { server: other }); ADD }', "init() { Reflect.set((this as unknown as A)!, 'server', other); ADD }", 'init() { (this as any)[key] = other; ADD }', "init() { this!['server' as string] = other; ADD }",
+    'init() { const self = this; self[key] = other; ADD }', 'init() { reset(this); ADD }', 'init() { reset.call(this, other); ADD }', 'init() { [this][0][key] = other; ADD }',
   ])('add-mcp: does not bill a tool of a class field that is set again in %j', (body) => {
     const add = (rest: string) => mcp(`class A { server = new McpServer(info); ${rest.replace('ADD', "this.server.tool('x', run)")} }`)
     expect(add(body)).toEqual({ billed: [], reports: ['these look like tools but are not converted: tool() (line 3)'] })
-    expect(add('init() { const { server } = this; this.name = 1; this.cache[key] = server; this.server.x = 1; f(!this.server); ADD }').billed).toHaveLength(1)
+    expect(add('init() { const { server } = this; this.name = 1; this.cache[key] = server; this.server.x = 1; f(!this.server, (this as any).run.bind(this)); ADD }').billed).toHaveLength(1)
   })
 
   it.each([
