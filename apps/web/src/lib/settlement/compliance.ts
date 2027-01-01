@@ -21,7 +21,7 @@ import { logger } from '@/lib/logger'
 import { deleteSupabaseAuthUser } from '@/lib/supabase/admin'
 import { isSystemPrincipal } from '@/lib/system-principal'
 import { isLedgerPayerAnonymizeEnabled } from '@/lib/env'
-import { assertNoSubscriptions, cancelSubscriptions, deletedDeveloperEmail } from '@/lib/account-subscriptions'
+import { assertNoSubscriptions, cancelSubscriptions, deletedDeveloperEmail, notedSubscriptions } from '@/lib/account-subscriptions'
 
 // ---- Types ------------------------------------------------------------------
 
@@ -563,6 +563,7 @@ export async function processDataDeletion(
         supabaseUserId: developers.supabaseUserId,
         stripeCustomerId: developers.stripeCustomerId,
         stripeSubscriptionId: developers.stripeSubscriptionId,
+        noted: notedSubscriptions(developerId),
       })
       .from(developers)
       .where(eq(developers.id, developerId))
@@ -705,6 +706,7 @@ export async function processDataDeletion(
       developerId,
       customerId: dev.stripeCustomerId,
       subscriptionId: dev.stripeSubscriptionId,
+      noted: dev.noted,
     })
 
     // ── Delete the Supabase AUTH user(s) BEFORE the DB transaction ───────────
@@ -792,12 +794,11 @@ export async function processDataDeletion(
     await db.transaction(async (tx) => {
       // A checkout can finish after the subscriptions were cancelled, also the first
       // one of an account that had no Stripe ids. Its event cancels it, but may be
-      // on its way. So ask Stripe again: if anything is left, fail here, and the
-      // retry cancels it. Billing events don't change the ids once a deletion is
-      // asked for, so those of now still lead to all it found before. The lock
-      // makes other changes of the row wait until this transaction is over.
+      // on its way, or Stripe may fail then. So ask Stripe again: if anything is
+      // left, fail here, and the retry cancels it. The lock makes an event that
+      // comes now, and other changes of the row, wait until this transaction is over.
       const [current] = await tx
-        .select({ customerId: developers.stripeCustomerId, subscriptionId: developers.stripeSubscriptionId })
+        .select({ customerId: developers.stripeCustomerId, subscriptionId: developers.stripeSubscriptionId, noted: notedSubscriptions(developerId) })
         .from(developers)
         .where(eq(developers.id, developerId))
         .for('update')

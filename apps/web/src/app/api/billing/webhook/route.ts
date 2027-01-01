@@ -14,7 +14,7 @@ import {
   sendEmail,
 } from '@/lib/email'
 import { getStripeClient } from '@/lib/rails'
-import { cancelSubscriptions, developerIsLeaving, developerIsStaying } from '@/lib/account-subscriptions'
+import { cancelSubscriptions, developerIsStaying, noteIfLeaving } from '@/lib/account-subscriptions'
 
 /** Valid paid plan tiers that map from Stripe subscription metadata.
  * 'starter' and 'growth' are legacy tiers — mapped to 'builder' internally. */
@@ -69,14 +69,8 @@ async function lookupConsumerAndTool(
  * subscription is ended here, since the deletion may have looked already.
  */
 async function cancelIfDeveloperIsLeaving(developerId: string, subscriptionId: string): Promise<void> {
-  const [developer] = await db
-    .select({ id: developers.id })
-    .from(developers)
-    .where(and(eq(developers.id, developerId), developerIsLeaving(developerId)))
-    .limit(1)
-
   // An id we don't know is not ours to cancel.
-  if (!developer) {
+  if (!(await noteIfLeaving(developerId, subscriptionId))) {
     logger.warn('stripe.webhook.subscription_developer_not_found', { developerId, subscriptionId })
     return
   }

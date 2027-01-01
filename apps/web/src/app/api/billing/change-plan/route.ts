@@ -13,7 +13,7 @@ import { sendNotificationEmail } from '@/lib/notifications'
 import { getTierConfig } from '@/lib/tier-config'
 import type Stripe from 'stripe'
 import { getStripeClient } from '@/lib/rails'
-import { developerIsStaying } from '@/lib/account-subscriptions'
+import { developerIsStaying, isLeaving } from '@/lib/account-subscriptions'
 import { withAutomaticTaxOnSubscription } from '@/lib/stripe-tax'
 
 export const maxDuration = 30
@@ -28,6 +28,8 @@ const PLAN_PRICE_IDS: Record<string, string | undefined> = {
 }
 
 const PLAN_ORDER = ['free', 'builder', 'scale'] as const
+
+const ACCOUNT_CLOSING = 'This account is being deleted, so its plan cannot be changed.'
 
 const changePlanSchema = z.object({
   plan: z.enum(['builder', 'scale']),
@@ -72,6 +74,7 @@ export async function POST(request: NextRequest) {
         tier: developers.tier,
         stripeCustomerId: developers.stripeCustomerId,
         stripeSubscriptionId: developers.stripeSubscriptionId,
+        isLeaving: isLeaving(auth.id),
       })
       .from(developers)
       .where(eq(developers.id, auth.id))
@@ -80,6 +83,7 @@ export async function POST(request: NextRequest) {
     if (!developer) {
       return errorResponse('Developer not found.', 404, 'NOT_FOUND')
     }
+    if (developer.isLeaving) return errorResponse(ACCOUNT_CLOSING, 409, 'ACCOUNT_CLOSING')
 
     if (!developer.stripeSubscriptionId) {
       return errorResponse(
@@ -111,6 +115,7 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    const oldPriceId = subscription.items.data[0]?.price.id
     const subscriptionItemId = subscription.items.data[0]?.id
     if (!subscriptionItemId) {
       return errorResponse(
@@ -155,7 +160,7 @@ export async function POST(request: NextRequest) {
     // The webhook (customer.subscription.updated) will also fire and confirm this,
     // but we update eagerly so the UI reflects the change instantly.
     const newTierConfig = getTierConfig(body.plan)
-    await db
+    const updated = await db
       .update(developers)
       .set({
         tier: body.plan,
@@ -164,8 +169,19 @@ export async function POST(request: NextRequest) {
         // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
         updatedAt: new Date(),
       })
-      // The account can be deleted while this request waits for Stripe.
       .where(and(eq(developers.id, auth.id), developerIsStaying(auth.id)))
+      .returning({ id: developers.id })
+
+    // The deletion of the account was asked for while this request waited for Stripe.
+    // It ends the subscription. Until then, that has the old plan again, like the row.
+    if (updated.length === 0) {
+      await stripe.subscriptions
+        .update(developer.stripeSubscriptionId, withAutomaticTaxOnSubscription({
+          ...updateParams, items: [{ id: subscriptionItemId, price: oldPriceId }], metadata: subscription.metadata,
+        }))
+        .catch((err) => logger.warn('billing.change_plan.not_put_back', { developerId: auth.id, subscriptionId: subscription.id, reason: String(err) }))
+      return errorResponse(ACCOUNT_CLOSING, 409, 'ACCOUNT_CLOSING')
+    }
 
     // ── Downgrade: disable excess webhook endpoints ────────────────────
     if (!isUpgrade) {

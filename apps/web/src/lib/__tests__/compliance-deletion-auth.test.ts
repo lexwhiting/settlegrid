@@ -193,6 +193,7 @@ vi.mock('drizzle-orm', () => ({
   ),
 }))
 
+vi.mock('@/lib/rails', () => ({ getStripeClient: () => ({ subscriptions: { search: async () => ({ data: [], has_more: false }) } }) }))
 vi.mock('@/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }))

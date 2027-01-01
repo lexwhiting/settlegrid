@@ -4,30 +4,49 @@
  *
  * SERVER-ONLY: reaches Stripe through the shared client in lib/rails.ts.
  */
-import { sql } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
-import { developers } from '@/lib/db/schema'
+import { db } from '@/lib/db'
+import { developers, processedWebhookEvents } from '@/lib/db/schema'
 import { logger } from '@/lib/logger'
 import { getStripeClient } from '@/lib/rails'
 
-/**
- * The email a deleted developer row carries. The row itself is kept, so this
- * value is what marks it as deleted.
- */
+/** The email a deleted developer row carries. The row itself is kept, so this value is what marks it as deleted. */
 export function deletedDeveloperEmail(developerId: string): string {
   return `deleted-${developerId}@deleted.settlegrid.ai`
 }
 
 /**
- * WHERE condition: the account is deleted, or its deletion has started. From then
- * on no billing event may change the row: the deletion finds the subscriptions by
- * the Stripe ids in it.
+ * The account is deleted, or its deletion has started. From then on no billing event may change the row: the deletion
+ * finds the subscriptions by the Stripe ids in it.
  */
-export function developerIsLeaving(developerId: string) {
+function developerIsLeaving(developerId: string) {
   return sql`(${developers.email} = ${deletedDeveloperEmail(developerId)} OR EXISTS (SELECT 1 FROM compliance_exports c
     WHERE c.entity_id = ${developerId} AND c.request_type = 'data-deletion' AND c.status <> 'completed'))`
 }
 export const developerIsStaying = (developerId: string) => sql`NOT ${developerIsLeaving(developerId)}`
+export const isLeaving = (developerId: string) => sql<boolean>`${developerIsLeaving(developerId)}`
+
+/**
+ * A subscription that an event reports for an account that is being deleted is
+ * written down with the events, under this id, before it is cancelled. The
+ * deletion looks at all of them, so it can't be completed while one still runs.
+ */
+const notedId = (developerId: string, subscriptionId = '') => `subscription-to-end:${developerId}:${subscriptionId}`
+/** As a column of a select: those that are written down, with commas. */
+export const notedSubscriptions = (developerId: string) => sql<string | null>`(SELECT string_agg(split_part(e.event_id, ':', 3), ',')
+  FROM processed_webhook_events e WHERE starts_with(e.event_id, ${notedId(developerId)}))`
+
+/** Writes the subscription down if the account is being deleted, or is deleted. Waits for a wipe that is running. */
+export async function noteIfLeaving(developerId: string, subscriptionId: string): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const [developer] = await tx.select({ isLeaving: isLeaving(developerId) }).from(developers).where(eq(developers.id, developerId)).for('update')
+    if (!developer?.isLeaving) return false
+    const note = { eventId: notedId(developerId, subscriptionId), eventType: 'subscription.to_end' }
+    await tx.insert(processedWebhookEvents).values(note).onConflictDoNothing()
+    return true
+  })
+}
 
 /**
  * The account routes have 60 seconds for the whole deletion. Ending the
@@ -83,24 +102,27 @@ async function findOurs(developerId: string, run: ReturnType<typeof stripeCalls>
   return found
 }
 
-type Account = { developerId?: string; customerId?: string | null; subscriptionId?: string | null }
+/** `noted`: what `notedSubscriptions` gives. */
+type Account = { developerId: string; customerId?: string | null; subscriptionId?: string | null; noted?: string | null }
 
 /**
- * Subscriptions that have not ended: up to 100 per status of this Stripe
- * customer, and the stored one. Asking by customer finds a subscription whose id
- * never reached our database, or was overwritten there. The customers are the
- * stored one, that of the stored subscription, which Stripe still knows when it
- * has ended, and those of all subscriptions with our developer id. That search can
- * miss one of the last minutes, so it only adds customers. Ended subscriptions
- * don't take up room in the lists, which are asked for at the same time.
+ * Subscriptions that have not ended: those we know, which are the stored one and
+ * the ones an event reported during the deletion, those with our developer id, and
+ * up to 100 per status of each of their customers and the stored customer. So one
+ * whose id never reached our database, or was overwritten there, is found as well.
+ * The search by developer id can miss one of the last minutes, so it is not the
+ * only way. Ended subscriptions don't take up room in the lists, which are asked
+ * for at the same time.
  */
-async function findRunning({ developerId, customerId, subscriptionId }: Account, run: ReturnType<typeof stripeCalls>): Promise<string[]> {
+async function findRunning({ developerId, customerId, subscriptionId, noted }: Account, run: ReturnType<typeof stripeCalls>): Promise<string[]> {
   const stripe = getStripeClient()
-  const [stored, ours] = await Promise.all([
-    subscriptionId ? run((options) => stripe.subscriptions.retrieve(subscriptionId, {}, options)) : null,
-    developerId ? findOurs(developerId, run) : [],
+  const known = [...new Set([subscriptionId, ...(noted?.split(',') ?? [])])].filter((id) => typeof id === 'string')
+  const [ours, ...retrieved] = await Promise.all([
+    findOurs(developerId, run),
+    ...known.map((id) => run((options) => stripe.subscriptions.retrieve(id, {}, options))),
   ])
-  const owners = [stored, ...ours].map((s) => (typeof s?.customer === 'string' ? s.customer : s?.customer?.id))
+  const found = [...retrieved, ...ours].filter((s) => s !== null)
+  const owners = found.map(({ customer }) => (typeof customer === 'string' ? customer : customer.id))
   const customers = [...new Set([customerId, ...owners])].filter((id) => typeof id === 'string')
   const pages = await Promise.all(
     customers.flatMap((customer) =>
@@ -108,7 +130,7 @@ async function findRunning({ developerId, customerId, subscriptionId }: Account,
     ),
   )
   const ids = pages.flatMap((page) => page?.data.map(({ id }) => id) ?? [])
-  return [...new Set(stored && !hasEnded(stored) ? [stored.id, ...ids] : ids)]
+  return [...new Set([...retrieved.flatMap((s) => (s && !hasEnded(s) ? [s.id] : [])), ...ids])]
 }
 
 /**
@@ -121,7 +143,6 @@ async function findRunning({ developerId, customerId, subscriptionId }: Account,
  * the time can't run out on the search alone, and a retry finds only what is left.
  */
 export async function cancelSubscriptions(account: Account, budgetMs = BUDGET_MS): Promise<void> {
-  if (!account.customerId && !account.subscriptionId) return
   const run = stripeCalls(budgetMs)
   for (let ids = await findRunning(account, run); ids.length > 0; ids = await findRunning(account, run)) {
     for (const id of ids) {
@@ -133,7 +154,6 @@ export async function cancelSubscriptions(account: Account, budgetMs = BUDGET_MS
 
 /** Throws if Stripe has a subscription of this account that has not ended, or can't tell in time. */
 export async function assertNoSubscriptions(account: Account): Promise<void> {
-  if (!account.customerId && !account.subscriptionId) return
   const ids = await findRunning(account, stripeCalls(CALL_MS))
   if (ids.length > 0) throw new Error(`Subscriptions were added during the deletion: ${ids.join(', ')}`)
 }

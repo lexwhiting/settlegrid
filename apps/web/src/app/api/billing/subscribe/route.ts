@@ -8,6 +8,7 @@ import { parseBody, successResponse, errorResponse, ParseBodyError } from '@/lib
 import { getAppUrl } from '@/lib/env'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
+import { isLeaving } from '@/lib/account-subscriptions'
 import { getStripeClient } from '@/lib/rails'
 import { withAutomaticTax } from '@/lib/stripe-tax'
 
@@ -103,6 +104,7 @@ export async function POST(request: NextRequest) {
         stripeCustomerId: developers.stripeCustomerId,
         stripeSubscriptionId: developers.stripeSubscriptionId,
         isFoundingMember: developers.isFoundingMember,
+        isLeaving: isLeaving(auth.id),
       })
       .from(developers)
       .where(eq(developers.id, auth.id))
@@ -110,6 +112,9 @@ export async function POST(request: NextRequest) {
 
     if (!developer) {
       return errorResponse('Developer not found.', 404, 'NOT_FOUND')
+    }
+    if (developer.isLeaving) {
+      return errorResponse('This account is being deleted, so it cannot start a plan.', 409, 'ACCOUNT_CLOSING')
     }
 
     // Founding Members get Scale-tier features for free — no subscription needed

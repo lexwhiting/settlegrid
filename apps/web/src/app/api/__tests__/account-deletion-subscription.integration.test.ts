@@ -1,9 +1,8 @@
 /**
  * Deleting an account ends its plan subscription at Stripe.
  *
- * Runs the real account routes, the data-retention cron, the billing webhook and
- * change-plan on pglite, with the schema's tables. Stripe is a small in-memory
- * stand-in; the login service, rate limiting, email, audit and logging are mocked.
+ * Runs the real account routes, data-retention cron, billing webhook, change-plan and subscribe on pglite, with the schema's
+ * tables. Stripe is a small in-memory stand-in; the login service, rate limiting, email, audit and logging are mocked.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
@@ -15,7 +14,7 @@ import { NextRequest } from 'next/server'
 const H = vi.hoisted(() => {
   process.env.STRIPE_PRICE_SCALE = 'price_scale_test' // read when change-plan is loaded
   const missing = () => Object.assign(new Error('No such object'), { code: 'resource_missing' })
-  const subs = new Map<string, { id: string; customer: string; status: string; developer?: string }>()
+  const subs = new Map<string, { id: string; customer: string; status: string; developer?: string; price?: string; metadata?: object }>()
   const get = (id: string) => {
     const sub = subs.get(id)
     if (!sub) throw missing()
@@ -28,7 +27,7 @@ const H = vi.hoisted(() => {
     const from = all.findIndex((s) => s.id === params.starting_after) + 1
     return { data: all.slice(from, from + 2), has_more: from + 2 < all.length }
   })
-  const retrieve = vi.fn(async (id: string, _params?: object, _options?: { timeout?: number }) => ({ ...get(id), items: { data: [{ id: 'si_1' }] } }))
+  const retrieve = vi.fn(async (id: string, _params?: object, _options?: { timeout?: number }) => ({ ...get(id), items: { data: [{ id: 'si_1', price: { id: get(id).price } }] } }))
   // Stripe's search finds ended ones too, but not one that is only just there.
   const search = vi.fn(async ({ query, limit, page }: { query: string; limit: number; page?: string }, _options?: { timeout?: number }) => {
     const all = [...subs.values()].filter((s) => query === `metadata['developerId']:'${s.developer}'` && !s.id.includes('new'))
@@ -41,7 +40,10 @@ const H = vi.hoisted(() => {
     sub.status = 'canceled'
     return sub
   })
-  const update = vi.fn(async (_id: string) => ({}))
+  const update = vi.fn(async (id: string, { items, metadata }: { items: { price: string }[]; metadata: object }) => {
+    if (get(id).status === 'canceled') throw missing()
+    return Object.assign(get(id), { price: items[0].price, metadata })
+  })
   const stripe = {
     subscriptions: { list, retrieve, search, cancel, update },
     webhooks: { constructEvent: (body: string) => JSON.parse(body) },
@@ -49,11 +51,7 @@ const H = vi.hoisted(() => {
   return { db: null as unknown, subs, list, retrieve, search, cancel, update, getStripeClient: vi.fn(() => stripe), deleteLogin: vi.fn() }
 })
 
-vi.mock('@/lib/db', () => ({
-  get db() {
-    return H.db
-  },
-}))
+vi.mock('@/lib/db', () => ({ get db() { return H.db } }))
 vi.mock('@/lib/rails', () => ({ getStripeClient: H.getStripeClient }))
 vi.mock('@/lib/supabase/admin', () => ({ deleteSupabaseAuthUser: H.deleteLogin }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
@@ -61,46 +59,23 @@ vi.mock('@/lib/audit', () => ({ writeAuditLog: vi.fn(async () => {}) }))
 vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn(async () => {}) }))
 vi.mock('@/lib/cron-auth', () => ({ verifyCronAuth: () => 'ok' }))
 vi.mock('@/lib/email', () => {
-  const template = () => ({ subject: 's', html: 'h' })
-  return {
-    sendEmail: vi.fn(async () => true),
-    accountDeletedEmail: template,
-    planChangedEmail: template,
-    creditPurchaseConfirmationEmail: template,
-    autoRefillConfirmationEmail: template,
-    paymentFailedEmail: template,
-  }
+  const t = () => ({ subject: 's', html: 'h' })
+  return { sendEmail: vi.fn(async () => true), accountDeletedEmail: t, planChangedEmail: t, creditPurchaseConfirmationEmail: t, autoRefillConfirmationEmail: t, paymentFailedEmail: t }
 })
-vi.mock('@/lib/env', () => ({
-  getStripeWebhookSecret: () => 'whsec_fake',
-  isLedgerPayerAnonymizeEnabled: () => false,
-}))
-vi.mock('@/lib/rate-limit', () => ({
-  authLimiter: {},
-  apiLimiter: {},
-  sdkLimiter: {},
-  checkRateLimit: async () => ({ success: true }),
-  getClientIp: () => '203.0.113.9',
-}))
-vi.mock('@/lib/middleware/auth', () => ({
-  requireDeveloper: async () => ({ id: DEV, email: 'person@example.com' }),
-}))
-vi.mock('@supabase/ssr', () => ({
-  createServerClient: () => ({
-    auth: {
-      getUser: async () => ({
-        data: { user: { id: LOGIN, email: 'person@example.com', identities: [{ provider: 'github' }] } },
-      }),
-      mfa: { listFactors: async () => ({ data: { totp: [] }, error: null }) },
-    },
-  }),
-}))
+vi.mock('@/lib/env', () => ({ getStripeWebhookSecret: () => 'whsec_fake', getAppUrl: () => 'https://test.settlegrid.ai', isLedgerPayerAnonymizeEnabled: () => false }))
+vi.mock('@/lib/rate-limit', () => ({ authLimiter: {}, apiLimiter: {}, sdkLimiter: {}, checkRateLimit: async () => ({ success: true }), getClientIp: () => '203.0.113.9' }))
+vi.mock('@/lib/middleware/auth', () => ({ requireDeveloper: async () => ({ id: DEV, email: 'person@example.com' }) }))
+vi.mock('@supabase/ssr', () => {
+  const user = { id: 'login-1', email: 'person@example.com', identities: [{ provider: 'github' }] }
+  return { createServerClient: () => ({ auth: { getUser: async () => ({ data: { user } }), mfa: { listFactors: async () => ({ data: { totp: [] }, error: null }) } } }) }
+})
 
 import { DELETE as deleteDeveloper } from '@/app/api/dashboard/developer/account/route'
 import { DELETE as deleteConsumer } from '@/app/api/consumer/account/route'
 import { GET as retentionCron } from '@/app/api/cron/data-retention/route'
 import { POST as billingWebhook } from '@/app/api/billing/webhook/route'
 import { POST as changePlan } from '@/app/api/billing/change-plan/route'
+import { POST as subscribe } from '@/app/api/billing/subscribe/route'
 import { cancelSubscriptions } from '@/lib/account-subscriptions'
 import * as schema from '@/lib/db/schema'
 
@@ -109,7 +84,7 @@ const CONSUMER = '00000000-0000-0000-0000-0000000000b1'
 const TOOL = '00000000-0000-0000-0000-0000000000c1'
 const LOGIN = 'login-1'
 
-const [LIST, CANCEL, RETRIEVE, SEARCH] = [H.list.getMockImplementation()!, H.cancel.getMockImplementation()!, H.retrieve.getMockImplementation()!, H.search.getMockImplementation()!]
+const [LIST, UPDATE, CANCEL, RETRIEVE, SEARCH] = [H.list.getMockImplementation()!, H.update.getMockImplementation()!, H.cancel.getMockImplementation()!, H.retrieve.getMockImplementation()!, H.search.getMockImplementation()!]
 
 let pg: PGlite
 let db: ReturnType<typeof drizzle>
@@ -134,9 +109,7 @@ beforeAll(async () => {
   H.db = db
 }, 60_000)
 
-afterAll(async () => {
-  await pg.close()
-})
+afterAll(() => pg.close())
 
 beforeEach(async () => {
   vi.clearAllMocks()
@@ -155,25 +128,12 @@ function stripeAnswers() {
 }
 
 const url = 'http://localhost/api/test'
-const deleteRequest = () =>
-  new NextRequest(url, {
-    method: 'DELETE',
-    headers: { 'sec-fetch-site': 'same-origin' },
-    body: JSON.stringify({ confirm: 'DELETE' }),
-  })
+const deleteRequest = () => new NextRequest(url, { method: 'DELETE', headers: { 'sec-fetch-site': 'same-origin' }, body: JSON.stringify({ confirm: 'DELETE' }) })
 const runCron = () => retentionCron(new NextRequest(url))
 const sendEvent = (id: string, type: string, object: Record<string, unknown>) =>
-  billingWebhook(
-    new NextRequest(url, {
-      method: 'POST',
-      headers: { 'stripe-signature': 'sig' },
-      body: JSON.stringify({ id, type, data: { object } }),
-    }),
-  )
+  billingWebhook(new NextRequest(url, { method: 'POST', headers: { 'stripe-signature': 'sig' }, body: JSON.stringify({ id, type, data: { object } }) }))
 const checkoutCompleted = (eventId: string, subscription: string, developerId = DEV) =>
-  sendEvent(eventId, 'checkout.session.completed', {
-    id: 'cs_1', mode: 'subscription', subscription, metadata: { developerId, plan: 'scale' },
-  })
+  sendEvent(eventId, 'checkout.session.completed', { id: 'cs_1', mode: 'subscription', subscription, metadata: { developerId, plan: 'scale' } })
 
 const addSub = (id: string, status = 'active', customer = 'cus_1') => H.subs.set(id, { id, customer, status, developer: DEV })
 const status = (id: string) => H.subs.get(id)?.status
@@ -191,7 +151,6 @@ async function seed(ids: { stripeCustomerId?: string | null; stripeSubscriptionI
 const developer = async () => (await db.select().from(schema.developers).where(eq(schema.developers.id, DEV)))[0]
 const toolStatus = async () => (await db.select().from(schema.tools))[0].status
 const deletionStatuses = async () => (await db.select().from(schema.complianceExports)).map((r) => r.status)
-
 async function expectWiped() {
   expect(await developer()).toMatchObject({
     email: `deleted-${DEV}@deleted.settlegrid.ai`,
@@ -209,15 +168,10 @@ describe('account deletion ends the plan subscription', () => {
     let before: unknown
     H.cancel.mockImplementationOnce(async (id) => {
       const row = await developer()
-      before = {
-        email: row.email, subscription: row.stripeSubscriptionId,
-        tool: await toolStatus(), loginRemoved: H.deleteLogin.mock.calls.length > 0,
-      }
+      before = { email: row.email, subscription: row.stripeSubscriptionId, tool: await toolStatus(), loginRemoved: H.deleteLogin.mock.calls.length > 0 }
       return CANCEL(id)
     })
-
     const res = await route(deleteRequest())
-
     expect(res.status).toBe(200)
     expect(status('sub_1')).toBe('canceled')
     expect(before).toEqual({ email: 'person@example.com', subscription: 'sub_1', tool: 'active', loginRemoved: false })
@@ -295,10 +249,14 @@ describe('account deletion ends the plan subscription', () => {
     await expectWiped()
   })
 
-  it('does not call Stripe for an account without Stripe ids', async () => {
+  it.each([['none', 0], ['one', 1]])('an account without Stripe ids is wiped once Stripe has none left: it has %s', async (_case, count) => {
     await seed({ stripeCustomerId: null, stripeSubscriptionId: null })
-    expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
-    expect(H.getStripeClient).not.toHaveBeenCalled()
+    if (count) addSub('sub_1')
+    H.search.mockRejectedValueOnce(new Error('Stripe is down'))
+    expect([(await deleteDeveloper(deleteRequest())).status, await deletionStatuses(), H.deleteLogin.mock.calls.length]).toEqual([500, ['failed'], 0])
+    H.deleteLogin.mockImplementationOnce(async () => expect(status('sub_1')).toBe(count ? 'canceled' : undefined))
+    await runCron()
+    expect(await deletionStatuses()).toEqual(['completed'])
     await expectWiped()
   })
 })
@@ -313,13 +271,9 @@ describe('when a step fails', () => {
     breakStripe()
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
     expect(await deletionStatuses()).toEqual(['failed'])
-    expect(await developer()).toMatchObject({
-      email: 'person@example.com', supabaseUserId: LOGIN,
-      stripeCustomerId: 'cus_1', stripeSubscriptionId: 'sub_1',
-    })
+    expect(await developer()).toMatchObject({ email: 'person@example.com', supabaseUserId: LOGIN, stripeCustomerId: 'cus_1', stripeSubscriptionId: 'sub_1' })
     expect(await toolStatus()).toBe('active')
     expect(H.deleteLogin).not.toHaveBeenCalled()
-
     expect((await runCron()).status).toBe(200)
     expect(await deletionStatuses()).toEqual(['completed'])
     expect(status('sub_1')).toBe('canceled')
@@ -333,9 +287,7 @@ describe('when a step fails', () => {
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
     expect(status('sub_1')).toBe('canceled')
     expect(await deletionStatuses()).toEqual(['failed'])
-
     await runCron()
-
     expect(H.cancel).toHaveBeenCalledTimes(1)
     expect(await deletionStatuses()).toEqual(['completed'])
     await expectWiped()
@@ -375,17 +327,13 @@ describe('when Stripe is slow', () => {
     expect(await deletionStatuses()).toEqual(['failed'])
     expect(await developer()).toMatchObject({ email: 'person@example.com', stripeSubscriptionId: 'sub_1' })
     expect(H.deleteLogin).not.toHaveBeenCalled()
-
     // Each retry gets further, also while Stripe stays slow. The last look before the wipe has 8 seconds for two calls.
     for (let run = 0; run < 12; run++) await runCron()
-
     expect(running()).toEqual([])
     const isInTime = 2 * listMs <= 8_000
     expect([await deletionStatuses(), (await developer()).stripeCustomerId]).toEqual(isInTime ? [['completed'], null] : [['failed'], 'cus_1'])
-
     stripeAnswers()
     await runCron()
-
     expect(await deletionStatuses()).toEqual(['completed'])
     await expectWiped()
   })
@@ -393,7 +341,7 @@ describe('when Stripe is slow', () => {
   it.each([['listing', H.list], ['cancelling', H.cancel]])('%s that never answers is given up', async (_call, mock) => {
     addSub('sub_1')
     mock.mockImplementationOnce(() => new Promise<never>(() => {}))
-    await expect(cancelSubscriptions({ customerId: 'cus_1' }, 50)).rejects.toThrow('too long')
+    await expect(cancelSubscriptions({ developerId: DEV, customerId: 'cus_1' }, 50)).rejects.toThrow('too long')
     expect(status('sub_1')).toBe('active')
   })
 })
@@ -405,8 +353,8 @@ describe('other requests at the same time', () => {
     ['with only a subscription', { stripeCustomerId: null }],
     ['with a subscription of another customer', { stripeCustomerId: 'cus_2' }],
   ])('a checkout during the deletion, then a late event of an ended subscription, for an account %s', (_ids, ids) => {
-    const checkouts = async (answer: number) => {
-      for (const id of ['sub_new', 'sub_late']) expect((await checkoutCompleted(`evt_${id}`, id)).status).toBe(answer)
+    const checkouts = async () => {
+      for (const id of ['sub_new', 'sub_late']) expect((await checkoutCompleted(`evt_${id}`, id)).status).toBe(200)
     }
     beforeEach(() => addSub('sub_late', 'canceled', 'cus_2'))
 
@@ -415,33 +363,29 @@ describe('other requests at the same time', () => {
       addSub('sub_1')
       H.deleteLogin.mockImplementationOnce(async () => {
         addSub('sub_new')
-        await checkouts(200)
+        await checkouts()
       })
-
       expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
       expect(status('sub_new')).toBe('canceled')
       await expectWiped()
     })
 
-    it('if Stripe fails then, the subscription is cancelled by the retry or by the event when it comes again', async () => {
+    it('if Stripe fails then, the deletion is not completed until a retry has cancelled the subscription', async () => {
       await seed(ids)
       const before = await developer()
       H.deleteLogin.mockImplementationOnce(async () => {
-        addSub('sub_1')
-        addSub('sub_new')
-        for (let i = 0; i < 2; i++) H.cancel.mockRejectedValueOnce(new Error('Stripe is down'))
-        await checkouts(500)
+        for (const id of [before.stripeSubscriptionId, 'sub_new']) if (id) addSub(id)
+        H.cancel.mockRejectedValue(new Error('Stripe is down'))
+        expect((await checkoutCompleted('evt_sub_new', 'sub_new')).status).toBe(500)
+        await checkoutCompleted('evt_sub_late', 'sub_late')
+        stripeAnswers()
         expect(await developer()).toEqual(before)
       })
-
-      const isKnown = Object.values({ stripeCustomerId: 'cus_1', stripeSubscriptionId: 'sub_1', ...ids }).some(Boolean)
-      expect((await deleteDeveloper(deleteRequest())).status).toBe(isKnown ? 500 : 200)
-      expect([status('sub_new'), await deletionStatuses()]).toEqual(['active', [isKnown ? 'failed' : 'completed']])
-
+      expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
+      expect([status('sub_new'), await deletionStatuses()]).toEqual(['active', ['failed']])
       await runCron()
-      await checkouts(200)
-
-      expect([status('sub_1'), status('sub_new'), await deletionStatuses()]).toEqual(['canceled', 'canceled', ['completed']])
+      expect([[...H.subs.values()].filter((sub) => sub.status !== 'canceled'), await deletionStatuses()]).toEqual([[], ['completed']])
+      await checkouts()
       await expectWiped()
     })
   })
@@ -457,7 +401,6 @@ describe('other requests at the same time', () => {
     expect(await developer()).toMatchObject({ email: 'person@example.com', stripeCustomerId: 'cus_1' })
     H.list.mockImplementation(LIST)
     await runCron()
-
     expect(status('sub_new')).toBe('canceled')
     expect(await deletionStatuses()).toEqual(['completed'])
     await expectWiped()
@@ -466,9 +409,7 @@ describe('other requests at the same time', () => {
   it('a request and the cron retry at the same time both end well', async () => {
     await seed()
     addSub('sub_1')
-    await db.insert(schema.complianceExports).values({
-      requestType: 'data-deletion', entityType: 'provider', entityId: DEV, status: 'failed',
-    })
+    await db.insert(schema.complianceExports).values({ requestType: 'data-deletion', entityType: 'provider', entityId: DEV, status: 'failed' })
     H.cancel.mockImplementationOnce(async (id) => {
       await runCron() // finishes the whole deletion while the request waits for Stripe
       return CANCEL(id)
@@ -479,27 +420,53 @@ describe('other requests at the same time', () => {
     await expectWiped()
   })
 
-  it('a plan change that is still running does not bring the paid tier back', async () => {
-    await seed()
-    await db.update(schema.developers).set({ tier: 'builder' })
-    addSub('sub_1')
-    H.update.mockImplementationOnce(async () => {
-      expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
-      return {}
+  describe('a plan change', () => {
+    const old = { price: 'price_builder_test', metadata: { developerId: DEV, plan: 'builder' } }
+    const ask = (route: typeof changePlan) => route(new NextRequest(url, { method: 'POST', body: JSON.stringify({ plan: 'scale' }) }))
+    const failDeletion = async () => {
+      H.cancel.mockRejectedValueOnce(new Error('Stripe is down'))
+      expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
+    }
+    beforeEach(async () => {
+      await seed()
+      await db.update(schema.developers).set({ tier: 'builder' })
+      H.subs.set('sub_1', { id: 'sub_1', customer: 'cus_1', status: 'active', developer: DEV, ...old })
     })
 
-    await changePlan(new NextRequest(url, { method: 'POST', body: JSON.stringify({ plan: 'scale' }) }))
+    it('reaches Stripe and the row of a live account', async () => {
+      expect((await ask(changePlan)).status).toBe(200)
+      expect([H.subs.get('sub_1')?.price, (await developer()).tier]).toEqual(['price_scale_test', 'scale'])
+    })
 
-    expect(H.update).toHaveBeenCalledTimes(1)
-    await expectWiped()
+    it.each([
+      ['completed', 'canceled', async () => expect((await deleteDeveloper(deleteRequest())).status).toBe(200)],
+      ['failed', 'active', failDeletion],
+    ])('that waits for Stripe while a deletion is %s is refused, and leaves the old plan', async (deletion, left, runDeletion) => {
+      H.update.mockImplementationOnce(async (...args) => {
+        const answer = await UPDATE(...args)
+        await runDeletion()
+        return answer
+      })
+      const res = await ask(changePlan)
+      expect([res.status, (await res.json()).code, await deletionStatuses(), status('sub_1')]).toEqual([409, 'ACCOUNT_CLOSING', [deletion], left])
+      if (deletion === 'completed') return expectWiped()
+      expect(H.subs.get('sub_1')).toMatchObject(old)
+      expect((await developer()).tier).toBe('builder')
+    })
+
+    it('or a new plan after a failed deletion is refused before Stripe is asked', async () => {
+      await failDeletion()
+      H.getStripeClient.mockClear()
+      for (const route of [changePlan, subscribe]) expect((await ask(route)).status).toBe(409)
+      expect(H.getStripeClient).not.toHaveBeenCalled()
+      await runCron()
+      await expectWiped()
+    })
   })
 })
 
 describe('late Stripe events', () => {
-  const updated = (eventId: string) =>
-    sendEvent(eventId, 'customer.subscription.updated', {
-      id: 'sub_1', status: 'active', metadata: { developerId: DEV, plan: 'scale' },
-    })
+  const updated = (eventId: string) => sendEvent(eventId, 'customer.subscription.updated', { id: 'sub_1', status: 'active', metadata: { developerId: DEV, plan: 'scale' } })
 
   it('subscription.updated changes a live account but not a deleted one', async () => {
     await seed()
@@ -507,7 +474,6 @@ describe('late Stripe events', () => {
     await db.update(schema.developers).set({ tier: 'builder' })
     expect((await updated('evt_live')).status).toBe(200)
     expect((await developer()).tier).toBe('scale')
-
     await deleteDeveloper(deleteRequest())
     expect((await updated('evt_late')).status).toBe(200)
     await expectWiped()
@@ -518,7 +484,6 @@ describe('late Stripe events', () => {
     await deleteDeveloper(deleteRequest())
     addSub('sub_late')
     H.cancel.mockRejectedValueOnce(new Error('Stripe is down'))
-
     expect((await checkoutCompleted('evt_checkout', 'sub_late')).status).toBe(500)
     expect(status('sub_late')).toBe('active')
     expect((await checkoutCompleted('evt_checkout', 'sub_late')).status).toBe(200)
@@ -530,10 +495,8 @@ describe('late Stripe events', () => {
     await seed({ stripeSubscriptionId: null })
     addSub('sub_1')
     addSub('sub_other')
-
     await checkoutCompleted('evt_live', 'sub_1')
     await checkoutCompleted('evt_other', 'sub_other', '00000000-0000-0000-0000-0000000000ff')
-
     expect(await developer()).toMatchObject({ tier: 'scale', stripeSubscriptionId: 'sub_1' })
     expect(H.cancel).not.toHaveBeenCalled()
   })
