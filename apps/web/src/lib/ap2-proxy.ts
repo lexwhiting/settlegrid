@@ -42,7 +42,9 @@ export async function validateAp2Payment(
   })
 }
 
-/** Made from the credential, so one that is sent again is the same transaction. */
+/**
+ * Made from the credential, so one that is sent again is the same transaction. A valid credential has one spelling only: the validator
+ * compares the text of its signature with the one it makes, and that signs the text of the other two parts. */
 export const ap2TransactionId = (credential: string) => createHash('sha256').update(`ap2:${credential}`).digest('hex')
 
 /**

@@ -5,7 +5,7 @@
  * the environment: lib/env's readers stand in for the keys, and for a switch that is on.
  */
 import { randomUUID } from 'node:crypto'
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
@@ -51,7 +51,8 @@ import { POST as verify } from '@/app/api/ap2/verify/route'
 import { POST as settle } from '@/app/api/ap2/settle/route'
 import { logger } from '@/lib/logger'
 import { provisionCredentials, signJwt, verifyJwt, ap2CredentialKey } from '@/lib/settlement/ap2/credentials'
-import { recordSettlementEntry, recordSettlementOnce } from '@/lib/settlement/ledger'
+import { settleOnce } from '@/lib/ap2-admission'
+import { recordSettlementEntry, verifyLedgerIntegrity } from '@/lib/settlement/ledger'
 
 const DEV = '10000000-0000-4000-8000-000000000001'
 const TOOL = '20000000-0000-4000-8000-000000000001'
@@ -100,6 +101,9 @@ afterAll(() => (vi.unstubAllEnvs(), vi.unstubAllGlobals(), pg.close()))
 const post = (body: object, headers: Record<string, string> = {}) =>
   new NextRequest('https://settlegrid.ai/', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
 
+/** AP2 collects no money, so nothing about it is in the money ledger, which balances and is what reconciliation reads. */
+afterEach(async () => expect(await verifyLedgerIntegrity()).toMatchObject({ balanced: true, entryCount: 0 }))
+
 const viaProxy = (headers: Record<string, string>) => proxy(post({ q: 1 }, headers), { params: Promise.resolve({ slug: 'demo' }) })
 /** How the proxy has routed its requests. */
 const routes = () => vi.mocked(logger.info).mock.calls.flatMap(([what, details]) => (what === 'proxy.dispatch' ? [details?.path] : []))
@@ -110,7 +114,9 @@ const AP2_HEADERS = ['x-ap2-credential: VDC', 'x-ap2-mandate: m_1', 'x-settlegri
 const one = async (query: string) => (await pg.query<{ v: number }>(query)).rows[0].v
 const earned = () => one('SELECT balance_cents v FROM developers')
 const callsRecorded = () => one('SELECT count(*)::int v FROM invocations')
-const ledger = async () => (await pg.query('SELECT operation_id, description, account_id, rail, amount_cents, settlement_status, settled_at IS NOT NULL AS is_settled FROM ledger_entries ORDER BY operation_id')).rows
+/** The records of settled calls. */
+const settledCalls = async () => (await pg.query<{ id: string; what: string }>("SELECT event_id AS id, event_type AS what FROM processed_webhook_events WHERE event_id LIKE 'ap2-settled:%' ORDER BY event_id")).rows
+  .map(({ id, what }) => ({ operationId: id.replace('ap2-settled:', ''), ...JSON.parse(what) }))
 
 const provision = () => skills(post({ skill: 'provision_credentials', params: { consumerId: BUYER, paymentMethodType: 'settlegrid_balance', amountCents: 500, currency: 'USD', merchantId: 'settlegrid_platform' } }))
 /** A correctly signed credential, made without the route. */
@@ -139,7 +145,7 @@ describe.each([
     const reply = await viaProxy(Object.fromEntries([sent.split(': ')]))
     expect(routes()).toEqual([route])
     expect([reply.status, await reply.json()]).toEqual([503, expect.objectContaining({ code: 'SETTLEMENT_NOT_CONFIGURED', error: expect.stringContaining(rail) })])
-    expect([H.called, await earned(), await callsRecorded(), await ledger()]).toEqual([[], 0, 0, []])
+    expect([H.called, await earned(), await callsRecorded(), await settledCalls()]).toEqual([[], 0, 0, []])
   })
 })
 
@@ -150,7 +156,7 @@ describe('when the AP2 switch is not set', () => {
     const checked = await verify(post(ap2Call()))
     expect([checked.status, await checked.json()]).toEqual([200, expect.objectContaining({ valid: false, code: 'AP2_NOT_CONFIGURED' })])
     expect((await settle(post(ap2Call()))).status).toBe(503)
-    expect([H.called, await earned(), await callsRecorded(), await ledger()]).toEqual([[], 0, 0, []])
+    expect([H.called, await earned(), await callsRecorded(), await settledCalls()]).toEqual([[], 0, 0, []])
   })
 })
 
@@ -160,11 +166,11 @@ describe('when the AP2 switch is on', () => {
   it('a credential is given out and accepted', async () => {
     expect((await (await provision()).json()).data.vdc).toBeTruthy()
     expect(await (await verify(post(ap2Call()))).json()).toMatchObject({ valid: true })
-    expect([H.called, await earned(), await callsRecorded(), await ledger()]).toEqual([[], 0, 0, []])
+    expect([H.called, await earned(), await callsRecorded(), await settledCalls()]).toEqual([[], 0, 0, []])
   })
 
   it('a credential settles one call, for the tool and method that verify admitted, and adds nothing to a balance', async () => {
-    expect([await settled(ap2Call()), await ledger()]).toEqual([{ http: 409, is: 'AP2_CREDENTIAL_USED', operationId: undefined }, []]) // not admitted
+    expect([await settled(ap2Call()), await settledCalls()]).toEqual([{ http: 409, is: 'AP2_CREDENTIAL_USED', operationId: undefined }, []]) // not admitted
     const [mine, other] = [credential(), credential()]
     const uses = [await admitted(ap2Call('demo', 'default', mine)), ap2Call('demo', 'default', mine), ap2Call('demo', 'second', mine), ap2Call('demo-2', 'default', mine)]
     const answers = await Promise.all([...uses, await admitted(ap2Call('demo', 'default', other))].map(settled))
@@ -174,20 +180,17 @@ describe('when the AP2 switch is on', () => {
     expect(ok).toEqual([expect.objectContaining({ is: 'settled' }), { ...answers[4], is: 'settled' }])
     expect(answers.filter(({ http }) => http !== 200)).toEqual(Array(7).fill({ http: 409, is: 'AP2_CREDENTIAL_USED', operationId: undefined }))
     const used = uses[0]
-    const row = (answer: typeof ok[0], { toolSlug, method }: typeof used) => ({
-      operation_id: answer.operationId, description: `ap2 settlement for tool ${toolSlug} (${method})`,
-      account_id: DEV, rail: 'ap2', amount_cents: 200, settlement_status: 'settled', is_settled: true,
-    })
-    expect(await ledger()).toEqual([row(ok[0], used), row(ok[1], uses[0])].sort((a, b) => (a.operation_id < b.operation_id ? -1 : 1)))
+    const row = (answer: typeof ok[0]) => ({ operationId: answer.operationId, toolId: TOOL, method: used.method, costCents: 200 })
+    expect(await settledCalls()).toEqual([row(ok[0]), row(ok[1])].sort((a, b) => (a.operationId < b.operationId ? -1 : 1)))
     expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
   })
 
-  it('a credential is not settled if its entry cannot be written, and the same call can be settled after that', async () => {
+  it('a credential is not settled if that cannot be recorded, and the same call can be settled after that', async () => {
     const call = await admitted(ap2Call())
-    await pg.exec('ALTER TABLE ledger_entries RENAME TO gone')
+    await pg.exec("ALTER TABLE processed_webhook_events ADD CONSTRAINT lost CHECK (event_id NOT LIKE 'ap2-settled:%')")
     expect((await settled(call)).http).toBe(500)
-    await pg.exec('ALTER TABLE gone RENAME TO ledger_entries')
-    expect([await ledger(), (await settled(call)).is, (await ledger()).length]).toEqual([[], 'settled', 1])
+    await pg.exec('ALTER TABLE processed_webhook_events DROP CONSTRAINT lost')
+    expect([await settledCalls(), (await settled(call)).is, (await settledCalls()).length]).toEqual([[], 'settled', 1])
   })
 
   it('a call without a price takes no credential, a new one or a used one', async () => {
@@ -197,7 +200,7 @@ describe('when the AP2 switch is on', () => {
       expect(await (await verify(post(ap2Call('free', 'default', proof)))).json()).toMatchObject({ valid: false, code: 'AP2_NO_PRICE' })
       expect(await settled(ap2Call('free', 'default', proof))).toEqual({ http: 409, is: 'AP2_NO_PRICE', operationId: undefined })
     }
-    expect([(await settled(await admitted(ap2Call('demo', 'default', fresh)))).is, (await ledger()).length]).toEqual(['settled', 2])
+    expect([(await settled(await admitted(ap2Call('demo', 'default', fresh)))).is, (await settledCalls()).length]).toEqual(['settled', 2])
   })
 
   it('a tool server that got no answer can ask again with the key of its call, and no other call can', async () => {
@@ -211,14 +214,14 @@ describe('when the AP2 switch is on', () => {
     })
     expect((await settled(mine)).http).toBe(500)
     lost.mockRestore()
-    const entry = await ledger() as { operation_id: string }[]
+    const entry = await settledCalls()
     expect(entry).toHaveLength(1)
 
     for (const other of [call, { ...mine, idempotencyKey: randomUUID() }, { ...mine, method: 'second' }, { ...mine, toolSlug: 'demo-2' }]) {
       expect(await settled(other)).toMatchObject({ http: 409, is: 'AP2_CREDENTIAL_USED' })
     }
-    for (let i = 0; i < 2; i++) expect(await settled(mine)).toEqual({ http: 200, is: 'settled', operationId: entry[0].operation_id })
-    expect(await ledger()).toEqual(entry)
+    for (let i = 0; i < 2; i++) expect(await settled(mine)).toEqual({ http: 200, is: 'settled', operationId: entry[0].operationId })
+    expect(await settledCalls()).toEqual(entry)
   })
 
   it.each([
@@ -233,7 +236,7 @@ describe('when the AP2 switch is on', () => {
     const ask = async (body: object) => { const reply = await settle(post(body)); return [reply.status, await reply.json()] }
     const first = await ask(mine)
     expect(first).toEqual([200, expect.objectContaining({ status: 'settled', costCents: 200 })])
-    const entry = await ledger()
+    const entry = await settledCalls()
     if (change) await pg.exec(change)
     else vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 30 * 24 * 3600_000 })
     try {
@@ -242,7 +245,7 @@ describe('when the AP2 switch is on', () => {
     } finally {
       vi.useRealTimers()
     }
-    expect([await ledger(), entry]).toEqual([entry, [expect.objectContaining({ amount_cents: 200 })]])
+    expect([await settledCalls(), entry]).toEqual([entry, [expect.objectContaining({ costCents: 200 })]])
   })
 
   /** Calls a tool through the SDK's dispatcher, with the real verify and settle routes behind it. Gives the HTTP status. */
@@ -255,9 +258,9 @@ describe('when the AP2 switch is on', () => {
   it('through the SDK, a credential runs a tool once: at the same time, one after the other, and for another tool', async () => {
     const [proof, other, run] = [credential(), credential(), vi.fn(() => ({ ok: true }))]
     const answers = await Promise.all([viaSdk(proof, run), viaSdk(proof, run), viaSdk(proof, run, 'demo-2')])
-    expect([answers.sort(), run.mock.calls.length, (await ledger()).length]).toEqual([[200, 402, 402], 1, 1])
+    expect([answers.sort(), run.mock.calls.length, (await settledCalls()).length]).toEqual([[200, 402, 402], 1, 1])
     expect([await viaSdk(proof, run), await viaSdk(proof, run, 'demo-2'), run.mock.calls.length]).toEqual([402, 402, 1])
-    expect([await viaSdk(other, run), run.mock.calls.length, (await ledger()).length]).toEqual([200, 2, 2])
+    expect([await viaSdk(other, run), run.mock.calls.length, (await settledCalls()).length]).toEqual([200, 2, 2])
   })
 
   it('through the SDK, a credential is used up by a tool that fails, and not by a check that fails', async () => {
@@ -266,7 +269,7 @@ describe('when the AP2 switch is on', () => {
     const unchecked = [(await viaSdk(proof, run)) >= 500, run.mock.calls.length]
     await pg.exec('ALTER TABLE gone RENAME TO processed_webhook_events')
     expect([...unchecked, (await viaSdk(proof, run)) >= 400, run.mock.calls.length]).toEqual([true, 0, true, 1])
-    expect([await viaSdk(proof, run), run.mock.calls.length, await ledger()]).toEqual([402, 1, []])
+    expect([await viaSdk(proof, run), run.mock.calls.length, await settledCalls()]).toEqual([402, 1, []])
   })
 
   it('a credential of an earlier version, settled there or not, runs nothing, and that version refuses a new one', async () => {
@@ -277,18 +280,39 @@ describe('when the AP2 switch is on', () => {
     expect([valid, (await earlier(fresh)).valid]).toEqual([true, false])
     expect([await viaSdk(old, run), (await settled(ap2Call('demo', 'default', old))).http]).toEqual([402, 402])
     await recordSettlementEntry({ invocationId: transactionId!, rail: 'ap2', protocol: 'ap2', amountCents: 200, currency: 'USD', takeBps: 0, status: 'settled', settledAt: new Date().toISOString(), accountId: DEV, metadata: {} })
-    expect([await viaSdk(old, run), (await settled(ap2Call('demo', 'default', old))).http, run.mock.calls.length, (await ledger()).length]).toEqual([402, 402, 0, 1])
+    expect([await viaSdk(old, run), (await settled(ap2Call('demo', 'default', old))).http, run.mock.calls.length, await settledCalls()]).toEqual([402, 402, 0, []])
+    await pg.exec('TRUNCATE ledger_entries') // what the earlier version wrote
   })
 
-  it('the ledger gives a repeated call its first amount, also at the same time and without a description', async () => {
-    const call = { invocationId: 'call-1', rail: 'ap2', protocol: 'ap2', amountCents: 200, currency: 'USD', takeBps: 0, status: 'settled', settledAt: new Date().toISOString(), accountId: DEV, metadata: { toolId: TOOL, method: 'default' }, idempotencyKey: 'key-1' } as const
-    const answers = await Promise.all([200, 300, 300].map((amountCents) => recordSettlementOnce({ ...call, amountCents })))
-    const [{ amount_cents: kept }] = await ledger() as { amount_cents: number }[]
-    expect([...answers, await recordSettlementOnce({ ...call, amountCents: 400 })]).toEqual(Array(4).fill({ amountCents: kept }))
-    for (const other of [{ idempotencyKey: 'key-2' }, { idempotencyKey: undefined }, { accountId: BUYER }, { rail: 'x402' as const }, { description: 'another' }, { metadata: { toolId: TOOL, method: 'second' } }, { metadata: { toolId: BUYER, method: 'default' } }]) {
-      expect(await recordSettlementOnce({ ...call, ...other })).toBeNull()
+  it('a repeated call gets its first amount, also at the same time', async () => {
+    const call = { operationId: 'call-1', toolId: TOOL, method: 'default', key: 'key-1' }
+    const answers = await Promise.all([200, 300, 300].map((costCents) => settleOnce(call, costCents)))
+    const [{ costCents: kept }] = await settledCalls()
+    expect([...answers, await settleOnce(call, 400)]).toEqual(Array(4).fill(kept))
+    for (const other of [{ key: 'key-2' }, { key: undefined }, { method: 'second' }, { toolId: BUYER }]) expect(await settleOnce({ ...call, ...other }, 200)).toBeNull()
+    expect(await settledCalls()).toHaveLength(1)
+  })
+
+  it('a credential has one spelling: every other one of the same bytes or claims is refused, before and after it is used', async () => {
+    const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    let proof = credential()
+    while (!/\.[^.]*[-_][^.]*$/.test(proof)) proof = credential()
+    const [head, claims, signature] = proof.split('.')
+    const sameBytes = (text: string) => Buffer.from(text, 'base64url').equals(Buffer.from(signature, 'base64url'))
+    const signatures = [...[...letters].map((last) => signature.slice(0, -1) + last), `${signature}=`, signature.replaceAll('-', '+').replaceAll('_', '/')].filter((text) => text !== signature && sameBytes(text))
+    expect(signatures).toHaveLength(5) // three other last letters, padding, and the other alphabet
+    const respelled = (part: string) => Buffer.from(JSON.stringify(JSON.parse(Buffer.from(part, 'base64url').toString()), null, 1)).toString('base64url')
+    const others = [...signatures.map((text) => `${head}.${claims}.${text}`), `${head}=.${claims}.${signature}`, `${head}.${claims}=.${signature}`, `${respelled(head)}.${claims}.${signature}`, `${head}.${respelled(claims)}.${signature}`, `${proof}.`, `${proof} `, ` ${proof}`, `ap2_${proof}`]
+    const refused = async () => {
+      for (const other of others) {
+        expect(await (await verify(post(ap2Call('demo', 'default', other)))).json()).toMatchObject({ valid: false, code: 'AP2_CREDENTIAL_INVALID' })
+        expect(await settled(ap2Call('demo', 'default', other))).toMatchObject({ http: 402, is: 'AP2_CREDENTIAL_INVALID' })
+      }
     }
-    expect(await ledger()).toHaveLength(1)
+    await refused()
+    expect((await settled(await admitted(ap2Call('demo', 'default', proof)))).is).toBe('settled')
+    await refused()
+    expect(await settledCalls()).toHaveLength(1)
   })
 
   it('a credential that the proxy refused can still be settled', async () => {
@@ -296,7 +320,7 @@ describe('when the AP2 switch is on', () => {
     expect((await viaProxy({ 'x-ap2-credential': call.paymentContext.payment.proof })).status).toBe(503)
     expect((await settled(await admitted(call))).is).toBe('settled')
     expect((await viaProxy({ 'x-ap2-credential': call.paymentContext.payment.proof })).status).toBe(503)
-    expect([H.called, await earned(), await callsRecorded(), (await ledger()).length]).toEqual([[], 0, 0, 1])
+    expect([H.called, await earned(), await callsRecorded(), (await settledCalls()).length]).toEqual([[], 0, 0, 1])
   })
 
   it.each([
@@ -307,7 +331,7 @@ describe('when the AP2 switch is on', () => {
     ['is missing', () => undefined],
   ])('a credential that %s is not settled', async (_name, proof) => {
     const reply = await settle(post({ ...ap2Call(), paymentContext: { payment: { type: 'vdc', proof: proof() } } }))
-    expect([reply.status, H.called, await earned(), await ledger()]).toEqual([402, [], 0, []])
+    expect([reply.status, H.called, await earned(), await settledCalls()]).toEqual([402, [], 0, []])
   })
 })
 

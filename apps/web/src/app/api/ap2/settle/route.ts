@@ -10,8 +10,9 @@
  * AP2 has no external settlement-rail call: the VDC IS the payment
  * authorization. "Settle" here re-validates the credential (verify-first,
  * mirroring /api/x402/settle) and returns the canonical SettlementResult
- * the adapter formats for the consumer. Each credential settles one call; its
- * entry in the unified ledger is what a second use is refused by.
+ * the adapter formats for the consumer. Each credential settles one call; the
+ * record of that is what a second use is refused by. Nothing collects money for
+ * AP2, so nothing is written to the money ledger (see lib/ap2-admission.ts).
  *
  * Money-safety: identical to the verify route — the demo reaches the
  * /api/demo/sandbox stub, never this route.
@@ -26,11 +27,10 @@ import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { isAp2Enabled, isAp2SettlementEnabled } from '@/lib/env'
 import { ap2TransactionId, validateAp2CredentialString } from '@/lib/ap2-proxy'
-import { isAdmitted } from '@/lib/ap2-admission'
+import { findSettled, isAdmitted, settleOnce } from '@/lib/ap2-admission'
 import { db } from '@/lib/db'
 import { tools } from '@/lib/db/schema'
 import { logger } from '@/lib/logger'
-import { findSameSettlement, recordSettlementOnce } from '@/lib/settlement/ledger'
 // V-N3-log-redaction — `operationId` here is a synthetic randomUUID /
 // VDC transactionId (NOT a payer-bearing op_id); `redactOpId` passes it through
 // unchanged while satisfying the no-raw-op_id guard.
@@ -104,7 +104,6 @@ export const POST = withCors(async function POST(request: NextRequest) {
         slug: tools.slug,
         status: tools.status,
         pricingConfig: tools.pricingConfig,
-        developerId: tools.developerId,
       })
       .from(tools)
       .where(eq(tools.slug, toolSlug))
@@ -114,35 +113,25 @@ export const POST = withCors(async function POST(request: NextRequest) {
       typeof paymentContext.payment.proof === 'string'
         ? paymentContext.payment.proof
         : null
-    // What makes two requests the same call. AP2 credits no balance: the entry is a record, and
-    // takeBps is 0 because our share is taken at payout. accountId is the developer who owns the tool.
-    const rail = { rail: 'ap2', protocol: 'ap2', currency: 'USD', takeBps: 0, status: 'settled' } as const
-    const call = toolRow && {
-      ...rail,
-      accountId: toolRow.developerId,
-      metadata: { toolId: toolRow.id, method, settlementType: 'real-time' },
-      description: `ap2 settlement for tool ${toolRow.slug} (${method})`,
-      idempotencyKey: body.idempotencyKey,
-    }
     const answer = (operationId: string, costCents: number) =>
       successResponse({ status: 'settled', operationId, costCents, metadata: { protocol: 'ap2', latencyMs, settlementType: 'real-time' } })
 
     // A call whose answer got lost gets it again, also if the price, the tool's status or the credential's expiry changed since.
-    if (call && credential && body.idempotencyKey) {
+    if (toolRow && credential && body.idempotencyKey) {
       const operationId = ap2TransactionId(credential)
-      const kept = await findSameSettlement({ ...call, invocationId: operationId })
-      if (kept) {
-        logger.info('ap2.settle_repeated', { toolSlug, method, costCents: kept.amountCents })
-        return answer(operationId, kept.amountCents)
+      const kept = await findSettled({ operationId, toolId: toolRow.id, method, key: body.idempotencyKey })
+      if (kept !== null) {
+        logger.info('ap2.settle_repeated', { toolSlug, method, costCents: kept })
+        return answer(operationId, kept)
       }
     }
 
-    if (!call || toolRow.status !== 'active') {
+    if (!toolRow || toolRow.status !== 'active') {
       return errorResponse('Tool not found or not active.', 404, 'TOOL_NOT_FOUND')
     }
 
     const costCents = resolveCostCents(toolRow.pricingConfig, method)
-    // The ledger has no entry for 0 cents, so nothing would show that the credential is used.
+    // A credential is for a price, so a call without one doesn't use it up.
     if (costCents <= 0) {
       return errorResponse('This method has no price, so it takes no AP2 credential.', 409, 'AP2_NO_PRICE')
     }
@@ -169,17 +158,14 @@ export const POST = withCors(async function POST(request: NextRequest) {
       )
     }
 
-    // One credential settles one call, the one that verify admitted. Its entry in the unified ledger is written before the
+    // One credential settles one call, the one that verify admitted. That is recorded before the
     // answer, so a second request finds it. If it can't be written, nothing is settled. If the same call is settled by
     // another request at this moment, the answer is what that one settled.
     const operationId = verification.transactionId ?? randomUUID()
-    const kept = (await isAdmitted(operationId, toolRow.id, method)) && await recordSettlementOnce({
-      ...call,
-      invocationId: operationId,
-      amountCents: costCents,
-      settledAt: new Date().toISOString(), // required for a settled entry
-    })
-    if (!kept) {
+    const kept = (await isAdmitted(operationId, toolRow.id, method))
+      ? await settleOnce({ operationId, toolId: toolRow.id, method, key: body.idempotencyKey }, costCents)
+      : null
+    if (kept === null) {
       logger.info('ap2.settle_rejected', { toolSlug, method, code: 'AP2_CREDENTIAL_USED' })
       return errorResponse('This AP2 credential has been used, or was not verified for this call.', 409, 'AP2_CREDENTIAL_USED')
     }
@@ -188,10 +174,10 @@ export const POST = withCors(async function POST(request: NextRequest) {
       toolSlug,
       method,
       operationId: redactOpId(operationId),
-      costCents: kept.amountCents,
+      costCents: kept,
     })
 
-    return answer(operationId, kept.amountCents)
+    return answer(operationId, kept)
   } catch (error) {
     return internalErrorResponse(error)
   }

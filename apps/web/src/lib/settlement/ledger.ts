@@ -399,9 +399,6 @@ export function settlementEntryId(invocationId: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`
 }
 
-const settlementDescription = (input: RailSettlementRow) =>
-  input.description ?? `${input.rail}/${input.protocol} settlement for invocation ${input.invocationId}`
-
 /**
  * Insert a unified-ledger settlement row. Delegates field
  * validation to the canonical recordLedgerEntry helper from
@@ -409,14 +406,14 @@ const settlementDescription = (input: RailSettlementRow) =>
  * alongside the legacy double-entry columns required by the
  * existing ledger_entries NOT NULL constraints.
  *
- * Returns the inserted {@link LedgerEntry}. `onResult` is told whether this call
- * added it, by the insert itself: false if there was an entry already.
+ * Returns the inserted {@link LedgerEntry}.
  */
 export async function recordSettlementEntry(
   input: RailSettlementRow,
-  onResult?: (isNew: boolean) => void,
 ): Promise<LedgerEntry> {
-  const description = settlementDescription(input)
+  const description =
+    input.description ??
+    `${input.rail}/${input.protocol} settlement for invocation ${input.invocationId}`
   const legacyCurrencyCode =
     input.currencyCode ?? input.currency.slice(0, 3).toUpperCase()
 
@@ -440,7 +437,7 @@ export async function recordSettlementEntry(
       authorizationArtifact: input.authorizationArtifact,
     },
     async (entry) => {
-      const insert = db.insert(ledgerEntries).values({
+      await db.insert(ledgerEntries).values({
         id: entry.id,
         // Legacy double-entry columns — inert for settlement rows.
         accountId: input.accountId,
@@ -469,46 +466,8 @@ export async function recordSettlementEntry(
         authorizationArtifact: entry.authorizationArtifact,
         createdAt: new Date(entry.createdAt),
       }).onConflictDoNothing()
-      if (onResult) onResult((await insert.returning({ id: ledgerEntries.id })).length > 0)
-      else await insert
     },
   )
-}
-
-/** What was settled, as the ledger has it. */
-export type KeptSettlement = { amountCents: number }
-type KeyedSettlement = RailSettlementRow & { idempotencyKey?: string }
-
-/**
- * The entry of this same call, if a payment that may be used once has settled it: with the same `idempotencyKey`, rail, protocol,
- * account, description and metadata. The amount isn't compared, because the price can have changed since.
- */
-export async function findSameSettlement({ idempotencyKey, ...input }: Omit<KeyedSettlement, 'amountCents'>): Promise<KeptSettlement | null> {
-  if (!idempotencyKey) return null
-  const [kept] = await db.select({ amountCents: ledgerEntries.amountCents }).from(ledgerEntries)
-    .where(and(
-      eq(ledgerEntries.id, settlementEntryId(input.invocationId)),
-      eq(ledgerEntries.rail, input.rail),
-      eq(ledgerEntries.protocol, input.protocol),
-      eq(ledgerEntries.accountId, input.accountId),
-      eq(ledgerEntries.settlementStatus, 'settled'),
-      eq(ledgerEntries.description, settlementDescription(input as RailSettlementRow)),
-      sql`${ledgerEntries.metadata} = ${JSON.stringify({ ...input.metadata, idempotencyKey })}::text::jsonb`,
-    ))
-    .limit(1)
-  return kept ?? null
-}
-
-/**
- * {@link recordSettlementEntry} for a payment that may be used once. Gives what was settled to the one call whose entry is in the
- * ledger, and null if the payment has an entry already, also from a call that runs at the same time. A call that got no answer can
- * be sent again with its `idempotencyKey`: it gets what was settled then, see {@link findSameSettlement}.
- */
-export async function recordSettlementOnce({ idempotencyKey, ...input }: KeyedSettlement): Promise<KeptSettlement | null> {
-  let isFirst = false
-  const metadata = idempotencyKey ? { ...input.metadata, idempotencyKey } : input.metadata
-  await recordSettlementEntry({ ...input, metadata }, (isNew) => { isFirst = isNew })
-  return isFirst ? { amountCents: input.amountCents } : findSameSettlement({ ...input, idempotencyKey })
 }
 
 /**
