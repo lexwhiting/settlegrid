@@ -74,6 +74,7 @@ vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   inArray: vi.fn().mockImplementation((col: unknown, vals: unknown[]) => ({ inArray: [col, vals] })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
+  ...{ gte: vi.fn(), lte: vi.fn(), or: vi.fn() },
   sql: vi.fn(),
 }))
 

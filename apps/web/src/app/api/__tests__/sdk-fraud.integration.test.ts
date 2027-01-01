@@ -644,6 +644,20 @@ describe('a paid charge needs a key that passed a check', () => {
     expect(await send('meter')).toEqual([429, 'FRAUD_DETECTED'])
   })
 
+  eachRoute('/sdk/%s limits the charges if a fraud check since the key check has no result after 5 seconds, and not before', async (path) => {
+    await checkKey()
+    pass(1)
+    await pg.exec(`INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents) VALUES ('${TOOL}', '${BUYER}', '${KEY_ID}', 'search', 5);
+      UPDATE invocations SET metadata = jsonb_build_object('settlegrid', jsonb_build_object('id', id, 'fraudCheck', '{}'::jsonb))`)
+    pass(4)
+    expect(await send(path)).toEqual([200, false])
+    pass(1)
+    for (let i = 0; i < 50; i++) expect(await send(path)).toEqual([200, true])
+    expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
+    await checkKey()
+    expect(await send(path)).toEqual([200, false])
+  })
+
   it('a check that the scheduled job does later flags the call, and refuses nothing', async () => {
     await checkKey()
     await pg.exec(`UPDATE api_keys SET created_at = now() - interval '73 hours'`)
@@ -658,35 +672,44 @@ describe('a paid charge needs a key that passed a check', () => {
 
   describe('if one of two records that belong together cannot be stored', () => {
     /** The database refuses such a write, as if the connection were lost, until this is undone. */
-    const refuse = (table: string, which = 'true') => pg.exec(`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
-      CREATE TRIGGER refuse BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW WHEN (${which}) EXECUTE FUNCTION refuse()`)
+    const refuse = (table: string, which = 'true') => pg.exec(`CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
+      CREATE TRIGGER refuse_${randomUUID().slice(0, 8)} BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW WHEN (${which}) EXECUTE FUNCTION refuse()`)
     const undo = () => pg.exec('DROP FUNCTION IF EXISTS refuse CASCADE')
+    const REFUSAL = ['processed_webhook_events', `NEW.event_id LIKE 'key-checks-refused:%'`]
+    const RESULT = ['invocations', `NEW.cost_cents = 1100 AND NEW.metadata #> '{settlegrid,fraudCheck}' IS NULL`]
+    const NOTE = ['invocations', `NEW.cost_cents = 1100 AND NEW.metadata #> '{settlegrid,fraudCheck,until}' IS NOT NULL`]
     afterEach(undo)
     const rows = async (what: string) => (await pg.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${what}`)).rows[0].n
-    const records = async () => [await rows(`invocations WHERE metadata #> '{settlegrid,fraudCheck}' IS NOT NULL`), await rows(`invocations WHERE metadata #> '{settlegrid,refusedUntil}' IS NOT NULL OR is_flagged`), await rows(`processed_webhook_events WHERE event_id = 'key-checks-refused:${BUYER}'`)]
+    const records = async () => [await rows(`invocations WHERE metadata #> '{settlegrid,fraudCheck}' IS NOT NULL`), await rows(`invocations WHERE cost_cents = 1100 AND (metadata #> '{settlegrid,refusedUntil}' IS NOT NULL OR is_flagged)`), await rows(`processed_webhook_events WHERE event_id = 'key-checks-refused:${BUYER}'`)]
 
     it.each([
-      ['the refusal', 'processed_webhook_events', `NEW.event_id LIKE 'key-checks-refused:%'`, 0],
-      ['the result of the fraud check', 'invocations', `NEW.metadata #> '{settlegrid,fraudCheck}' IS NULL`, 0],
-      ['the result, nor a note about the refusal', 'invocations', `NEW.metadata #> '{settlegrid,fraudCheck}' IS NULL OR NEW.metadata #> '{settlegrid,fraudCheck,until}' IS NOT NULL`, 400],
-    ])('%s: neither is, the check stays open, and the scheduled job stores both, as of then', async (_what, table, which, earlier) => {
+      ['the refusal', [REFUSAL], 0],
+      ['the result of the fraud check', [RESULT], 0],
+      ['the result, nor a note about the refusal', [RESULT, NOTE], 400],
+      ['any of them', [REFUSAL, RESULT, NOTE], 400],
+    ] as const)('%s: the check stays open, 50 charges are taken, and the scheduled job stores both, as of then', async (_what, failing, earlier) => {
       await checkKey()
       pass(1)
       // With a note of the refusal, the job needs no earlier calls for it. Without one, it has to find that the call is suspicious.
       await pg.exec(`INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, metadata)
         SELECT id, '${TOOL}', '${BUYER}', '${KEY_ID}', 'search', 1100, jsonb_build_object('settlegrid', jsonb_build_object('id', id)) FROM (SELECT gen_random_uuid() AS id FROM generate_series(1, ${earlier})) AS made`)
       await wholeMinute(1100)
-      await refuse(table, which)
+      for (const [table, which] of failing) await refuse(table, which)
       expect(await send('meter', { costCents: 1100, idempotencyKey: 'the-call-that-is-refused' })).toEqual([200, true])
       await vi.waitFor(() => expect(vi.mocked(logger.error).mock.calls.some(([, what]) => (what as { what?: string })?.what === 'sdk.close_fraud_check')).toBe(true))
-      expect(await records()).toEqual([1, 0, 0])
+      const isRefusalStored = !(failing as readonly string[][]).includes(REFUSAL)
+      expect(await records()).toEqual([1, 0, isRefusalStored ? 1 : 0])
+      // Before the job has done anything. If nothing at all could be stored, that is noticed after 5 seconds.
+      if (failing.length === 3) pass(5)
+      for (let i = 0; i < 25; i++) for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([200, true])
+      const limited = async () => { for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([429, 'FRAUD_DETECTED']) }
+      await limited()
+      expect(await books()).toMatchObject({ buyer: 10000 - 1100 - 50 * 5, developer: 1100 + 50 * 5 })
       await undo()
       pass(150)
       await detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
       expect(await records()).toEqual([0, 1, 1])
-      // No key check has been passed since the call
-      for (let i = 0; i < 50; i++) expect(await send('meter-with-metadata')).toEqual([200, true])
-      for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
+      await limited() // no key check has been passed since the call
       await expectKeyChecks([61, 200])
       expect(await send('meter')).toEqual([200, false])
     })

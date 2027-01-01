@@ -19,8 +19,9 @@ const [BATCH, WORK_MS, STEP_MS] = [100, 60_000, 2_000]
 type Call = Record<'id' | 'consumerId' | 'toolId' | 'developerId', string> & { costCents: number }
 
 /** Stores the result of a call's check, and warns the buyer if the score is above 80. With `until`, key checks are refused until then.
- * That is stored in the same transaction. If it can't be, the check stays open, with a note of `until` if that can be stored: a
- * later check can score the call lower, since it doesn't know everything that this one does. */
+ * That is stored in the same transaction. If it can't be, the check stays open, and the refusal and a note of `until` are stored each
+ * on its own, if they can be: a later check can score the call lower, since it doesn't know everything that this one does, and
+ * charges are limited from now on by either of them (see admitCharge), not only when that check is done. */
 export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, until?: number): Promise<void> {
   if (riskScore > 80) {
     logger.warn('fraud.flagged', { ...call, riskScore, reasons })
@@ -36,7 +37,7 @@ export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons 
       await storeRefusal(tx, call.consumerId, until)
     })
   } catch (err) {
-    await change(db, sql`jsonb_set(${invocations.metadata}, '{settlegrid,fraudCheck,until}', ${String(until)}::jsonb)`)
+    await Promise.allSettled([storeRefusal(db, call.consumerId, until), change(db, sql`jsonb_set(${invocations.metadata}, '{settlegrid,fraudCheck,until}', ${String(until)}::jsonb)`)])
     throw err
   }
 }

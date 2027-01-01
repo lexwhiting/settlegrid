@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
+import { and, eq, gte, inArray, lte, or, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
 import { errorResponse } from './api'
 import { db } from './db'
 import { consumers, invocations, processedWebhookEvents } from './db/schema'
@@ -16,6 +16,8 @@ export const REFUSED_MS = MINUTE
 /** Until when the buyer's key checks are refused for a call with this score, if they are. */
 export const refusedUntil = (riskScore: number, decidedAt: number) => (riskScore > 95 ? decidedAt + REFUSED_MS : undefined)
 const CHARGES_AFTER_REFUSAL = 50
+/** A fraud check has its result well before this. If it has none by then, the server stopped or the result can't be stored. */
+const RESULT_MS = 5_000
 
 /** The platform's own notes about a paid SDK call, in its metadata. They count only with the id of that call: a caller can
  * send any metadata, also before these notes existed, but not that id, since the server makes it when it stores the call. */
@@ -41,7 +43,7 @@ export async function admitCharge(tx: Tx, consumerId: string, keyId: string, las
   const checkedAt = timeOf(passedId(keyId)) ?? lastUsedAt?.getTime() ?? 0
   if (now - checkedAt > HOUR) return { refused: 'KEY_CHECK_REQUIRED' }
   const isRefusedSince = (timeOf(refusedId(consumerId)) ?? 0) >= checkedAt + REFUSED_MS
-  if (!isRefusedSince) return { checkAgain: now - checkedAt > HOUR / 2 }
+  if (!isRefusedSince && !(await hasUnsettledCheck(tx, consumerId, checkedAt, now))) return { checkAgain: now - checkedAt > HOUR / 2 }
   // Locked until the charge is stored, so that charges at several tools are counted one after another.
   await tx.select({ id: consumers.id }).from(consumers).where(eq(consumers.id, consumerId)).for('no key update')
   const isCounted = and(eq(invocations.consumerId, consumerId), sql`${invocations.createdAt} > now() - interval '62 minutes'`, isOwn(invocations),
@@ -49,6 +51,19 @@ export async function admitCharge(tx: Tx, consumerId: string, keyId: string, las
   const [{ taken }] = await tx.select({ taken: sql<number>`count(*)::int` }).from(invocations).where(isCounted)
   if (taken >= CHARGES_AFTER_REFUSAL) return { refused: 'FRAUD_DETECTED' }
   return { notes: { afterRefusal: now }, checkAgain: true }
+}
+
+/** Whether the refusal may be missing: a call of the buyer since the key's check has a note that it was refused, which closeFraudCheck
+ * leaves if it can't store the refusal, or its fraud check should have had a result by now. Nobody knows that one, so it counts as a refusal. */
+async function hasUnsettledCheck(tx: Tx, consumerId: string, checkedAt: number, now: number): Promise<boolean> {
+  const { metadata, createdAt } = invocations
+  const isOverdue = and(gte(createdAt, new Date(checkedAt)), lte(createdAt, new Date(now - RESULT_MS)))
+  const isRefused = sql`(${metadata} #>> '{settlegrid,fraudCheck,until}')::float8 >= ${checkedAt + REFUSED_MS}::float8`
+  const found = await tx.select({ id: invocations.id }).from(invocations)
+    // The request of a call that was refused since the key's check may have begun a little before it.
+    .where(and(eq(invocations.consumerId, consumerId), gte(createdAt, new Date(checkedAt - 2 * MINUTE)), isOwn(invocations),
+      sql`${metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`, or(isRefused, isOverdue))).limit(1)
+  return found.length > 0
 }
 
 /** What the caller is told if a charge is not taken. The SDK doesn't send the charge again for either. */

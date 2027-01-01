@@ -353,8 +353,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
       finishAfterReply('sdk.close_fraud_check', closing)
       if (until) {
         logger.warn('fraud.key_checks_refused', { ...call, ip, riskScore: fraudResult.riskScore, reasons: fraudResult.reasons })
-        // The caller checks its key next. By then the refusal is in Redis or stored with the call.
-        await Promise.any([refuseKeyChecks(consumerId, until), closing])
+        // The caller checks its key next, and charges other calls: the first is refused by Redis, the others are limited by what is stored.
+        await Promise.allSettled([refuseKeyChecks(consumerId, until), closing])
       }
       return !!until
     }
