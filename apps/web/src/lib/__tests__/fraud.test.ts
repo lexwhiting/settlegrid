@@ -250,6 +250,40 @@ describe('Fraud Detection', () => {
     })
   })
 
+  // ── Signals 1 and 4 with a plan ────────────────────────────────────────────
+  describe('call thresholds of a plan', () => {
+    /** The signals and the score if the minute and the hour have these counts. */
+    const score = async (plan: { tier: string; isFoundingMember?: boolean } | undefined, ...counts: number[]) => {
+      pipelineMock.exec.mockReset().mockResolvedValue([1, true])
+      for (const count of counts) pipelineMock.exec.mockResolvedValueOnce([count, true])
+      const { signals, riskScore } = await detectFraud({ consumerId: 'con-1', toolId: 'tool-1', costCents: 5, ip: '1.2.3.4', plan })
+      return [signals, riskScore]
+    }
+    const both = [FraudSignal.RATE_SPIKE, FraudSignal.HOURLY_VELOCITY]
+
+    it.each([
+      ['no plan', undefined, 50, 500],
+      ['free', { tier: 'free' }, 400, 24_400],
+      ['builder', { tier: 'builder' }, 8000, 488_000],
+      ['scale', { tier: 'scale' }, 32_000, 1_952_000],
+      ['enterprise', { tier: 'enterprise' }, 100_000, 6_100_000],
+      ['a founding member', { tier: 'free', isFoundingMember: true }, 32_000, 1_952_000],
+      ['an unknown plan', { tier: 'other' }, 400, 24_400],
+    ])('%s: nothing at the thresholds, both signals above them', async (_name, plan, minute, hour) => {
+      expect(await score(plan, minute, hour)).toEqual([[], 15])
+      expect(await score(plan, minute * 0.6, hour)).toEqual([[], 0])
+      expect(await score(plan, minute + 1, hour + 1)).toEqual([both, 85])
+    })
+
+    it('counts the calls of an address for the proxy only', async () => {
+      const addresses = () => pipelineMock.incr.mock.calls.filter(([key]) => String(key).includes('ip-rate')).length
+      await score({ tier: 'free' })
+      expect(addresses()).toBe(0)
+      await score(undefined)
+      expect(addresses()).toBe(1)
+    })
+  })
+
   // ── Signal 6: Spending Velocity ────────────────────────────────────────────
   describe('Signal 6: Spending Velocity', () => {
     it('flags when accumulated spend exceeds $50/hour', async () => {
