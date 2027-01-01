@@ -5,9 +5,12 @@
  * tools' servers are stand-ins.
  */
 import { randomUUID } from 'node:crypto'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
+import { is } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/pglite'
+import { getTableConfig, PgTable } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
 import Stripe from 'stripe'
 
@@ -46,6 +49,7 @@ vi.mock('@/lib/rate-limit', () => {
   return { getClientIp: () => '192.0.2.1', sdkLimiter: {}, apiLimiter: {}, createRateLimiter: () => ({}), checkRateLimit: ok, checkTieredRateLimit: ok }
 })
 vi.mock('@/lib/email', () => ({ sendEmail: H.sendEmail, creditPurchaseConfirmationEmail: () => ({}), autoRefillConfirmationEmail: () => ({}), paymentFailedEmail: () => ({}) }))
+vi.mock('@/lib/cron-auth', () => ({ verifyCronAuth: () => 'ok' }))
 vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: async () => {} }))
 vi.mock('@/lib/middleware/auth', () => ({ requireConsumer: async () => H.signedIn }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
@@ -81,6 +85,8 @@ import { POST as academic } from '@/app/api/consumer/academic/route'
 import { POST as referral } from '@/app/api/consumer/referral/apply/route'
 import { POST as buyPack } from '@/app/api/consumer/credit-packs/route'
 import { POST as stripeWebhook } from '@/app/api/billing/webhook/route'
+import { GET as retention } from '@/app/api/cron/data-retention/route'
+import * as schema from '@/lib/db/schema'
 
 const id = (group: number, n: number) => `${group}0000000-0000-4000-8000-00000000000${n}`
 const [DEV, OTHER_DEV, TOOL, OTHER_TOOL, BUYER, INVITER, KEY_ID, PURCHASE] = [id(1, 1), id(1, 2), id(2, 1), id(2, 2), id(3, 1), id(3, 2), id(4, 1), id(5, 1)]
@@ -92,6 +98,9 @@ beforeAll(async () => {
   vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fake')
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://settlegrid.ai')
   H.db = drizzle(pg)
+  // The tables that only the clean-up job reads, from the schema
+  const others = Object.values(schema).filter((t) => is(t, PgTable)).map((t) => getTableConfig(t)).filter(({ name }) => /^(webhook_(endpoints|deliveries)|audit_logs|tool_health_checks|conversion_events|compliance_exports)$/.test(name))
+  await pg.exec(others.map(({ name, columns }) => `CREATE TABLE ${name} (${columns.map((c) => `"${c.name}" ${c.getSQLType()}`)});`).join(''))
   const row = `id uuid PRIMARY KEY DEFAULT gen_random_uuid(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz`
   await pg.exec(`
     CREATE TABLE developers (${row}, slug text, email text, name text, stripe_connect_id text,
@@ -407,4 +416,53 @@ describe('credit packs', () => {
     await earlierVersion(kind, 'evt_1')
     expect([(await send('evt_1', COMPLETED, checkout)).status, await total()]).toEqual([200, 3000])
   })
+
+  it.each(kinds)('%s: an attempt that fails while another one adds the credit leaves the record of the event', async (kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    await recordedEarlier('evt_old', COMPLETED, '1 hour')
+    H.events.set('evt_old', { id: 'evt_old', type: COMPLETED, data: { object: { id: 'cs_other' } } })
+    H.beforeEvents = async () => { H.beforeEvents = async () => {}; throw new Error('Stripe is down') }
+    // The other attempt comes right before the record would be deleted on its own. In a transaction of ours, it has to wait for that.
+    const db = H.db as ReturnType<typeof drizzle>
+    const remove = db.delete.bind(db)
+    const other = vi.fn(() => send('evt_1', COMPLETED, checkout))
+    const alone = vi.spyOn(db, 'delete').mockImplementation((table) => ({ where: async (which: never) => { await other(); await remove(table).where(which) } }) as never)
+    const failed = await send('evt_1', COMPLETED, checkout)
+    alone.mockRestore()
+    if (other.mock.calls.length === 0) await other()
+    expect([failed.status, await total(), await rows('evt_1')]).toEqual([500, 3000, 1])
+    await earlierVersion(kind, 'evt_1')
+    expect(await total()).toBe(3000)
+  })
+
+  it.each(kinds.flatMap(([kind, buy, total]) => ['checkout.session.expired', 'customer.created'].map((type) => [kind, type, buy, total] as const)))('%s: if an earlier version came back and handled an event (%s), the release after it waits again', async (kind, type, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    const answers = async () => [(await send('evt_paid', PAID_LATER, checkout)).status, (await send('evt_1', COMPLETED, checkout)).status]
+    await recordedEarlier('evt_earlier', type, '1 minute') // the first release was 6 minutes ago
+    expect([await answers(), await total()]).toEqual([[503, 503], 1000])
+    H.events.set('evt_2', { id: 'evt_2', type: COMPLETED, data: { object: checkout } })
+    await earlierVersion(kind, 'evt_2') // still at work
+    await pg.exec("UPDATE processed_webhook_events SET processed_at = processed_at - interval '6 minutes'")
+    expect(await answers()).toEqual([503, 503]) // since it handled another one
+    await pg.exec("UPDATE processed_webhook_events SET processed_at = processed_at - interval '6 minutes'")
+    expect([await answers(), await total()]).toEqual([[200, 200], 3000])
+  })
+
+  it.each(kinds)('%s: no clean-up removes what keeps a checkout from being credited again', async (_kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    await send('evt_1', COMPLETED, checkout)
+    await recordedEarlier('evt_old', COMPLETED, '2 years')
+    await pg.exec("UPDATE processed_webhook_events SET processed_at = now() - interval '2 years'")
+    expect((await retention(new NextRequest('https://settlegrid.ai/'))).status).toBe(200)
+    expect([await rows('credited:cs_1'), await rows('evt_1'), await rows('evt_old')]).toEqual([1, 1, 1])
+    for (const event of ['evt_1', 'evt_2']) await send(event, COMPLETED, checkout)
+    expect(await total()).toBe(3000)
+  })
+})
+
+it('only the two Stripe webhooks delete records of events, each after a failure of its own', () => {
+  const removes = /\.delete\(\s*(\w+\.)?processedWebhookEvents\b|(DELETE\s+FROM|TRUNCATE)[^;`]*processed_webhook_events/i
+  const files = ['src', 'drizzle', 'scripts'].flatMap((dir) => readdirSync(dir, { recursive: true, encoding: 'utf8' }).map((name) => `${dir}/${name}`))
+  const found = files.filter((file) => /\.(ts|tsx|mts|js|mjs|sql)$/.test(file) && !/__tests__|\.test\./.test(file) && statSync(file).isFile() && removes.test(readFileSync(file, 'utf8')))
+  expect(found.sort()).toEqual(['src/app/api/billing/webhook/connect/route.ts', 'src/app/api/billing/webhook/route.ts'])
 })

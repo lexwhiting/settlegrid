@@ -68,26 +68,38 @@ type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
 /** Marks the records of this version about checkouts, in `processed_webhook_events`. */
 const CHECKOUT_RECORD = 'stripe-checkout'
+/** Marks its records of all other events. Earlier versions have 'stripe' for every event: see `isHandoverDone`. */
+const OTHER_RECORD = 'stripe-billing'
 
 /**
  * Stripe can report one checkout in more than one event, each with its own id. The checkout is
  * recorded in the transaction that adds its credit, so it is credited once. A second event for
  * it waits for that transaction. False: it already has its credit.
+ *
+ * Both records stay for good: nothing else may remove rows with this source (see the test about clean-ups).
  */
-async function isFirstCredit(tx: Transaction, sessionId: string, eventType: string): Promise<boolean> {
+async function isFirstCredit(tx: Transaction, sessionId: string, event: Stripe.Event): Promise<boolean> {
+  const record = { source: CHECKOUT_RECORD, eventType: event.type }
   const added = await tx
     .insert(processedWebhookEvents)
-    .values({ eventId: `credited:${sessionId}`, source: CHECKOUT_RECORD, eventType })
+    .values({ eventId: `credited:${sessionId}`, ...record })
     .onConflictDoNothing({ target: processedWebhookEvents.eventId })
     .returning({ eventId: processedWebhookEvents.eventId })
-  if (added.length === 0) logger.info('stripe.webhook.checkout_already_credited', { sessionId, eventType })
+  // Another attempt with this event may have failed and taken its record back.
+  if (added.length > 0) await tx.insert(processedWebhookEvents).values({ eventId: event.id, ...record }).onConflictDoNothing()
+  else logger.info('stripe.webhook.checkout_already_credited', { sessionId, eventType: event.type })
   return added.length > 0
 }
 
-/** An event's record is taken back after a failure only while its checkout has no credit: an earlier version, if it came back, would add the credit again. */
-const hasNoCredit = (sessionId: string): Promise<boolean> => db
-  .select({ id: processedWebhookEvents.eventId }).from(processedWebhookEvents).where(eq(processedWebhookEvents.eventId, `credited:${sessionId}`)).limit(1)
-  .then((found) => found.length === 0, () => false)
+/**
+ * After a failure: takes the event's record back, unless the checkout has its credit. An earlier version, if it came back, would add
+ * that again. It holds the checkout's own record meanwhile, so an attempt that adds the credit is done before this, or starts after it.
+ */
+const takeBack = (event: Stripe.Event, sessionId: string): Promise<void> =>
+  db.transaction(async (tx) => {
+    if (!(await isFirstCredit(tx, sessionId, event))) return
+    for (const id of [event.id, `credited:${sessionId}`]) await tx.delete(processedWebhookEvents).where(eq(processedWebhookEvents.eventId, id))
+  }).catch((err) => logger.error('stripe.webhook.dedup_delete_failed', { eventId: event.id, eventType: event.type }, err as Error))
 
 const MAX_EARLIER = 100
 /**
@@ -185,14 +197,14 @@ export async function POST(request: NextRequest) {
       // For bought credit the record of the event proves nothing: a request can be stopped before it adds
       // the credit. The checkout's own record does, so such an event is always handled.
       const isForCredit = event.type.startsWith('checkout.session.') && (event.data.object as Stripe.Checkout.Session).mode !== 'subscription'
-      if (!(await isHandoverDone()) && isForCredit) {
+      if (!(await isHandoverDone(isForCredit)) && isForCredit) {
         logger.info('stripe.webhook.credit_waits_for_release', { eventId: event.id })
         return errorResponse('A new version has just started. Send this event again later.', 503, 'RELEASE_IN_PROGRESS')
       }
 
       const insertedRows = await db
         .insert(processedWebhookEvents)
-        .values({ eventId: event.id, source: event.type.startsWith('checkout.session.') ? CHECKOUT_RECORD : 'stripe', eventType: event.type })
+        .values({ eventId: event.id, source: event.type.startsWith('checkout.session.') ? CHECKOUT_RECORD : OTHER_RECORD, eventType: event.type })
         .onConflictDoNothing({ target: processedWebhookEvents.eventId })
         .returning({ eventId: processedWebhookEvents.eventId })
 
@@ -336,7 +348,7 @@ export async function POST(request: NextRequest) {
             try {
               const mayBeCredited = await mayBeCreditedEarlier(stripe, session)
               await db.transaction(async (tx) => {
-                if (!(await isFirstCredit(tx, session.id, event.type))) return
+                if (!(await isFirstCredit(tx, session.id, event))) return
                 if (mayBeCredited) return setAside(tx, session.id, event.type, { packId, consumerId: cpConsumerId })
                 await tx
                   .update(consumers)
@@ -353,16 +365,7 @@ export async function POST(request: NextRequest) {
                 })
               })
             } catch (handlerErr) {
-              if (isNewEvent && (await hasNoCredit(session.id))) await db
-                .delete(processedWebhookEvents)
-                .where(eq(processedWebhookEvents.eventId, event.id))
-                .catch((delErr) => {
-                  logger.error(
-                    'stripe.webhook.dedup_delete_failed',
-                    { eventId: event.id, eventType: event.type },
-                    delErr as Error,
-                  )
-                })
+              if (isNewEvent) await takeBack(event, session.id)
               throw handlerErr
             }
           } else {
@@ -409,7 +412,7 @@ export async function POST(request: NextRequest) {
         try {
           const mayBeCredited = await mayBeCreditedEarlier(stripe, session)
           await db.transaction(async (tx) => {
-            if (!(await isFirstCredit(tx, session.id, event.type))) return
+            if (!(await isFirstCredit(tx, session.id, event))) return
             // Update purchase status to completed. An earlier version wrote this, with the payment, in
             // the transaction that added the credit. So if the purchase has this payment, the credit is
             // there, and if it is not completed, no credit was ever added. If it has another payment,
@@ -478,16 +481,7 @@ export async function POST(request: NextRequest) {
             })
           })
         } catch (handlerErr) {
-          if (isNewEvent && (await hasNoCredit(session.id))) await db
-            .delete(processedWebhookEvents)
-            .where(eq(processedWebhookEvents.eventId, event.id))
-            .catch((delErr) => {
-              logger.error(
-                'stripe.webhook.dedup_delete_failed',
-                { eventId: event.id, eventType: event.type },
-                delErr as Error,
-              )
-            })
+          if (isNewEvent) await takeBack(event, session.id)
           throw handlerErr
         }
 
