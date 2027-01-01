@@ -80,6 +80,30 @@ export async function changePlanIfStaying(developerId: string, change: (tx: Tran
   })
 }
 
+/** Thrown instead of starting a plan. */
+export class AccountClosing extends Error {}
+
+/** Runs one Stripe call for a new plan in the same way. A deletion waits for it, so it gets one attempt of at most 8 seconds. */
+export async function callIfStaying<T>(developerId: string, call: (options: Stripe.RequestOptions) => Promise<T>): Promise<T> {
+  const answers: T[] = []
+  const isCalled = await changePlanIfStaying(developerId, async () => answers.push(await call({ timeout: CALL_MS, maxNetworkRetries: 0 })))
+  if (!isCalled) throw new AccountClosing()
+  return answers[0]
+}
+
+/**
+ * Whether the event is a completed plan checkout of an account that is deleted, or being deleted. Then it is handled again
+ * each time it comes: the server can stop after it noted the event and before it cancelled the subscription, and Stripe
+ * sends an event again that got no answer.
+ */
+export async function isCheckoutOfLeaving(event: Stripe.Event): Promise<boolean> {
+  const session = event.type === 'checkout.session.completed' ? event.data.object : undefined
+  const developerId = session?.mode === 'subscription' && session.metadata?.developerId
+  if (!developerId) return false
+  const [developer] = await db.select({ isLeaving: isLeaving(developerId) }).from(developers).where(isRow(developerId))
+  return developer?.isLeaving === true
+}
+
 /**
  * The account routes have 60 seconds for the whole deletion. Ending the subscriptions gets this much of it, and a plan
  * change before it and the last look before the wipe as much as one call each. The rest is for removing the login and

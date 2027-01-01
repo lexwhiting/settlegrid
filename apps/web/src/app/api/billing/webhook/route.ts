@@ -14,7 +14,7 @@ import {
   sendEmail,
 } from '@/lib/email'
 import { getStripeClient } from '@/lib/rails'
-import { addSubscription, cancelSubscriptions, developerIsStaying } from '@/lib/account-subscriptions'
+import { addSubscription, cancelSubscriptions, developerIsStaying, isCheckoutOfLeaving } from '@/lib/account-subscriptions'
 
 /** Valid paid plan tiers that map from Stripe subscription metadata.
  * 'starter' and 'growth' are legacy tiers — mapped to 'builder' internally. */
@@ -118,7 +118,7 @@ export async function POST(request: NextRequest) {
         .onConflictDoNothing({ target: processedWebhookEvents.eventId })
         .returning({ eventId: processedWebhookEvents.eventId })
 
-      if (insertedRows.length === 0) {
+      if (insertedRows.length === 0 && !(await isCheckoutOfLeaving(event))) {
         logger.info('stripe.webhook.duplicate_event_skipped', {
           eventId: event.id,
           eventType: event.type,
