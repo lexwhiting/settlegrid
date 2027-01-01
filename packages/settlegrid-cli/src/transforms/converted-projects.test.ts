@@ -231,8 +231,7 @@ export default server
   const bill = (source: string, script: string, project: Partial<Project> = {}) => convertAndRun({ type: 'mcp-server', file: 'server.ts', source, ...project }, script)
   const APP = "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'; import { z } from 'zod'\nexport const app = new McpServer({ name: 'x', version: '1.0.0' })\nexport default app\n"
   const calls = `
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'; import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import server from './server.js'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'; import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'; import server from './server.js'
 const [near, far] = InMemoryTransport.createLinkedPair()
 const client = new Client({ name: 'test', version: '1.0.0' }); await Promise.all([server.connect(far), client.connect(near)])
 console.log((await client.listTools()).tools.map((tool) => tool.name).join())
@@ -264,8 +263,7 @@ process.exit()
     ['the key of each call, if one runs another with a key of its own', () => ({ source: forward(keyOfItsOwn), others: { 'tools.ts': TOOLS } }), {}, ['metered echo 1 to buyer-good-2 good-2', 'metered call-tool 1']],
   ])('Server over HTTP: charges %s', async (_what, files, meta, charges) => {
     const output = await bill('', `
-import { createServer } from 'node:http'; import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import server from './server.js'
+import { createServer } from 'node:http'; import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'; import server from './server.js'
 const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true }); await server.connect(transport)
 const http = createServer((req, res) => transport.handleRequest(req, res)).listen(0, '127.0.0.1', async () => {
   const response = await fetch('http://127.0.0.1:' + http.address().port, {
@@ -301,6 +299,8 @@ app.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => ru
     ['a call with the same key in a list', "{ ...extra, _meta: { 'settlegrid-api-key': ['good'] } }", once],
     ['a call with a key that is an object', "{ ...extra, _meta: { 'settlegrid-api-key': {} } }", ['refused', ...once.slice(2)]],
     ['a call with a key of its own after an empty one', "{ ...extra, _meta: { 'settlegrid-api-key': '', 'x-api-key': 'good-2' } }", ['metered echo 1 to buyer-good-2 good-2', ...once]],
+    ['a call with a wrong key after an empty list', "{ ...extra, _meta: { 'settlegrid-api-key': [], 'x-api-key': 'wrong' } }", ['refused', ...once.slice(2)]],
+    ['a call with a key of its own after an empty list', "{ ...extra, _meta: { 'settlegrid-api-key': [], 'x-api-key': 'good-2' } }", ['metered echo 1 to buyer-good-2 good-2', ...once]],
     ['a call with a key of its own', keyOfItsOwn, ['metered echo 1 to buyer-good-2 good-2', ...once]],
     ['another HTTP request without a key', '{ requestInfo: { headers: {} } }', ['refused', ...once.slice(2)]],
   ])('bills each caller once when a handler passes %s to a tool in another file', async (_what, extra, expected) => {
