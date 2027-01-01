@@ -19,8 +19,9 @@ const H = vi.hoisted(() => ({
   tool: 'ok' as 'ok' | 'timeout' | 'unreachable' | number,
   signedIn: { id: '', email: '', verifiedEmail: '', emailAutoConfirmSuspected: false },
   openCheckout: vi.fn(async (_checkout: Record<string, unknown>) => ({ id: 'cs_1', url: 'https://checkout.example' })),
-  /** The events that Stripe has, or whether it can't list them. */
+  /** The events that Stripe has, those it was asked about, and whether it is down. */
   events: new Map<string, { id: string; type: string; data: { object: { id: string } } }>(),
+  askedAbout: [] as string[],
   isStripeDown: false,
   /** The checkouts that Stripe says are paid now. */
   paid: new Set<string>(),
@@ -74,9 +75,10 @@ vi.mock('stripe', async (original) => {
           if (H.isStripeDown) throw new Error('Stripe is down')
           return { id, payment_status: H.paid.has(id) ? 'paid' : 'unpaid' }
         } })
-        Object.assign(this.events, { list: async function* ({ type }: Stripe.EventListParams) {
+        Object.assign(this.events, { retrieve: async (id: string) => {
+          H.askedAbout.push(id)
           if (H.isStripeDown) throw new Error('Stripe is down')
-          yield* [...H.events.values()].filter((event) => event.type === type)
+          return H.events.get(id) ?? Promise.reject(Object.assign(new Error(), { code: 'resource_missing' }))
         } })
       }
     },
@@ -146,6 +148,7 @@ async function setup() {
   H.store.clear()
   H.called = []
   H.events.clear()
+  H.askedAbout = []
   H.paid.clear()
   H.isStripeDown = false
   H.tool = 'ok'
@@ -394,12 +397,40 @@ describe('credit packs', () => {
 
   it.each(kinds)('%s: waits while Stripe cannot say whether an earlier version credited it', async (_kind, buy, total) => {
     const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    H.events.set('evt_other', { id: 'evt_other', type: COMPLETED, data: { object: { id: 'cs_other' } } })
+    await recordedEarlier('evt_other', COMPLETED, '1 hour')
     H.isStripeDown = true
     expect((await send('evt_1', COMPLETED, checkout)).status).toBe(500)
     expect(await total()).toBe(1000)
     H.isStripeDown = false
     for (const event of ['evt_1', 'evt_1', 'evt_2']) expect((await send(event, COMPLETED, checkout)).status).toBe(200)
     expect(await total()).toBe(3000)
+  })
+
+  it.each(kinds)('%s: is credited once if the request stopped after it recorded the event', async (_kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    await pg.exec(`INSERT INTO processed_webhook_events (event_id, source, event_type) VALUES ('evt_1', 'stripe-checkout', '${COMPLETED}')`)
+    await Promise.all([1, 2, 3].map(() => send('evt_1', COMPLETED, checkout)))
+    expect(await total()).toBe(3000)
+  })
+
+  const rows = (like: string) => one(`SELECT count(*)::int v FROM processed_webhook_events WHERE event_id LIKE '${like}'`)
+  it.each([['Stripe has its event', 'cs_1', 1], ['Stripe no longer has the event', undefined, 1], ['there are too many events to ask about', 'cs_other', 101]])('a pack that an earlier version may have credited waits for a person: %s', async (_case, about, count) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_status: 'paid', metadata: (await open('pack_20')).metadata }
+    for (let i = 0; i < count; i++) {
+      await recordedEarlier(`evt_old_${i}`, COMPLETED, '1 hour')
+      if (about) H.events.set(`evt_old_${i}`, { id: `evt_old_${i}`, type: COMPLETED, data: { object: { id: about } } })
+    }
+    for (const event of ['evt_1', 'evt_1', 'evt_2']) expect((await send(event, COMPLETED, checkout)).status).toBe(200)
+    expect([await credit(), await rows('review:cs_1'), await rows('credited:%')]).toEqual([1000, 1, 0])
+    // A checkout that was opened after those events has its credit at once, and Stripe is not asked.
+    H.askedAbout = []
+    await send('evt_new', COMPLETED, { ...checkout, id: 'cs_2', created: Math.floor(Date.now() / 1000) })
+    expect([await credit(), H.askedAbout]).toEqual([3000, []])
+
+    await pg.exec("DELETE FROM processed_webhook_events WHERE event_id LIKE 'evt_old%'")
+    for (const event of ['evt_1', 'evt_2']) await send(event, COMPLETED, checkout)
+    expect(await credit()).toBe(5000)
   })
 
   it.each(kinds)('%s: the payment can arrive before the completed checkout, also when the database fails then', async (_kind, buy, total) => {

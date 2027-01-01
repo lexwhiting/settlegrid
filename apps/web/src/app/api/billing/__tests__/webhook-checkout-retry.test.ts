@@ -121,7 +121,7 @@ vi.mock('@/lib/logger', () => ({
 vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
-  isNull: vi.fn(), ne: vi.fn(), or: vi.fn(), inArray: vi.fn(),
+  gte: vi.fn(), isNull: vi.fn(), ne: vi.fn(), or: vi.fn(),
   sql: Object.assign(
     vi.fn().mockImplementation((strings: TemplateStringsArray, ...values: unknown[]) => ({
       sql: strings,
@@ -235,7 +235,6 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
     mockGetStripeWebhookSecret.mockReturnValue('whsec_test_secret')
     mockGetStripeClient.mockReturnValue({
       webhooks: { constructEvent: mockConstructEvent },
-      events: { list: async function* () {} }, // no earlier event
     })
   })
 
@@ -265,6 +264,7 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
       mockEvent(creditPurchaseEvent('evt_cpur_ok'))
       mockDb.returning.mockResolvedValueOnce([{ eventId: 'evt_cpur_ok' }]) // not duplicate
       // existingBalance SELECT (inside the tx) → a row exists → increment path.
+      mockDb.limit.mockResolvedValueOnce([]) // no earlier event
       mockDb.limit.mockResolvedValueOnce([{ id: 'ctb-1' }])
 
       const res = await webhookPOST(makeRequest('{}'))

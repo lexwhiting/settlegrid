@@ -112,7 +112,6 @@ vi.mock('stripe', () => {
       checkout: { sessions: mockStripeCheckoutSessions },
       customers: mockStripeCustomers,
       webhooks: mockStripeWebhooks,
-      events: { list: async function* () {} }, // no earlier event
     })),
   }
 })
@@ -135,7 +134,7 @@ vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
   desc: vi.fn().mockImplementation((col: unknown) => ({ desc: col })),
-  isNull: vi.fn(), ne: vi.fn(), or: vi.fn(), inArray: vi.fn(),
+  gte: vi.fn(), isNull: vi.fn(), ne: vi.fn(), or: vi.fn(),
   sql: Object.assign(
     vi.fn().mockImplementation((strings: TemplateStringsArray, ...values: unknown[]) => ({
       sql: strings,
@@ -300,6 +299,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
       },
     })
 
+    mockDb.limit.mockResolvedValueOnce([]) // no earlier event
     mockDb.limit.mockResolvedValueOnce([{ id: 'bal-1' }])
 
     const request = new NextRequest('http://localhost:3005/api/billing/webhook', {
@@ -390,7 +390,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
       data: {
         object: {
           id: 'cs_dup',
-          payment_status: 'paid',
+          mode: 'subscription',
           payment_intent: 'pi_dup',
           metadata: {
             purchaseId: 'purchase-dup',
