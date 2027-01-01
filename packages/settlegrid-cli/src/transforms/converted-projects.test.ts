@@ -250,13 +250,11 @@ process.exit()
     const failing = "const failed = await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })\nconsole.log(failed.isError, failed.content[0].text)\nprocess.exit()"
     expect(await bill(SERVER, calls.replace('process.exit()', failing))).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true echo fail']) // an error isn't charged
   }, 30_000)
-
   it('Server in a .cts file with type imports: stays CommonJS', async () => {
     const source = SERVER.replace(/import (.*) from (.*)/g, 'const $1 = require($2)').replace('export default', 'module.exports =').replace('(request)', '(request: CallToolRequest)').replaceAll('arguments.', 'arguments!.')
     const output = bill(`import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js'\n${source}`, calls.replace('./server.js', './server.cjs'), { file: 'server.cts', isTyped: true })
     expect(await output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused'])
   }, 30_000)
-
   const keyOfItsOwn = "{ ...extra, _meta: { 'settlegrid-api-key': 'good-2' } }"
   it.each([
     ['the x-api-key header', () => ({ source: SERVER }), {}, ['metered call-tool 1']],
@@ -278,7 +276,6 @@ const http = createServer((req, res) => transport.handleRequest(req, res)).liste
 `, files())
     expect(output).toEqual([...charges, 'echo hi'])
   }, 30_000)
-
   it('McpServer: bills registerTool() and tool() callbacks under the name of the tool', async () => {
     const source = `${APP}export const settings = { echo: app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }] })) as any }
 class Tools { constructor(private server: McpServer) {} tool(name: string, handler: () => any) { this.server.tool(name, handler) } }
@@ -290,7 +287,6 @@ process.exit()`
     const output = await bill(source, calls.replace('process.exit()', direct).replace("import server from", 'import server, { settings } from'))
     expect(output).toEqual(['echo,ping', ...['metered echo 1,echo hi', 'metered ping 1,pong'].flatMap((ran) => [...ran.split(','), 'refused', 'refused', 'refused']), 'refused', 'refused'])
   }, 30_000)
-
   // The handler for all calls is in one file, and the tool it runs in another
   const TOOLS = `${APP}app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }], isError: text === 'fail' }))`
   const forward = (extra: string) => `import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
@@ -306,7 +302,6 @@ app.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => ru
   ])('bills each caller once when a handler passes %s to a tool in another file', async (_what, extra, expected) => {
     expect(await bill(forward(extra), calls.replace('process', "console.log((await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })).isError)\nprocess"), { others: { 'tools.ts': TOOLS } })).toEqual(['echo', ...expected])
   }, 30_000)
-
   it('checks and bills a request by itself that starts while another one runs, also without a key', async () => {
     const output = await bill(TOOLS.replace('=> ({', '=> (await (globalThis as any).meanwhile(text), {'), calls.replace(/for \([^]*process/, `
 const call = (text, key) => client.callTool({ name: 'echo', arguments: { text }, _meta: key && { 'settlegrid-api-key': key } }).then((result) => console.log(result.isError ? text + ' refused' : result.content[0].text))
@@ -316,7 +311,6 @@ await call('first', 'good')
 process`))
     expect(output).toEqual(['echo', 'second refused', 'metered echo 1', 'echo third', 'metered echo 1', 'echo first'])
   }, 30_000)
-
   it('checks and bills a tool by itself that a handler in another file runs after its own call is done, also with the same signal', async () => {
     const later = `{ (globalThis as any).later = [AsyncLocalStorage.snapshot(), (own: object) => run(request, own), extra]; return { content: [{ type: 'text', text: 'done' }] } })`
     const source = `import { AsyncLocalStorage } from 'node:async_hooks'\n${forward('extra').replace('run(request, extra))', later)}`
@@ -327,7 +321,6 @@ for (const own of [extra, { signal: extra.signal }, {}]) console.log((await asIn
 process`), { others: { 'tools.ts': TOOLS } })
     expect(output).toEqual(['echo', 'metered call-tool 1', 'metered echo 1', 'ran', 'refused', 'refused'])
   }, 30_000)
-
   it.each([
     ['in one declaration with the server, with a required configuration', `, z = require('zod').z
 const server = new McpServer({ name: 'x', version: '1.0.0' }), tool = server.registerTool('echo', require('./config.cjs'), async () => ({ content: [{ type: 'text', text: 'ran' }] }))
@@ -342,12 +335,10 @@ function register() {
     const load = "import fs from 'node:fs'\nfs.writeFileSync('config.cjs', 'module.exports = {}')\nconst { default: server } = await import('./server.cjs')"
     expect(await bill(source, calls.replace("import server from './server.js'", load), { file: 'server.cjs' })).toEqual(['echo', 'metered echo 1', 'ran', 'refused', 'refused', 'refused'])
   }, 30_000)
-
   it('charges for a result that the MCP SDK rejects after the handler is done', async () => {
     const source = `${APP}app.registerTool('add', { outputSchema: { sum: z.number() } }, async () => ({ content: [], structuredContent: { sum: 'three' } } as any))`
     expect(await bill(source, calls)).toEqual(['add', 'metered add 1', 'refused', 'refused', 'refused', 'refused'])
   }, 30_000)
-
   it('registers and bills a tool under one name, which is read once, after the method and before the other arguments', async () => {
     const source = `${APP}let reads = 0
 const definition = { get name() { app.tool = () => { throw new Error('replaced') }; return 'read-' + ++reads } }; let current = 'first'; const config = () => { current = 'second'; return {} }

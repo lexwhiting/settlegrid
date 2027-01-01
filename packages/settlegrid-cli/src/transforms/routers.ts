@@ -309,18 +309,34 @@ function functionOf(path: Path, depth = 0): FunctionNode | false | undefined {
   return value && functionOf(value, depth + 1)
 }
 
+/** What `toolOf` has found for a variable. */
+const toolAnswers = new WeakMap<Binding, { answer: boolean | undefined }>()
+
 /** Whether `path`, an expression, is a tool: `server.registerTool(…)`, or a variable that gets one. `undefined` if the file doesn't show it. */
-function toolOf(path: Path, depth = 0): boolean | undefined {
-  const { node, scope } = path
-  if (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(node.type)) return toolOf(path.get('expression') as Path, depth + 1)
-  if (/CallExpression$/.test(node.type)) return (isMember(calleeOf(path).node) && /^(t|registerT)ool$/.test(keyName(calleeOf(path).node) ?? '')) || undefined
-  if (/^(New|Object|This)Expression$|Function|Literal$/.test(node.type) || node.name === 'exports' || node.object?.name === 'module') return false
-  const binding = node.type === 'Identifier' && depth < 20 ? scope.getBinding(node.name) : undefined
-  const values = [binding?.path, ...(binding?.constantViolations ?? [])].map((write) => {
-    const [name, value] = (write?.isAssignmentExpression() ? ['left', 'right'] : ['id', 'init']).map((key) => write?.get(key) as Path | undefined)
-    return name?.node?.type === 'Identifier' && value?.node ? toolOf(value, depth + 1) : undefined
-  })
-  return values.includes(true) || (values.every((value) => value === false) && binding ? false : undefined)
+function toolOf(path: Path): boolean | undefined {
+  const left = [path]
+  const seen = new Set<Binding>() // variables can be set from each other, so each is looked at once
+  let answer: boolean | undefined = false
+  for (let at of left) {
+    while (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(at.node.type)) at = at.get('expression') as Path
+    const { node, scope } = at
+    const binding = node.type === 'Identifier' ? scope.getBinding(node.name) : undefined
+    const isOther = /^(New|Object|This)Expression$|Function|Literal$/.test(node.type) || node.name === 'exports' || node.object?.name === 'module'
+    const isToolCall = /CallExpression$/.test(node.type) && isMember(calleeOf(at).node) && /^(t|registerT)ool$/.test(keyName(calleeOf(at).node) ?? '')
+    const found = binding ? toolAnswers.get(binding) : { answer: isOther ? false : isToolCall || undefined }
+    if (found && found.answer !== false) answer = found.answer
+    if (answer) break
+    if (!binding || found || seen.has(binding)) continue
+    seen.add(binding)
+    for (const write of [binding.path, ...binding.constantViolations] as Path[]) {
+      const [name, value] = (write.isAssignmentExpression() ? ['left', 'right'] : ['id', 'init']).map((key) => write.get(key) as Path | undefined)
+      if (name?.node?.type === 'Identifier' && value?.node) left.push(value)
+      else answer = undefined
+    }
+  }
+  const [first] = seen
+  if (first) toolAnswers.set(first, { answer })
+  return answer
 }
 
 /** Every place that gives a tool a new handler: `added.handler = run`, `[added.callback] = [run]`. With `hasTools`, also those that may. */

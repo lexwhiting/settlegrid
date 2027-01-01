@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
 import { addMcpTransform } from './add-mcp.js'
 import { addLangchainTransform } from './add-langchain.js'
 import { addRestTransform } from './add-rest.js'
@@ -487,7 +488,6 @@ app.listen(3000)
     const after = addMcpTransform(`#!/usr/bin/env node\n${MCP}\n${source}`, { filename: 'a.ts', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })
     return { billed: after.match(/billed\(\w+, \{\s+method: [^\n]+/g)?.map((call) => call.replace(/\s+/g, ' ')) ?? [], reports }
   }
-
   it.each([
     ["const a = new McpServer(info); a['registerTool']('x', {}, run)", "billed(run, { method: 'x'"], ["const NAME = 'x'; export const add = (s: McpServer) => { s!.tool(NAME, run) }", 'billed(run, { method: NAME'],
     ["export const add = (s: McpServer) => { s.tool(NAME, run) }", 'billed(run, { method: toolName'], ["export const add = (s: McpServer) => { return s.tool(tools.x.name, run) }", 'billed(run, { method: toolName'],
@@ -495,7 +495,6 @@ app.listen(3000)
     ["class A { server: McpServer = new McpServer(info); init() { this.server?.tool('x', run) } }", "billed(run, { method: 'x'"], ["server.setRequestHandler(Call, run)", "billed(run, { method: 'call-tool'"],
     ["server.setRequestHandler('tools/call', run)", "billed(run, { method: 'call-tool'"],
   ])('add-mcp: bills the tool in %j', (source, billed) => expect(mcp(source)).toEqual({ billed: [billed], reports: [] }))
-
   it.each([
     ["server.tool('x', run)", 'tool'], ["class A extends McpServer { add() { this.tool('x', run) } }", 'tool'], ["const a = new McpServer(info); a.tool(...tool)", 'tool'], ["class A { server = new McpServer(info); init() { this.server.tool('x', run) } }", 'tool'],
     ["export const add = (s: McpServer) => s.tool(NAME, run)", 'tool'], ["const a = new McpServer(info); if (on) a.tool(tools.x.name, run)", 'tool'],
@@ -506,7 +505,6 @@ app.listen(3000)
     ["const own = { CallToolRequestSchema: z.object({ method: z.literal('tools/list') }) }; server.setRequestHandler(own.CallToolRequestSchema, run)", 'setRequestHandler'], ["s.tool('x', run as any)", 'tool'],
     ["s.tool(...tool)", 'tool'], ["const a = new McpServer(info); on && a.registerTool(defs[i++].name, {}, run)", 'registerTool'],
   ])('add-mcp: lists what it does not convert in %j', (source, method) => expect(mcp(source)).toEqual({ billed: [], reports: [`these look like tools but are not converted: ${method}() (line 3)`] }))
-
   it.each([
     ['a tool once when its server also has a handler for all calls', "const a = new McpServer(info); a.tool('x', run)\na.server", 'x'],
     ['a call once when a second handler can run the first', 'server.setRequestHandler(Call, run)\nserver', 'call-tool'],
@@ -514,14 +512,12 @@ app.listen(3000)
     const reports = ['these look like tools but are not converted: setRequestHandler() (line 4)']
     expect(mcp(`${source}.setRequestHandler(Call, log)`)).toEqual({ billed: [`billed(run, { method: '${method}'`], reports })
   })
-
   it.each([
     ["import { AsyncLocalStorage } from 'node:async_hooks'", 'a.ts', "import { AsyncLocalStorage as CallStorage } from 'node:async_hooks'"],
     ["const { AsyncLocalStorage } = require('node:async_hooks')", 'a.cjs', "const { AsyncLocalStorage: CallStorage } = require('node:async_hooks')"],
   ])('add-mcp: converts a file with its own %j', (line, filename, added) => {
     expect(addMcpTransform(`${line}\nserver.setRequestHandler('tools/call', run)\n`, { filename, toolSlug: 'x' })).toContain(added)
   })
-
   it('add-mcp: lists a method that is passed on', () => expect(mcp('const add = server.registerTool.bind(server)\nserver.tool.call(server, x)').reports.join()).toContain('registerTool (line 3), tool (line 4)'))
 
   it.each(['added.update(changes)', 'added.update({ ...changes })', 'added.update({ [key]: run })', 'added.handler = run', 'added.callback = run', "added['handler'] = run", "added['callback'] = run", 'added[key] = run', 'Object.assign(added, { handler: run })', "Reflect.set(added, 'handler', run)",
@@ -531,9 +527,15 @@ app.listen(3000)
       expect([billed.length, reports.join()]).toEqual([1, expect.stringMatching(/not converted: ((update|assign|set)\(\)|a new handler) \(line 4\)$/)])
     }
   })
-
   it('add-mcp: leaves other calls alone', () => expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); hash.update({ ...data }); view.handler = run; s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x'); program.tool('x', 'text'); expect(server.registerTool).toHaveBeenCalled()")).toEqual({ billed: [], reports: [] }))
-
+  it.each([
+    ['one from itself', 'let a = {}; ' + 'a = a; '.repeat(2000)], ['two from each other', 'let a = {}, b = a; ' + 'a = b; b = a; '.repeat(1000)],
+    ['each from the one before', 'let a = {}; ' + Array.from({ length: 2000 }, (_, i) => `let v${i} = ${i ? `v${i - 1}` : 'a'}; v${i}.log(v${i}); `).join('')],
+  ])('a file that sets variables many times takes seconds: %s', (_case, writes) => {
+    const source = `${MCP}\n${writes}console.log(a); a.log(a); a.log(a)\n`
+    const run = () => [addMcpTransform, addRestTransform].map((change) => change(source, { filename: 'a.ts', toolSlug: 'x' }) === source)
+    expect(runInNewContext('run()', { run }, { timeout: 20_000 })).toEqual([true, true]) // this timeout also stops a loop
+  })
   it('add-rest: reports the right line in a file that starts with `#!`', () => {
     const reports: string[] = []
     const before = "#!/usr/bin/env node\nexport default (app) => app.get('/things', handler)\n"
