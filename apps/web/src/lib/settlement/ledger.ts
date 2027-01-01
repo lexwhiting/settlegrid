@@ -14,7 +14,7 @@
  * LedgerEntry type + validator.
  */
 
-import { createHash, randomUUID } from 'crypto'
+import { createHash } from 'crypto'
 import { db } from '@/lib/db'
 import { accounts, ledgerEntries } from '@/lib/db/schema'
 import { eq, and, or, isNull, sql } from 'drizzle-orm'
@@ -406,10 +406,12 @@ export function settlementEntryId(invocationId: string): string {
  * alongside the legacy double-entry columns required by the
  * existing ledger_entries NOT NULL constraints.
  *
- * Returns the inserted {@link LedgerEntry}.
+ * Returns the inserted {@link LedgerEntry}. `onResult` is told whether this call
+ * added it, by the insert itself: false if there was an entry already.
  */
 export async function recordSettlementEntry(
   input: RailSettlementRow,
+  onResult?: (isNew: boolean) => void,
 ): Promise<LedgerEntry> {
   const description =
     input.description ??
@@ -437,7 +439,7 @@ export async function recordSettlementEntry(
       authorizationArtifact: input.authorizationArtifact,
     },
     async (entry) => {
-      await db.insert(ledgerEntries).values({
+      const insert = db.insert(ledgerEntries).values({
         id: entry.id,
         // Legacy double-entry columns — inert for settlement rows.
         accountId: input.accountId,
@@ -466,6 +468,8 @@ export async function recordSettlementEntry(
         authorizationArtifact: entry.authorizationArtifact,
         createdAt: new Date(entry.createdAt),
       }).onConflictDoNothing()
+      if (onResult) onResult((await insert.returning({ id: ledgerEntries.id })).length > 0)
+      else await insert
     },
   )
 }
@@ -473,17 +477,20 @@ export async function recordSettlementEntry(
 /**
  * {@link recordSettlementEntry} for a payment that may be used once. True for the one call whose
  * entry is in the ledger; false if the payment has an entry already, also from a call that runs
- * at the same time. The entry carries a mark of its call, and only the first is kept.
+ * at the same time. A call that got no answer can be sent again with its `idempotencyKey`: true
+ * if the entry is from that same call, with the same key and description.
  */
-export async function recordSettlementOnce(input: RailSettlementRow): Promise<boolean> {
-  const call = randomUUID()
-  await recordSettlementEntry({ ...input, metadata: { ...input.metadata, call } })
+export async function recordSettlementOnce({ idempotencyKey, ...input }: RailSettlementRow & { idempotencyKey?: string }): Promise<boolean> {
+  let isFirst = false
+  const metadata = idempotencyKey ? { ...input.metadata, idempotencyKey } : input.metadata
+  await recordSettlementEntry({ ...input, metadata }, (isNew) => { isFirst = isNew })
+  if (isFirst || !idempotencyKey) return isFirst
   const [kept] = await db
-    .select({ metadata: ledgerEntries.metadata })
+    .select({ metadata: ledgerEntries.metadata, description: ledgerEntries.description })
     .from(ledgerEntries)
     .where(eq(ledgerEntries.id, settlementEntryId(input.invocationId)))
     .limit(1)
-  return (kept?.metadata as { call?: string } | null)?.call === call
+  return (kept?.metadata as { idempotencyKey?: string } | null)?.idempotencyKey === idempotencyKey && kept.description === input.description
 }
 
 /**

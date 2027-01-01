@@ -43,6 +43,9 @@ const settleSchema = z.object({
   toolSlug: z.string().min(1).max(200),
   method: z.string().min(1).max(200),
   latencyMs: z.number().nonnegative().optional(),
+  // A random value for this call, made by the tool's server, never taken from its caller. With it,
+  // the server can ask again if it got no answer. Without it, the second request is a second use.
+  idempotencyKey: z.string().min(16).max(200).optional(),
   paymentContext: z
     .object({
       payment: z.object({ proof: z.string().optional() }).passthrough(),
@@ -111,6 +114,10 @@ export const POST = withCors(async function POST(request: NextRequest) {
     }
 
     const costCents = resolveCostCents(toolRow.pricingConfig, method)
+    // The ledger has no entry for 0 cents, so nothing would show that the credential is used.
+    if (costCents <= 0) {
+      return errorResponse('This method has no price, so it takes no AP2 credential.', 409, 'AP2_NO_PRICE')
+    }
     const credential =
       typeof paymentContext.payment.proof === 'string'
         ? paymentContext.payment.proof
@@ -153,24 +160,23 @@ export const POST = withCors(async function POST(request: NextRequest) {
     // answer: a second use, for this or for another tool, finds it and is refused. If it can't be
     // written, nothing is settled. AP2 credits no balance: the entry is a record, and takeBps is 0
     // because our share is taken at payout. accountId is the developer who owns the tool.
-    if (costCents > 0) {
-      const isFirst = await recordSettlementOnce({
-        invocationId: settlement.operationId,
-        rail: 'ap2',
-        protocol: 'ap2',
-        amountCents: costCents,
-        currency: 'USD',
-        takeBps: 0,
-        status: 'settled',
-        settledAt: new Date().toISOString(), // required for a settled entry
-        accountId: toolRow.developerId,
-        metadata: { method, settlementType: 'real-time' },
-        description: `ap2 settlement for tool ${toolRow.slug} (${method})`,
-      })
-      if (!isFirst) {
-        logger.info('ap2.settle_rejected', { toolSlug, method, code: 'AP2_CREDENTIAL_USED' })
-        return errorResponse('This AP2 credential has been used.', 409, 'AP2_CREDENTIAL_USED')
-      }
+    const isFirst = await recordSettlementOnce({
+      invocationId: settlement.operationId,
+      rail: 'ap2',
+      protocol: 'ap2',
+      amountCents: costCents,
+      currency: 'USD',
+      takeBps: 0,
+      status: 'settled',
+      settledAt: new Date().toISOString(), // required for a settled entry
+      accountId: toolRow.developerId,
+      metadata: { method, settlementType: 'real-time' },
+      description: `ap2 settlement for tool ${toolRow.slug} (${method})`,
+      idempotencyKey: body.idempotencyKey,
+    })
+    if (!isFirst) {
+      logger.info('ap2.settle_rejected', { toolSlug, method, code: 'AP2_CREDENTIAL_USED' })
+      return errorResponse('This AP2 credential has been used.', 409, 'AP2_CREDENTIAL_USED')
     }
 
     logger.info('ap2.settle_success', {

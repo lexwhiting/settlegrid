@@ -107,7 +107,8 @@ beforeEach(async () => {
     INSERT INTO developers (id) VALUES ('${DEV}');
     INSERT INTO tools (id, developer_id, slug, name, proxy_endpoint, pricing_config) VALUES
       ('${TOOL}', '${DEV}', 'demo', 'Demo', 'https://main.example', '{"defaultCostCents":200}'),
-      ('${TOOL.replace('1', '2')}', '${DEV}', 'demo-2', 'Demo 2', 'https://main.example', '{"defaultCostCents":200}');
+      ('${TOOL.replace('1', '2')}', '${DEV}', 'demo-2', 'Demo 2', 'https://main.example', '{"defaultCostCents":200}'),
+      ('${TOOL.replace('1', '3')}', '${DEV}', 'free', 'Free', 'https://main.example', '{"defaultCostCents":0}');
   `)
 })
 
@@ -215,6 +216,37 @@ describe('when the AP2 switch is on', () => {
     expect((await settled(call)).http).toBe(500)
     await pg.exec('ALTER TABLE gone RENAME TO ledger_entries')
     expect([await ledger(), (await settled(call)).is, (await ledger()).length]).toEqual([[], 'settled', 1])
+  })
+
+  it('a call without a price takes no credential, a new one or a used one', async () => {
+    const [fresh, used] = [credential(), credential()]
+    await settled(ap2Call('demo', 'default', used))
+    for (const proof of [fresh, fresh, used]) {
+      expect(await (await verify(post(ap2Call('free', 'default', proof)))).json()).toMatchObject({ valid: false, code: 'AP2_NO_PRICE' })
+      expect(await settled(ap2Call('free', 'default', proof))).toEqual({ http: 409, is: 'AP2_NO_PRICE', operationId: undefined })
+    }
+    expect([(await settled(ap2Call('demo', 'default', fresh))).is, (await ledger()).length]).toEqual(['settled', 2])
+  })
+
+  it('a tool server that got no answer can ask again with the key of its call, and no other call can', async () => {
+    const call = ap2Call()
+    const mine = { ...call, idempotencyKey: randomUUID() }
+    // The entry is written, and the connection to the database is lost right after that.
+    const db = H.db as ReturnType<typeof drizzle>
+    const lost = vi.spyOn(db, 'insert').mockImplementationOnce((table) => {
+      const values = db.insert(table).values.bind(db.insert(table))
+      return { values: (row: never) => ({ onConflictDoNothing: () => ({ returning: async () => { await values(row); throw new Error('connection lost') } }) }) } as never
+    })
+    expect((await settled(mine)).http).toBe(500)
+    lost.mockRestore()
+    const entry = await ledger() as { operation_id: string }[]
+    expect(entry).toHaveLength(1)
+
+    for (const other of [call, { ...mine, idempotencyKey: randomUUID() }, { ...mine, method: 'second' }, { ...mine, toolSlug: 'demo-2' }]) {
+      expect(await settled(other)).toMatchObject({ http: 409, is: 'AP2_CREDENTIAL_USED' })
+    }
+    for (let i = 0; i < 2; i++) expect(await settled(mine)).toEqual({ http: 200, is: 'settled', operationId: entry[0].operation_id })
+    expect(await ledger()).toEqual(entry)
   })
 
   it('a credential that the proxy refused can still be settled', async () => {

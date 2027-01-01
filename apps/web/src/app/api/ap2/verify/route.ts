@@ -58,9 +58,8 @@ const verifySchema = z.object({
 /**
  * Resolve the tool's registered cost for `method`. Defensive against an
  * unexpected jsonb shape — resolveOperationCost throws on a null/garbage
- * pricing config, so guard + fall back to 0. (Fail-open on cost is
- * acceptable: the signature / issuer / expiry checks remain the real gate,
- * and a 0 cost only means any positive VDC amount is "sufficient".)
+ * pricing config, so guard + fall back to 0, which the route refuses: a
+ * credential is taken only for a method that has a price.
  */
 function resolveCostCents(pricingConfig: unknown, method: string): number {
   if (!pricingConfig || typeof pricingConfig !== 'object') return 0
@@ -122,6 +121,10 @@ export const POST = withCors(async function POST(request: NextRequest) {
     }
 
     const costCents = resolveCostCents(toolRow.pricingConfig, method)
+    // Settle refuses it, so the tool must not run for it.
+    if (costCents <= 0) {
+      return successResponse({ valid: false, error: 'This method has no price, so it takes no AP2 credential.', code: 'AP2_NO_PRICE' })
+    }
     const credential =
       typeof paymentContext.payment.proof === 'string'
         ? paymentContext.payment.proof

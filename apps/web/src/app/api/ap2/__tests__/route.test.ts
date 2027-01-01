@@ -238,11 +238,11 @@ describe('POST /api/ap2/settle', () => {
     )
   })
 
-  it('does NOT write the ledger when costCents resolves to 0', async () => {
+  it('settles nothing and does NOT write the ledger when costCents resolves to 0', async () => {
     setTool({ ...ACTIVE_TOOL, pricingConfig: null })
     mockValidate.mockResolvedValue({ valid: true, transactionId: 'tx-0' })
     const res = await settlePOST(makeReq('/api/ap2/settle', SETTLE_ENVELOPE))
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(409)
     expect(mockRecordSettlement).not.toHaveBeenCalled()
   })
 
