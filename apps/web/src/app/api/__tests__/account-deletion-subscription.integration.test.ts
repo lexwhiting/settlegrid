@@ -15,7 +15,7 @@ import { NextRequest } from 'next/server'
 const H = vi.hoisted(() => {
   process.env.STRIPE_PRICE_SCALE = 'price_scale_test' // read when change-plan is loaded
   const missing = () => Object.assign(new Error('No such object'), { code: 'resource_missing' })
-  const subs = new Map<string, { id: string; customer: string; status: string }>()
+  const subs = new Map<string, { id: string; customer: string; status: string; developer?: string }>()
   const get = (id: string) => {
     const sub = subs.get(id)
     if (!sub) throw missing()
@@ -28,7 +28,11 @@ const H = vi.hoisted(() => {
     const from = all.findIndex((s) => s.id === params.starting_after) + 1
     return { data: all.slice(from, from + 2), has_more: from + 2 < all.length }
   })
-  const retrieve = vi.fn(async (id: string) => ({ ...get(id), items: { data: [{ id: 'si_1' }] } }))
+  const retrieve = vi.fn(async (id: string, _params?: object, _options?: { timeout?: number }) => ({ ...get(id), items: { data: [{ id: 'si_1' }] } }))
+  // Stripe's search finds ended ones too, but not one that is only just there.
+  const search = vi.fn(async ({ query }: { query: string }, _options?: { timeout?: number }) => ({
+    data: [...subs.values()].filter((s) => query === `metadata['developerId']:'${s.developer}'` && !s.id.includes('new')),
+  }))
   const cancel = vi.fn(async (id: string, _params?: object, _options?: { timeout?: number }) => {
     const sub = get(id)
     if (sub.status === 'canceled') throw missing()
@@ -37,10 +41,10 @@ const H = vi.hoisted(() => {
   })
   const update = vi.fn(async (_id: string) => ({}))
   const stripe = {
-    subscriptions: { list, retrieve, cancel, update },
+    subscriptions: { list, retrieve, search, cancel, update },
     webhooks: { constructEvent: (body: string) => JSON.parse(body) },
   }
-  return { db: null as unknown, subs, list, retrieve, cancel, update, getStripeClient: vi.fn(() => stripe), deleteLogin: vi.fn() }
+  return { db: null as unknown, subs, list, retrieve, search, cancel, update, getStripeClient: vi.fn(() => stripe), deleteLogin: vi.fn() }
 })
 
 vi.mock('@/lib/db', () => ({
@@ -103,7 +107,7 @@ const CONSUMER = '00000000-0000-0000-0000-0000000000b1'
 const TOOL = '00000000-0000-0000-0000-0000000000c1'
 const LOGIN = 'login-1'
 
-const [LIST, CANCEL] = [H.list.getMockImplementation()!, H.cancel.getMockImplementation()!]
+const [LIST, CANCEL, RETRIEVE, SEARCH] = [H.list.getMockImplementation()!, H.cancel.getMockImplementation()!, H.retrieve.getMockImplementation()!, H.search.getMockImplementation()!]
 
 let pg: PGlite
 let db: ReturnType<typeof drizzle>
@@ -136,10 +140,17 @@ beforeEach(async () => {
   vi.clearAllMocks()
   H.deleteLogin.mockReset().mockResolvedValue(undefined)
   H.subs.clear()
-  H.list.mockReset().mockImplementation(LIST)
-  H.cancel.mockReset().mockImplementation(CANCEL)
+  stripeAnswers()
   await pg.exec('TRUNCATE developers, consumers, tools, compliance_exports, processed_webhook_events CASCADE')
 })
+
+/** At once, and after a failure or delay. */
+function stripeAnswers() {
+  H.list.mockReset().mockImplementation(LIST)
+  H.cancel.mockReset().mockImplementation(CANCEL)
+  H.retrieve.mockReset().mockImplementation(RETRIEVE)
+  H.search.mockReset().mockImplementation(SEARCH)
+}
 
 const url = 'http://localhost/api/test'
 const deleteRequest = () =>
@@ -162,7 +173,7 @@ const checkoutCompleted = (eventId: string, subscription: string, developerId = 
     id: 'cs_1', mode: 'subscription', subscription, metadata: { developerId, plan: 'scale' },
   })
 
-const addSub = (id: string, status = 'active') => H.subs.set(id, { id, customer: 'cus_1', status })
+const addSub = (id: string, status = 'active', customer = 'cus_1') => H.subs.set(id, { id, customer, status, developer: DEV })
 const status = (id: string) => H.subs.get(id)?.status
 
 /** One person: a paying developer with a tool, and the buyer account with the same login. */
@@ -245,10 +256,15 @@ describe('account deletion ends the plan subscription', () => {
     await expectWiped()
   })
 
-  it('looks under both customers when the stored subscription belongs to another one', async () => {
+  it.each([
+    ['that the stored subscription belongs to', 'cus_1', () => H.search.mockResolvedValue({ data: [] })],
+    ['that only a search finds', 'cus_2', () => {}],
+  ])('looks under both customers, the stored one and the one %s', async (_case, customer, arrange) => {
     await seed({ stripeCustomerId: 'cus_2' })
-    for (const customer of ['cus_1', 'cus_2']) H.subs.set(`sub_of_${customer}`, { id: `sub_of_${customer}`, customer, status: 'active' })
-    addSub('sub_1')
+    addSub('sub_1', 'canceled', customer)
+    addSub('sub_a')
+    addSub('sub_b', 'active', 'cus_2')
+    arrange()
 
     expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
 
@@ -329,24 +345,26 @@ describe('when Stripe is slow', () => {
   afterEach(() => void vi.useRealTimers())
 
   it.each([
-    ['every call takes 3 seconds', 3_000, 3_000, 5],
+    ['every call takes 3 seconds', 3_000, 3_000, 4],
     ['reading the whole list would take longer than there is', 7_000, 4_000, 2],
-    ['every call takes as long as it may', 8_000, 8_000, 2],
+    ['every call takes as long as it may', 8_000, 8_000, 1],
   ])('%s: the deletion stops in time and is recorded as failed, and the cron ends the subscriptions that are left', async (_case, listMs, cancelMs, cancelled) => {
     await seed()
     for (let i = 1; i <= 12; i++) addSub(`sub_${i}`)
     vi.useFakeTimers({ toFake: ['Date'] })
     /** The call takes this long, or as long as it was allowed to. */
-    const slowly = <A extends unknown[], R>(ms: number, answer: (...args: A) => R) => (...args: A): R => {
+    const slowly = <A extends unknown[], R>(ms: number, answer: (...args: A) => R, isLast = true) => (...args: A): R => {
       const { timeout } = args.at(-1) as { timeout: number }
-      // The lists of all statuses are asked for at the same time, so the clock moves on once, with the last of them.
-      const isAtTheSameTime = !['incomplete', undefined].includes((args[0] as { status?: string }).status)
+      // Calls that run at the same time move the clock on once: the lists of all statuses, and the search with the stored subscription.
+      const isAtTheSameTime = !isLast || !['incomplete', undefined].includes((args[0] as { status?: string }).status)
       vi.setSystemTime(Date.now() + (isAtTheSameTime ? 0 : Math.min(ms, timeout)))
       if (!isAtTheSameTime && timeout < ms) throw new Error('Request timed out')
       return answer(...args)
     }
     H.list.mockImplementation(slowly(listMs, LIST))
     H.cancel.mockImplementation(slowly(cancelMs, CANCEL))
+    H.retrieve.mockImplementation(slowly(listMs, RETRIEVE, false))
+    H.search.mockImplementation(slowly(listMs, SEARCH))
     const running = () => [...H.subs.values()].filter((s) => s.status !== 'canceled')
     const start = Date.now()
 
@@ -359,10 +377,16 @@ describe('when Stripe is slow', () => {
     expect(await developer()).toMatchObject({ email: 'person@example.com', stripeSubscriptionId: 'sub_1' })
     expect(H.deleteLogin).not.toHaveBeenCalled()
 
-    // Each retry gets further, also while Stripe stays slow.
+    // Each retry gets further, also while Stripe stays slow. The last look before the wipe has 8 seconds for two calls.
     for (let run = 0; run < 12; run++) await runCron()
 
     expect(running()).toEqual([])
+    const isInTime = 2 * listMs <= 8_000
+    expect([await deletionStatuses(), (await developer()).stripeCustomerId]).toEqual(isInTime ? [['completed'], null] : [['failed'], 'cus_1'])
+
+    stripeAnswers()
+    await runCron()
+
     expect(await deletionStatuses()).toEqual(['completed'])
     await expectWiped()
   })
@@ -376,42 +400,52 @@ describe('when Stripe is slow', () => {
 })
 
 describe('other requests at the same time', () => {
-  it.each([['with a Stripe customer', 'cus_1'], ['without any Stripe id', null]])('a checkout that completes during the deletion is not wiped uncancelled, for an account %s', async (_ids, stripeCustomerId) => {
-    await seed({ stripeCustomerId, stripeSubscriptionId: null })
-    H.deleteLogin.mockImplementationOnce(async () => {
-      addSub('sub_new')
-      await checkoutCompleted('evt_during', 'sub_new')
+  describe.each([
+    ['with a Stripe customer', { stripeSubscriptionId: null }],
+    ['without any Stripe id', { stripeCustomerId: null, stripeSubscriptionId: null }],
+    ['with only a subscription', { stripeCustomerId: null }],
+    ['with a subscription of another customer', { stripeCustomerId: 'cus_2' }],
+  ])('a checkout during the deletion, then a late event of an ended subscription, for an account %s', (_ids, ids) => {
+    const checkouts = async (answer: number) => {
+      for (const id of ['sub_new', 'sub_late']) expect((await checkoutCompleted(`evt_${id}`, id)).status).toBe(answer)
+    }
+    beforeEach(() => addSub('sub_late', 'canceled', 'cus_2'))
+
+    it('the event of the checkout cancels its subscription', async () => {
+      await seed(ids)
+      addSub('sub_1')
+      H.deleteLogin.mockImplementationOnce(async () => {
+        addSub('sub_new')
+        await checkouts(200)
+      })
+
+      expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
+
+      expect(status('sub_new')).toBe('canceled')
+      await expectWiped()
     })
 
-    expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
-    expect((await developer()).stripeSubscriptionId).toBe('sub_new')
-    expect([status('sub_new'), await deletionStatuses()]).toEqual(['active', ['failed']])
+    it('if Stripe fails then, the subscription is cancelled by the retry or by the event when it comes again', async () => {
+      await seed(ids)
+      const before = await developer()
+      H.deleteLogin.mockImplementationOnce(async () => {
+        addSub('sub_1')
+        addSub('sub_new')
+        for (let i = 0; i < 2; i++) H.cancel.mockRejectedValueOnce(new Error('Stripe is down'))
+        await checkouts(500)
+        expect(await developer()).toEqual(before)
+      })
 
-    await runCron()
+      const isKnown = Object.values({ stripeCustomerId: 'cus_1', stripeSubscriptionId: 'sub_1', ...ids }).some(Boolean)
+      expect((await deleteDeveloper(deleteRequest())).status).toBe(isKnown ? 500 : 200)
+      expect([status('sub_new'), await deletionStatuses()]).toEqual(['active', [isKnown ? 'failed' : 'completed']])
 
-    expect(status('sub_new')).toBe('canceled')
-    expect(await deletionStatuses()).toEqual(['completed'])
-    await expectWiped()
-  })
+      await runCron()
+      await checkouts(200)
 
-  it.each([['with a Stripe customer', 'cus_1'], ['without one', null]])('the late event of a cancelled subscription does not hide one that was added during the deletion, for an account %s', async (_ids, stripeCustomerId) => {
-    await seed({ stripeCustomerId, stripeSubscriptionId: stripeCustomerId ? null : 'sub_1' })
-    addSub('sub_1') // its checkout event is still on its way
-    H.deleteLogin.mockImplementationOnce(async () => {
-      addSub('sub_new')
-      await checkoutCompleted('evt_new', 'sub_new')
-      await checkoutCompleted('evt_old', 'sub_1')
+      expect([status('sub_1'), status('sub_new'), await deletionStatuses()]).toEqual(['canceled', 'canceled', ['completed']])
+      await expectWiped()
     })
-
-    expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
-    expect(await developer()).toMatchObject({ email: 'person@example.com', stripeCustomerId, stripeSubscriptionId: 'sub_1' })
-    expect([status('sub_1'), status('sub_new'), await deletionStatuses()]).toEqual(['canceled', 'active', ['failed']])
-
-    await runCron()
-
-    expect(status('sub_new')).toBe('canceled')
-    expect(await deletionStatuses()).toEqual(['completed'])
-    await expectWiped()
   })
 
   it.each([['no event of it has arrived', () => {}], ['Stripe fails then', () => H.list.mockImplementation(() => { throw new Error('Stripe is down') })]])('the last look before the wipe finds a new subscription although %s', async (_case, arrange) => {

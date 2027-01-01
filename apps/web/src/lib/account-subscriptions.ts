@@ -18,10 +18,16 @@ export function deletedDeveloperEmail(developerId: string): string {
   return `deleted-${developerId}@deleted.settlegrid.ai`
 }
 
-/** WHERE condition: the developer row has not been wiped by an account deletion. */
-export function developerNotDeleted(developerId: string) {
-  return sql`${developers.email} <> ${deletedDeveloperEmail(developerId)}`
+/**
+ * WHERE condition: the account is deleted, or its deletion has started. From then
+ * on no billing event may change the row: the deletion finds the subscriptions by
+ * the Stripe ids in it.
+ */
+export function developerIsLeaving(developerId: string) {
+  return sql`(${developers.email} = ${deletedDeveloperEmail(developerId)} OR EXISTS (SELECT 1 FROM compliance_exports c
+    WHERE c.entity_id = ${developerId} AND c.request_type = 'data-deletion' AND c.status <> 'completed'))`
 }
+export const developerIsStaying = (developerId: string) => sql`NOT ${developerIsLeaving(developerId)}`
 
 /**
  * The account routes have 60 seconds for the whole deletion. Ending the
@@ -64,21 +70,25 @@ function stripeCalls(budgetMs: number) {
   }
 }
 
-type Account = { customerId?: string | null; subscriptionId?: string | null }
+type Account = { developerId?: string; customerId?: string | null; subscriptionId?: string | null }
 
 /**
  * Subscriptions that have not ended: up to 100 per status of this Stripe
  * customer, and the stored one. Asking by customer finds a subscription whose id
- * never reached our database, or was overwritten there. The customer is the
- * stored one and that of the stored subscription, which Stripe still knows when
- * it has ended: so one of the two is enough. Ended ones don't take up room in the
- * answers, and the requests for the lists run at the same time.
+ * never reached our database, or was overwritten there. The customers are the
+ * stored one, that of the stored subscription, which Stripe still knows when it
+ * has ended, and those of all subscriptions with our developer id. That search can
+ * miss one of the last minutes, so it only adds customers. Ended subscriptions
+ * don't take up room in the lists, which are asked for at the same time.
  */
-async function findRunning({ customerId, subscriptionId }: Account, run: ReturnType<typeof stripeCalls>): Promise<string[]> {
+async function findRunning({ developerId, customerId, subscriptionId }: Account, run: ReturnType<typeof stripeCalls>): Promise<string[]> {
   const stripe = getStripeClient()
-  const stored = subscriptionId ? await run((options) => stripe.subscriptions.retrieve(subscriptionId, {}, options)) : null
-  const owner = typeof stored?.customer === 'string' ? stored.customer : stored?.customer?.id
-  const customers = [...new Set([customerId, owner])].filter((id) => typeof id === 'string')
+  const [stored, ours] = await Promise.all([
+    subscriptionId ? run((options) => stripe.subscriptions.retrieve(subscriptionId, {}, options)) : null,
+    developerId ? run((options) => stripe.subscriptions.search({ query: `metadata['developerId']:'${developerId}'`, limit: 100 }, options)) : null,
+  ])
+  const owners = [stored, ...(ours?.data ?? [])].map((s) => (typeof s?.customer === 'string' ? s.customer : s?.customer?.id))
+  const customers = [...new Set([customerId, ...owners])].filter((id) => typeof id === 'string')
   const pages = await Promise.all(
     customers.flatMap((customer) =>
       RUNNING.map((status) => run((options) => stripe.subscriptions.list({ customer, status, limit: 100 }, options))),

@@ -14,7 +14,7 @@ import {
   sendEmail,
 } from '@/lib/email'
 import { getStripeClient } from '@/lib/rails'
-import { cancelSubscriptions, deletedDeveloperEmail, developerNotDeleted } from '@/lib/account-subscriptions'
+import { cancelSubscriptions, developerIsLeaving, developerIsStaying } from '@/lib/account-subscriptions'
 
 /** Valid paid plan tiers that map from Stripe subscription metadata.
  * 'starter' and 'growth' are legacy tiers — mapped to 'builder' internally. */
@@ -65,23 +65,23 @@ async function lookupConsumerAndTool(
 }
 
 /**
- * A plan checkout can finish after the account was deleted. Nobody can sign in
- * to cancel that subscription any more, so it is ended here.
+ * A plan checkout can finish after the deletion of the account was asked for. Its
+ * subscription is ended here, since the deletion may have looked already.
  */
-async function cancelIfDeveloperDeleted(developerId: string, subscriptionId: string): Promise<void> {
+async function cancelIfDeveloperIsLeaving(developerId: string, subscriptionId: string): Promise<void> {
   const [developer] = await db
-    .select({ email: developers.email })
+    .select({ id: developers.id })
     .from(developers)
-    .where(eq(developers.id, developerId))
+    .where(and(eq(developers.id, developerId), developerIsLeaving(developerId)))
     .limit(1)
 
-  // Only a row marked as deleted. An id we don't know is not ours to cancel.
-  if (developer?.email !== deletedDeveloperEmail(developerId)) {
+  // An id we don't know is not ours to cancel.
+  if (!developer) {
     logger.warn('stripe.webhook.subscription_developer_not_found', { developerId, subscriptionId })
     return
   }
 
-  await cancelSubscriptions({ subscriptionId })
+  await cancelSubscriptions({ developerId, subscriptionId })
   logger.warn('stripe.webhook.subscription_ended_for_deleted_developer', { developerId, subscriptionId })
 }
 
@@ -187,7 +187,7 @@ export async function POST(request: NextRequest) {
                     // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
                     updatedAt: new Date(),
                   })
-                  .where(and(eq(developers.id, developerId), developerNotDeleted(developerId)))
+                  .where(and(eq(developers.id, developerId), developerIsStaying(developerId)))
                   .returning({ id: developers.id })
                 if (updated.length === 0) return false
 
@@ -200,7 +200,7 @@ export async function POST(request: NextRequest) {
               })
               // Outside the transaction, but inside this try: if Stripe fails,
               // the event is replayed.
-              if (!activated) await cancelIfDeveloperDeleted(developerId, subscriptionId)
+              if (!activated) await cancelIfDeveloperIsLeaving(developerId, subscriptionId)
             } catch (handlerErr) {
               await db
                 .delete(processedWebhookEvents)
@@ -557,7 +557,7 @@ export async function POST(request: NextRequest) {
               // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
               updatedAt: new Date(),
             })
-            .where(and(eq(developers.id, developerId), developerNotDeleted(developerId)))
+            .where(and(eq(developers.id, developerId), developerIsStaying(developerId)))
             .returning({ id: developers.id })
 
           if (updated.length > 0) {

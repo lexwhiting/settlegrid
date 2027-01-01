@@ -13,7 +13,7 @@ import { sendNotificationEmail } from '@/lib/notifications'
 import { getTierConfig } from '@/lib/tier-config'
 import type Stripe from 'stripe'
 import { getStripeClient } from '@/lib/rails'
-import { developerNotDeleted } from '@/lib/account-subscriptions'
+import { developerIsStaying } from '@/lib/account-subscriptions'
 import { withAutomaticTaxOnSubscription } from '@/lib/stripe-tax'
 
 export const maxDuration = 30
@@ -165,7 +165,7 @@ export async function POST(request: NextRequest) {
         updatedAt: new Date(),
       })
       // The account can be deleted while this request waits for Stripe.
-      .where(and(eq(developers.id, auth.id), developerNotDeleted(auth.id)))
+      .where(and(eq(developers.id, auth.id), developerIsStaying(auth.id)))
 
     // ── Downgrade: disable excess webhook endpoints ────────────────────
     if (!isUpgrade) {
