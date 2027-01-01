@@ -183,29 +183,6 @@ function variableStatus(path: Path, binding: Binding): RouterStatus {
   return agreed(writes.length > 0 ? writes.map((status) => orType(status, typed)) : [typed])
 }
 
-/** Whether the file may set the field `name` of an object: `this.app = x`, `[this.app] = list`, `this[key] = x`, or whatever gets `this` itself: `Object.assign(this, x)`. */
-function isSet(name: string, program: Path): boolean {
-  let found = false
-  const cast = /^(TS\w+|ParenthesizedExpression)$/
-  const isThis = (node: Path['node']): boolean => (cast.test(node.type) ? isThis(node.expression) : node.type === 'ThisExpression')
-  program.traverse({
-    'MemberExpression|OptionalMemberExpression'({ node, parentPath }: Path) {
-      if ((keyName(node) ?? (isThis(node.object) ? name : '')) !== name) return
-      let [target, at] = [node, parentPath as Path]
-      while (/^(\w+Pattern|ObjectProperty|RestElement|TS\w+|ParenthesizedExpression)$/.test(at.node.type)) [target, at] = [at.node, at.parentPath as Path]
-      found ||= at.node.left === target ? /^(Assignment|For)/.test(at.node.type) : at.isUpdateExpression() || at.isUnaryExpression({ operator: 'delete' })
-    },
-    ThisExpression(path: Path) {
-      while (cast.test(path.parent.type)) path = path.parentPath as Path
-      const parent = path.parent as Path['node']
-      // Only `this.x`, `const { x } = this` and `this.run.bind(this)` leave it where it is.
-      const bound = parent.callee?.object && keyName(parent.callee) === 'bind' && parent.callee.object
-      found ||= !(parent.object === path.node || parent.id?.type === 'ObjectPattern' || (bound && isMember(bound) && isThis(bound.object)))
-    },
-  } as never)
-  return found
-}
-
 /** `this.app`: only its type counts, since a field can be set from anywhere. */
 function fieldStatus(path: Path): RouterStatus {
   const name = keyName(path.node)
@@ -221,8 +198,6 @@ function fieldStatus(path: Path): RouterStatus {
   const parameters = ((constructor?.get('params') ?? []) as Path[]).filter((p) => p.node.type === 'TSParameterProperty')
   const field = members.find((member) => member.isClassProperty() && !member.node.static && keyName(member.node) === name)
   const parameter = parameters.map((p) => p.get('parameter') as Path).find((p) => p.node.name === name)
-  // `server = new McpServer()` gives the field that type, unless the file sets it again. Agents on Cloudflare's `McpAgent` are like this.
-  if (field?.node.value && routerOf(field.get('value') as Path) === 'mcp' && !isSet(name, path.scope.getProgramParent().path as Path)) return 'mcp'
   return typeStatus((field ?? parameter ?? path) as Path)
 }
 
@@ -334,10 +309,41 @@ function functionOf(path: Path, depth = 0): FunctionNode | false | undefined {
   return value && functionOf(value, depth + 1)
 }
 
+/** Whether `path`, an expression, is a tool: `server.registerTool(…)`, or a variable that gets one. `undefined` if the file doesn't show it. */
+function toolOf(path: Path, depth = 0): boolean | undefined {
+  const { node, scope } = path
+  if (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(node.type)) return toolOf(path.get('expression') as Path, depth + 1)
+  if (/CallExpression$/.test(node.type)) return (isMember(calleeOf(path).node) && /^(t|registerT)ool$/.test(keyName(calleeOf(path).node) ?? '')) || undefined
+  if (/^(New|Object|This)Expression$|Function|Literal$/.test(node.type) || node.name === 'exports' || node.object?.name === 'module') return false
+  const binding = node.type === 'Identifier' && depth < 20 ? scope.getBinding(node.name) : undefined
+  const values = [binding?.path, ...(binding?.constantViolations ?? [])].map((write) => {
+    const [name, value] = (write?.isAssignmentExpression() ? ['left', 'right'] : ['id', 'init']).map((key) => write?.get(key) as Path | undefined)
+    return name?.node?.type === 'Identifier' && value?.node ? toolOf(value, depth + 1) : undefined
+  })
+  return values.includes(true) || (values.every((value) => value === false) && binding ? false : undefined)
+}
+
+/** Every place that gives a tool a new handler: `added.handler = run`, `[added.callback] = [run]`. With `hasTools`, also those that may. */
+export function findNewHandlers(file: unknown, hasTools: boolean): Array<{ loc?: { start: { line: number } } }> {
+  const found: Path['node'][] = []
+  traverse(file as never, {
+    'MemberExpression|OptionalMemberExpression'(path: Path) {
+      let at = path
+      while (/^(\w+Pattern|ObjectProperty|RestElement|TS\w+|ParenthesizedExpression)$/.test(at.parent.type)) at = at.parentPath as Path
+      // `added[key] = run` can be a new handler too.
+      if (at.key !== 'left' || !/^(Assignment|For)/.test(at.parent.type) || !/^(callback|handler)$/.test(keyName(path.node) ?? 'handler')) return
+      if (toolOf(path.get('object') as Path) ?? (hasTools && keyName(path.node))) found.push(path.node)
+    },
+  } as never)
+  return found
+}
+
 export interface MethodCall {
   method: string | undefined
   /** Whether the object that the method is called on is a router. */
   router: RouterStatus
+  /** Whether that object, and the first argument, is a tool that the file registers. */
+  isTool: [boolean | undefined, boolean | undefined]
   /** The path argument, if the object comes from `app.route('/x')`. */
   routePath: unknown
   /** For each argument, the function it is. */
@@ -364,7 +370,7 @@ export function findMethodCalls(file: unknown): Map<unknown, MethodCall> {
       if (!isMember(callee.node)) return
       const object = callee.get('object') as Path
       const args = path.get('arguments') as Path[]
-      calls.set(path.node, { method: keyName(callee.node), router: routerOf(object), routePath: routePathOf(object)?.node, functions: args.map((argument) => functionOf(argument)), firstArgument: args[0] && exportOf(args[0]) })
+      calls.set(path.node, { method: keyName(callee.node), router: routerOf(object), isTool: [toolOf(object), args[0] && toolOf(args[0])], routePath: routePathOf(object)?.node, functions: args.map((argument) => functionOf(argument)), firstArgument: args[0] && exportOf(args[0]) })
     },
   } as never)
   return calls

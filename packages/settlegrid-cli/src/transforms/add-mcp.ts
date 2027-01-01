@@ -1,6 +1,6 @@
-import type { ASTPath, CallExpression, JSCodeshift, MemberExpression } from 'jscodeshift'
+import type { ASTPath, CallExpression, JSCodeshift } from 'jscodeshift'
 import { buildBilledCall, monetize, usesName } from './billing.js'
-import { findMethodCalls, keyName } from './routers.js'
+import { findMethodCalls, findNewHandlers, keyName } from './routers.js'
 import { looksLikeFunction } from './shared.js'
 import type { Codemod } from './runner.js'
 
@@ -79,15 +79,12 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     const notConverted: string[] = []
     let changed = false
     let hasCallHandler = false
-    /** Whether `object` is a variable for a tool that the file registers. */
-    const isTool = (path: ASTPath, object?: { name?: string }) =>
-      path.scope?.lookup(object?.name)?.getBindings()[object?.name ?? ''].some(({ parent }: ASTPath) => /^(t|registerT)ool$/.test(calls.get((parent.node as { init?: unknown }).init)?.method ?? '')) === true
     const report = (node: { loc?: { start: { line: number } } | null }, what: string) => {
       // `monetize` parses the file without its `#!` line.
       notConverted.push(`${what} (line ${(node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0)})`)
     }
     root.find(j.CallExpression).forEach((p) => {
-      const { method = '', router, functions = [], firstArgument } = calls.get(p.node) ?? {}
+      const { method = '', router, isTool: [isTool, isFirstTool] = [], functions = [], firstArgument } = calls.get(p.node) ?? {}
       const args = p.node.arguments
       const [first] = args
       const last = args.length - 1
@@ -107,11 +104,11 @@ export const addMcpTransform: Codemod = (source, ctx) =>
         if (isCall && !hasTools && !hasCallHandler) name = 'call-tool'
         hasCallHandler ||= isCall
       } else if (/^(assign|defineProperty|defineProperties|set)$/.test(method)) {
-        looksLikeTool = isTool(p, first as object) // `Object.assign(registered, { handler: run })`
+        looksLikeTool = isFirstTool ?? (hasTools && /\b(callback|handler)\b/.test(j(p).toSource())) // `Object.assign(registered, { handler: run })`
       } else if (method === 'update') {
         // A registered tool gets a new handler, or changes that the file doesn't spell out.
         const changes = first?.type === 'ObjectExpression' ? (first.properties as Property[]) : [{}]
-        looksLikeTool = changes.some(({ key, computed, value }) => (key && !computed ? (key.name ?? key.value) === 'callback' && !/Literal$/.test(value?.type ?? '') : isTool(p, (p.node.callee as { object?: object }).object)))
+        looksLikeTool = changes.some(({ key, computed, value }) => (key && !computed ? (key.name ?? key.value) === 'callback' && !/Literal$/.test(value?.type ?? '') : isTool === true))
       }
 
       const canBill = name && isHandler && !args.some((argument) => argument.type === 'SpreadElement')
@@ -128,11 +125,8 @@ export const addMcpTransform: Codemod = (source, ctx) =>
       const name = keyName(node.object) ?? ''
       if (/^(apply|bind|call)$/.test(keyName(node) ?? '') && /^(t|registerT)ool$/.test(name)) report(node, name)
     })
-    // `registered.handler = run`, or `callback` before version 1.24 of the MCP SDK
-    root.find(j.AssignmentExpression, { left: { type: 'MemberExpression' } }).forEach((p) => {
-      const isTheHandler = /^(callback|handler)$/.test(keyName(p.node.left) ?? 'handler') // `registered[key] = run` can be
-      if (isTheHandler && isTool(p, (p.node.left as MemberExpression).object as object)) report(p.node, 'a new handler')
-    })
+    // It is named `callback` before version 1.24 of the MCP SDK.
+    for (const node of findNewHandlers(root.get().node, hasTools)) report(node, 'a new handler')
 
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
     const comment = 'Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.'

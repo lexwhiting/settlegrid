@@ -492,12 +492,12 @@ app.listen(3000)
     ["const a = new McpServer(info); a['registerTool']('x', {}, run)", "billed(run, { method: 'x'"], ["const NAME = 'x'; export const add = (s: McpServer) => { s!.tool(NAME, run) }", 'billed(run, { method: NAME'],
     ["export const add = (s: McpServer) => { s.tool(NAME, run) }", 'billed(run, { method: toolName'], ["export const add = (s: McpServer) => { return s.tool(tools.x.name, run) }", 'billed(run, { method: toolName'],
     ["const toolName = 1; const a = new McpServer(info); a.tool(names[i++], run)", 'billed(run, { method: toolName2'],
-    ["class A { server = new McpServer(info); init() { this.server?.tool('x', run) } }", "billed(run, { method: 'x'"], ["server.setRequestHandler(Call, run)", "billed(run, { method: 'call-tool'"],
+    ["class A { server: McpServer = new McpServer(info); init() { this.server?.tool('x', run) } }", "billed(run, { method: 'x'"], ["server.setRequestHandler(Call, run)", "billed(run, { method: 'call-tool'"],
     ["server.setRequestHandler('tools/call', run)", "billed(run, { method: 'call-tool'"],
   ])('add-mcp: bills the tool in %j', (source, billed) => expect(mcp(source)).toEqual({ billed: [billed], reports: [] }))
 
   it.each([
-    ["server.tool('x', run)", 'tool'], ["class A extends McpServer { add() { this.tool('x', run) } }", 'tool'], ["const a = new McpServer(info); a.tool(...tool)", 'tool'],
+    ["server.tool('x', run)", 'tool'], ["class A extends McpServer { add() { this.tool('x', run) } }", 'tool'], ["const a = new McpServer(info); a.tool(...tool)", 'tool'], ["class A { server = new McpServer(info); init() { this.server.tool('x', run) } }", 'tool'],
     ["export const add = (s: McpServer) => s.tool(NAME, run)", 'tool'], ["const a = new McpServer(info); if (on) a.tool(tools.x.name, run)", 'tool'],
     ["const a = new McpServer(info); f(g(), a.tool(names[i++], run))", 'tool'], ["const a = new McpServer(info); a.experimental.tasks.registerToolTask('x', {}, run)", 'registerToolTask'],
     ["registered.update({ callback: run as any })", 'update'], ["registered.update({ 'callback': run })", 'update'], ["registered.update({ callback() { return { content: [] } } })", 'update'],
@@ -506,18 +506,6 @@ app.listen(3000)
     ["const own = { CallToolRequestSchema: z.object({ method: z.literal('tools/list') }) }; server.setRequestHandler(own.CallToolRequestSchema, run)", 'setRequestHandler'], ["s.tool('x', run as any)", 'tool'],
     ["s.tool(...tool)", 'tool'], ["const a = new McpServer(info); on && a.registerTool(defs[i++].name, {}, run)", 'registerTool'],
   ])('add-mcp: lists what it does not convert in %j', (source, method) => expect(mcp(source)).toEqual({ billed: [], reports: [`these look like tools but are not converted: ${method}() (line 3)`] }))
-
-  it.each([
-    'init() { this.server = other; ADD }', 'init() { this.server ||= other; ADD }', "init() { this['server'] = other; ADD }", 'init() { this[key] = other; ADD }', 'init() { [this.server] = list; ADD }',
-    'init() { ({ a: this.server = 1 } = other); ADD }', 'init() { for (this.server of list) ADD }', 'init() { Object.assign(this, other); ADD }', 'init() { (this as any).server = other; ADD }',
-    'init() { ADD } } const a = new A(); a.server = other; {', 'init() { ADD } } const b = (self: A) => { delete self.server; ',
-    'init() { Object.assign(this as any, { server: other }); ADD }', "init() { Reflect.set((this as unknown as A)!, 'server', other); ADD }", 'init() { (this as any)[key] = other; ADD }', "init() { this!['server' as string] = other; ADD }",
-    'init() { const self = this; self[key] = other; ADD }', 'init() { reset(this); ADD }', 'init() { reset.call(this, other); ADD }', 'init() { [this][0][key] = other; ADD }',
-  ])('add-mcp: does not bill a tool of a class field that is set again in %j', (body) => {
-    const add = (rest: string) => mcp(`class A { server = new McpServer(info); ${rest.replace('ADD', "this.server.tool('x', run)")} }`)
-    expect(add(body)).toEqual({ billed: [], reports: ['these look like tools but are not converted: tool() (line 3)'] })
-    expect(add('init() { const { server } = this; this.name = 1; this.cache[key] = server; this.server.x = 1; f(!this.server, (this as any).run.bind(this)); ADD }').billed).toHaveLength(1)
-  })
 
   it.each([
     ['a tool once when its server also has a handler for all calls', "const a = new McpServer(info); a.tool('x', run)\na.server", 'x'],
@@ -536,9 +524,12 @@ app.listen(3000)
 
   it('add-mcp: lists a method that is passed on', () => expect(mcp('const add = server.registerTool.bind(server)\nserver.tool.call(server, x)').reports.join()).toContain('registerTool (line 3), tool (line 4)'))
 
-  it.each(['added.update(changes)', 'added.update({ ...changes })', 'added.update({ [key]: run })', 'added.handler = run', 'added.callback = run', "added['handler'] = run", "added['callback'] = run", 'added[key] = run', 'Object.assign(added, { handler: run })', "Reflect.set(added, 'handler', run)"])('add-mcp: lists a new handler for a tool that is billed: %s', (change) => {
-    const { billed, reports } = mcp(`const added = new McpServer(info).registerTool('x', {}, run)\n${change}; added.update({ title: 'X' })`)
-    expect([billed.length, reports.join()]).toEqual([1, expect.stringMatching(/not converted: ((update|assign|set)\(\)|a new handler) \(line 4\)$/)])
+  it.each(['added.update(changes)', 'added.update({ ...changes })', 'added.update({ [key]: run })', 'added.handler = run', 'added.callback = run', "added['handler'] = run", "added['callback'] = run", 'added[key] = run', 'Object.assign(added, { handler: run })', "Reflect.set(added, 'handler', run)",
+    '(added as any).handler = run', '[added.handler] = [run]', '({ run: (added as any)!.handler = log } = runs)', 'for (added.handler of runs) log()', '[...added[key]] = runs', 'const alias = added as any; alias.handler = run', 'let later; later = <any>added; later.handler = run', 'all.added.handler = run', 'const { x } = { x: added }; x.handler = run', 'let x; ({ x } = { x: added }); x.handler = run', 'Object.assign(all.added, { handler: run })', 'const set = (tool) => { tool.handler = run }', 'Object.assign(added as any, { handler: run })', '(added as any).update(changes)'])('add-mcp: lists a new handler for a tool that is billed: %s', (change) => {
+    for (const cast of ['', ' as any', '!']) {
+      const { billed, reports } = mcp(`const added = new McpServer(info).registerTool('x', {}, run)${cast};\n${change}; added.update({ title: 'X' }); this.handler = exports.handler = module.exports.handler = run; const view = {}; view.handler = run`)
+      expect([billed.length, reports.join()]).toEqual([1, expect.stringMatching(/not converted: ((update|assign|set)\(\)|a new handler) \(line 4\)$/)])
+    }
   })
 
   it('add-mcp: leaves other calls alone', () => expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); hash.update({ ...data }); view.handler = run; s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x'); program.tool('x', 'text'); expect(server.registerTool).toHaveBeenCalled()")).toEqual({ billed: [], reports: [] }))
