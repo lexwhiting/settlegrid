@@ -87,6 +87,7 @@ beforeAll(async () => {
       balance_cents integer NOT NULL DEFAULT 0, current_period_spend_cents integer NOT NULL DEFAULT 0,
       spending_limit_cents integer, spending_limit_period text, period_reset_at timestamptz
     );
+    CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text NOT NULL, event_type text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE api_keys (
       id uuid PRIMARY KEY, consumer_id uuid NOT NULL, tool_id uuid NOT NULL, key_hash text NOT NULL,
       status text NOT NULL DEFAULT 'active', is_test_key boolean NOT NULL DEFAULT false,
@@ -110,7 +111,7 @@ async function setup(credit: { tool?: number; general?: number }, opts: { cache?
   // Caching is on unless a tool turns it off, so "cached" is the default configuration.
   const pricing = JSON.stringify({ defaultCostCents: opts.price ?? 5, ...(opts.cache ? {} : { cacheTtlSeconds: 0 }) })
   await pg.exec(`
-    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
+    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, processed_webhook_events, invocations;
     INSERT INTO developers (id, slug) VALUES ('${DEV}', 'dev'), ('${BACKUP_DEV}', 'backup-dev');
     INSERT INTO tools (id, developer_id, slug, name, category, proxy_endpoint, pricing_config) VALUES
       ('${TOOL}', '${DEV}', 'demo', 'Demo', 'search', 'https://main.example', '${pricing}'),

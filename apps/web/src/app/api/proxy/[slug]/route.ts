@@ -275,7 +275,7 @@ async function authenticateProxyRequest(
     }
   }
 
-  storeKeyUse(row.keyId, row.consumerId)
+  void storeKeyUse(row.keyId)
 
   return {
     ok: true,

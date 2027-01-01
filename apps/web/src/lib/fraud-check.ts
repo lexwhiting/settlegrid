@@ -5,7 +5,7 @@ import { db } from './db'
 import { apiKeys, consumers, developers, invocations, tools } from './db/schema'
 import { suspiciousActivityEmail } from './email'
 import { claimDailyWarning, detectFraud, planLimit, type FraudResult, type PastUsage, type Plan } from './fraud'
-import { isOwn, ownNotes } from './key-checks'
+import { isOwn, ownNotes, storeRefusal } from './key-checks'
 import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
 
@@ -24,10 +24,11 @@ export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons 
     logger.warn('fraud.flagged', { ...call, riskScore, reasons })
     finishAfterReply('sdk.fraud_warning', warnBuyer(call, riskScore, reasons))
   }
-  await db
+  const result = db
     .update(invocations)
     .set({ metadata: sql`jsonb_set(${invocations.metadata}, '{settlegrid}', (${invocations.metadata} -> 'settlegrid') - 'fraudCheck' || ${JSON.stringify({ refusedUntil })}::jsonb)`, ...(flagged ? { isFlagged: true } : {}) })
     .where(and(eq(invocations.id, call.id), isOpen))
+  await Promise.all([result, refusedUntil && storeRefusal(call.consumerId, refusedUntil)])
 }
 
 /** Once a day per buyer. Critical, so it doesn't depend on the buyer's email preferences. */

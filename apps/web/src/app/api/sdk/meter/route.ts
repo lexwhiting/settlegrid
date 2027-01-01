@@ -240,7 +240,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
             .for('no key update')
       const remainingBalanceCents = (fromTool ? held.balanceCents : (general?.cents ?? 0)) - costCents
 
-      const admission = await admitCharge(tx, consumerId, keyInfo?.lastUsedAt)
+      const admission = await admitCharge(tx, consumerId, body.keyId, keyInfo?.lastUsedAt)
       // Stored before any money moves, so a repeated call stops here.
       const id = body.idempotencyKey ? invocationIdFor(body.keyId, body.idempotencyKey) : randomUUID()
       const [invocation] = await tx
@@ -270,7 +270,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
         const [first] = await tx.select().from(invocations).where(eq(invocations.id, id))
         if (first?.method !== body.method || first.costCents !== costCents) return 'KEY_REUSED' as const
         const stored = first.metadata as { remainingBalanceCents?: number } | null
-        return { id, remainingBalanceCents: stored?.remainingBalanceCents ?? 0, isFlagged: first.isFlagged, isRepeat: true, checkAgain: false }
+        return { id, remainingBalanceCents: stored?.remainingBalanceCents ?? 0, isFlagged: first.isFlagged, isRepeat: true, checkAgain: !!admission.refused || admission.checkAgain }
       }
       if (admission.refused) throw new ChargeRefused(admission.refused)
 

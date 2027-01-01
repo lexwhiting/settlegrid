@@ -2,6 +2,7 @@
  * What the fraud check does to charges on the SDK path: the real routes, fraud check, SDK, proxy and anomaly detection job on
  * pglite. Redis is a stand-in that expires keys by the faked clock. Rate limits, key hashing, email and logging are faked.
  */
+import { randomUUID } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
@@ -94,6 +95,7 @@ import { POST as proxy } from '@/app/api/proxy/[slug]/route'
 import { GET as detectAnomalies } from '@/app/api/cron/anomaly-detection/route'
 import { invocations } from '@/lib/db/schema'
 import { detectFraud } from '@/lib/fraud'
+import { closeFraudCheck } from '@/lib/fraud-check'
 import { safeFetch } from '@/lib/safe-egress'
 import { logger } from '@/lib/logger'
 import { sendNotificationEmail } from '@/lib/notifications'
@@ -114,6 +116,7 @@ beforeAll(async () => {
     CREATE TABLE consumers (id uuid PRIMARY KEY, email text, global_balance_cents integer NOT NULL DEFAULT 0);
     CREATE TABLE consumer_tool_balances (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid, tool_id uuid,
       balance_cents integer NOT NULL, spending_limit_cents integer, spending_limit_period text, current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz);
+    CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text NOT NULL, event_type text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE api_keys (id uuid PRIMARY KEY, consumer_id uuid, tool_id uuid, key_hash text, status text DEFAULT 'active', is_test_key boolean DEFAULT false, ip_allowlist jsonb, last_used_at timestamptz, created_at timestamptz DEFAULT now());
     CREATE TABLE invocations (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tool_id uuid, consumer_id uuid, api_key_id uuid,
       method text, cost_cents integer, latency_ms integer, status text, session_id text, is_test boolean DEFAULT false,
@@ -129,7 +132,7 @@ beforeEach(async () => {
   Object.assign(holder, { isStoreDown: false, isStoreSilent: false, sendsTwice: false, late: null, stuckResults: 0 })
   vi.mocked(sendNotificationEmail).mockClear()
   await pg.exec(`
-    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
+    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, processed_webhook_events, invocations;
     INSERT INTO developers (id) VALUES ('${DEV}'); INSERT INTO consumers (id, email) VALUES ('${BUYER}', 'buyer@example.com');
     INSERT INTO tools (id, developer_id, slug, pricing_config) VALUES ('${TOOL}', '${DEV}', 'my-tool', '{"defaultCostCents":5}');
     INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
@@ -499,6 +502,8 @@ describe('the fraud check on the SDK path', () => {
     const before = await books()
     expect([await answer(), await books(), holder.entries.get(`fraud:rate:${BUYER}:200`)?.value]).toEqual([first, before, 401])
     vi.setSystemTime(Date.now() + 61_000)
+    expect(await answer()).toEqual(first) // the key has not passed a check since
+    expect((await checkKey()).status).toBe(200)
     expect(await answer()).not.toHaveProperty('rateLimited')
   })
 
@@ -551,18 +556,21 @@ describe('a paid charge needs a key that passed a check', () => {
     return [response.status, code ?? !!rateLimited]
   }
   const pass = (seconds: number) => vi.setSystemTime(Date.now() + seconds * 1000)
-  const lastCheck = async () => (await pg.query<{ at: Date | null }>(`SELECT last_used_at AS at FROM api_keys WHERE id = '${KEY_ID}'`)).rows[0].at?.getTime() ?? null
+  const lastCheck = async () => (await pg.query<{ at: Date }>(`SELECT processed_at AS at FROM processed_webhook_events WHERE event_id = 'key-check:${KEY_ID}'`)).rows[0]?.at.getTime()
+  const lastUse = async () => (await pg.query<{ at: Date | null }>(`SELECT last_used_at AS at FROM api_keys WHERE id = '${KEY_ID}'`)).rows[0].at?.getTime()
   const untouched = { buyer: 10000, developer: 0, calls: 0, flagged: 0 }
   /** Adds a second tool with a key and credit of the same buyer. */
   const addOther = () => pg.exec(`INSERT INTO tools (id, developer_id, slug, proxy_endpoint, pricing_config) VALUES ('${OTHER_TOOL}', '${DEV}', 'other', NULL, '{"defaultCostCents":5}');
     INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${OTHER_KEY_ID}', '${BUYER}', '${OTHER_TOOL}', '${OTHER_KEY}', to_timestamp(${Date.now() / 1000}));
     INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${OTHER_TOOL}', 10000);`)
-  /** The key passes a check, and then the buyer's key checks are refused, for a call that the database has a note of. */
-  async function refuseBuyer(buyer = BUYER) {
+  /** The key passes a check, and then the buyer's key checks are refused, for a call that was stored so many seconds ago. */
+  async function refuseBuyer(buyer = BUYER, ago = 0) {
     expect((await checkKey()).status).toBe(200)
     pass(1)
+    const callId = randomUUID()
     await pg.exec(`INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, metadata, created_at)
-      SELECT id, '${TOOL}', '${buyer}', '${KEY_ID}', 'search', 5, jsonb_build_object('settlegrid', jsonb_build_object('id', id, 'refusedUntil', ${Date.now() + 60_000})), to_timestamp(${Date.now() / 1000}) FROM (SELECT gen_random_uuid() AS id) AS made`)
+      VALUES ('${callId}', '${TOOL}', '${buyer}', '${KEY_ID}', 'search', 5, '{"settlegrid":{"id":"${callId}","fraudCheck":{}}}', to_timestamp(${Date.now() / 1000 - ago}))`)
+    await closeFraudCheck({ ...call, id: callId, consumerId: buyer, developerId: DEV }, { flagged: true, riskScore: 96, reasons: [], signals: [] }, Date.now() + 60_000)
   }
   const taken = async () => (await pg.query<{ n: number }>(`SELECT count(*)::int AS n FROM invocations WHERE metadata #> '{settlegrid,refusedUntil}' IS NULL`)).rows[0].n
 
@@ -610,8 +618,7 @@ describe('a paid charge needs a key that passed a check', () => {
     for (let i = 0; i < 50; i++) expect((await send('meter-with-metadata'))[0]).toBe(200)
     pass(3598)
     expect(await send('meter-with-metadata')).toEqual([429, 'FRAUD_DETECTED'])
-    await pg.exec(`UPDATE api_keys SET last_used_at = to_timestamp(${start / 1000 + 10})`) // as if the check was just before a refusal
-    await pg.exec(`UPDATE invocations SET metadata = jsonb_set(metadata, '{settlegrid,refusedUntil}', '${start + 80_000}') WHERE metadata #> '{settlegrid,refusedUntil}' IS NOT NULL`)
+    await pg.exec(`UPDATE processed_webhook_events SET processed_at = to_timestamp(${start / 1000} + CASE WHEN event_id LIKE 'key-check:%' THEN 10 ELSE 80 END)`) // as if the check was just before a refusal
     pass(3)
     expect(await send('meter-with-metadata')).toEqual([200, true])
   })
@@ -626,29 +633,89 @@ describe('a paid charge needs a key that passed a check', () => {
     expect([await send('meter-with-metadata', { metadata }), await send('meter-with-metadata', { costCents: 0, metadata }), await send('meter')]).toEqual([[200, false], [200, false], [200, false]])
   })
 
-  it('a refused key check does not count, and neither does the key being used in another way while checks are refused', async () => {
-    await pg.exec(`UPDATE tools SET proxy_endpoint = 'https://tool.example', name = 'Mine', pricing_config = '{"defaultCostCents":20000}'; UPDATE api_keys SET key_hash = 'sg_test_live_fraud_check_key'`)
+  it('counts a refusal from when it was decided, however long ago its call was stored', async () => {
+    await refuseBuyer(BUYER, 3 * 3600)
+    for (let i = 0; i < 50; i++) expect(await send('meter')).toEqual([200, true])
+    expect(await send('meter')).toEqual([429, 'FRAUD_DETECTED'])
+  })
+
+  it('a check that the scheduled job does later flags the call, and refuses nothing', async () => {
+    await checkKey()
+    await pg.exec(`UPDATE api_keys SET created_at = now() - interval '73 hours'`)
+    for (const [count, cents, notes] of [[24_400, 1, {}], [1, 2000, { fraudCheck: { keyLastUsedAt: null } }]] as const) {
+      await pg.exec(`INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, metadata, created_at)
+        SELECT id, '${TOOL}', '${BUYER}', '${KEY_ID}', 'search', ${cents}, jsonb_build_object('settlegrid', jsonb_build_object('id', id) || '${JSON.stringify(notes)}'), now() - interval '72 hours' FROM (SELECT gen_random_uuid() AS id FROM generate_series(1, ${count})) AS made`)
+    }
+    await detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
+    expect(await books()).toMatchObject({ flagged: 1 })
+    expect([await send('meter'), (await checkKey()).status]).toEqual([[200, false], 200])
+  })
+
+  it('a repeat of a charge, sent since its answer was lost, is told to check the key again too, and moves no money', async () => {
+    const answers = []
+    await checkKey()
+    for (const [seconds, idempotencyKey] of [[1799, 'call-number-1'], [0, 'call-number-1'], [2, 'call-number-2'], [0, 'call-number-2'], [1, 'call-number-2'], [1799, 'call-number-2']] as const) {
+      pass(seconds)
+      answers.push([await send('meter', { idempotencyKey }), (await books() as { calls: number }).calls])
+    }
+    expect(answers).toEqual([[[200, false], 1], [[200, false], 1], [[200, true], 2], [[200, true], 2], [[200, true], 2], [[200, true], 2]])
+    expect(await books()).toMatchObject({ buyer: 10000 - 2 * 5, developer: 2 * 5 })
+  })
+
+  describe('only the key check counts as one', () => {
     const KEY_OF_BOTH = 'sg_test_live_fraud_check_key'
-    const uses = {
-      'a key check': () => validateKey(post('validate-key', { apiKey: KEY_OF_BOTH, toolSlug: 'my-tool' })),
-      'the test key check': () => validateTestKey(post('test-validate', { apiKey: KEY_OF_BOTH, toolSlug: 'my-tool' })),
-      'the proxy': () => proxy(new NextRequest('https://settlegrid.ai/api/proxy/my-tool', { method: 'POST', headers: { 'x-api-key': KEY_OF_BOTH }, body: '{}' }), { params: Promise.resolve({ slug: 'my-tool' }) }),
-    }
-    await uses['a key check']()
-    const checked = await lastCheck()
-    expect(checked).toBe(start)
-    pass(1)
-    await pg.exec(`INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, metadata) VALUES ('${id(8)}', '${TOOL}', '${BUYER}', '${KEY_ID}', 'search', 5, '{"settlegrid":{"id":"${id(8)}","refusedUntil":${Date.now() + 60_000}}}')`)
-    expect((await uses['a key check']()).status).toBe(429)
-    expect((await uses['the test key check']()).status).toBe(200)
-    expect((await uses['the proxy']()).status).toBe(402)
-    expect(await lastCheck()).toBe(checked)
-    for (const use of Object.values(uses)) {
-      pass(61)
+    const inBoth = (path: string, body: object) => new NextRequest(`https://settlegrid.ai/api/${path}`, { method: 'POST', headers: { 'x-api-key': KEY_OF_BOTH }, body: JSON.stringify(body) })
+    const pair = { apiKey: KEY_OF_BOTH, toolSlug: 'my-tool' }
+    const check = async () => (await validateKey(inBoth('sdk/validate-key', pair))).status
+    /** Another use of the key: with the proxy, which the buyer has no credit for, and with the test key check. */
+    const otherUses = [
+      ['a failed proxy request', 402, async () => (await proxy(inBoth('proxy/my-tool', {}), { params: Promise.resolve({ slug: 'my-tool' }) })).status],
+      ['the test key check', 200, async () => (await validateTestKey(inBoth('sdk/test-validate', pair))).status],
+    ] as const
+    const uses = async (answer: number, request: () => Promise<number>) => {
       const usedAt = Date.now()
-      await use()
-      await vi.waitFor(async () => expect(await lastCheck()).toBe(usedAt))
+      expect(await request()).toBe(answer)
+      await vi.waitFor(async () => expect(await lastUse()).toBe(usedAt))
+      vi.setSystemTime(usedAt) // waiting moves the faked clock
     }
+    beforeEach(() => pg.exec(`UPDATE tools SET proxy_endpoint = 'https://tool.example', name = 'Mine', pricing_config = '{"defaultCostCents":20000}'; UPDATE api_keys SET key_hash = '${KEY_OF_BOTH}'`).then(() => {}))
+
+    it.each(otherUses)('not %s, for a key that never passed one', async (_name, answer, request) => {
+      for (let i = 0; i < 2; i++) {
+        await uses(answer, request)
+        for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path, {}, KEY_OF_BOTH)).toEqual([403, 'KEY_CHECK_REQUIRED'])
+        pass(1)
+      }
+      expect(await books()).toEqual(untouched)
+      expect(await check()).toBe(200)
+      expect(await send('meter', {}, KEY_OF_BOTH)).toEqual([200, false])
+    })
+
+    it.each(otherUses)('not %s, after a refusal, also when the refusal has ended', async (_name, answer, request) => {
+      await pg.exec(`UPDATE api_keys SET key_hash = '${KEY}'`)
+      await refuseBuyer()
+      await pg.exec(`UPDATE api_keys SET key_hash = '${KEY_OF_BOTH}'`)
+      for (let i = 0; i < 50; i++) expect(await send('meter', {}, KEY_OF_BOTH)).toEqual([200, true])
+      for (const seconds of [1, 60, 600]) {
+        pass(seconds)
+        if (seconds === 1) expect(await check()).toBe(429)
+        await uses(answer, request)
+        expect(await send('meter', {}, KEY_OF_BOTH)).toEqual([429, 'FRAUD_DETECTED'])
+      }
+      expect(await lastCheck()).toBe(start)
+      expect(await check()).toBe(200)
+      expect(await send('meter', {}, KEY_OF_BOTH)).toEqual([200, false])
+    })
+
+    it.each(otherUses)('a key that was used before the release keeps the time of that use, and %s does not change it', async (_name, answer, request) => {
+      await pg.exec(`UPDATE api_keys SET last_used_at = to_timestamp(${start / 1000 - 1700})`)
+      expect(await send('meter', {}, KEY_OF_BOTH)).toEqual([200, false])
+      await uses(answer, request)
+      expect(await lastCheck()).toBe(start - 1_700_000)
+      pass(1901)
+      await uses(answer, request)
+      expect(await send('meter', {}, KEY_OF_BOTH)).toEqual([403, 'KEY_CHECK_REQUIRED'])
+    })
   })
 
   it('stores a check as of when it began, before the answer, and never an earlier one over a later one', async () => {

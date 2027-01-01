@@ -13,6 +13,7 @@ const { mockDb, mockCheckRateLimit } = vi.hoisted(() => {
     update: vi.fn(),
     set: vi.fn(),
     innerJoin: vi.fn(),
+    onConflictDoUpdate: vi.fn(),
     then: vi.fn(),
     catch: vi.fn(),
   }
@@ -34,6 +35,7 @@ vi.mock('@/lib/db', () => ({
 }))
 
 vi.mock('@/lib/db/schema', () => ({
+  processedWebhookEvents: { eventId: 'event_id', processedAt: 'processed_at' },
   invocations: {},
   apiKeys: {
     id: 'id',

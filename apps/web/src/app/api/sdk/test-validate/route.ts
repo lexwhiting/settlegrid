@@ -67,7 +67,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     }
 
     // Test mode: always valid, no real balance check
-    storeKeyUse(row.keyId, row.consumerId)
+    void storeKeyUse(row.keyId)
 
     return successResponse({
       valid: true,

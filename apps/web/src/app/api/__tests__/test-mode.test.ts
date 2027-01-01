@@ -15,6 +15,7 @@ const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockHashApiKey, mo
     innerJoin: vi.fn(),
     transaction: vi.fn(),
     onConflictDoNothing: vi.fn(),
+    onConflictDoUpdate: vi.fn(),
     for: vi.fn(),
     then: vi.fn(),
     catch: vi.fn(),
@@ -50,6 +51,7 @@ vi.mock('@/lib/db', () => ({
 }))
 
 vi.mock('@/lib/db/schema', () => ({
+  processedWebhookEvents: { eventId: 'event_id', processedAt: 'processed_at' },
   consumers: { id: 'id', globalBalanceCents: 'global_balance_cents' },
   apiKeys: {
     id: 'id',

@@ -99,6 +99,7 @@ beforeAll(async () => {
     CREATE TABLE consumer_tool_balances (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid NOT NULL,
       tool_id uuid NOT NULL, balance_cents integer NOT NULL, spending_limit_cents integer, spending_limit_period text,
       current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz);
+    CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text NOT NULL, event_type text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE api_keys (id uuid PRIMARY KEY, consumer_id uuid NOT NULL, tool_id uuid NOT NULL, key_hash text NOT NULL,
       status text NOT NULL DEFAULT 'active', is_test_key boolean NOT NULL DEFAULT false, ip_allowlist jsonb,
       last_used_at timestamptz, created_at timestamptz NOT NULL DEFAULT now());
@@ -129,7 +130,7 @@ beforeEach(async () => {
   providerCalls = 0
   providerIsDown = creditGoesAfterCheck = firstReplyIsLost = false
   await pg.exec(`
-    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
+    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, processed_webhook_events, invocations;
     INSERT INTO developers (id) VALUES ('${DEV}');
     INSERT INTO tools (id, developer_id, slug) VALUES ('${TOOL}', '${DEV}', 'my-tool');
     INSERT INTO consumers (id) VALUES ('${BUYER}');

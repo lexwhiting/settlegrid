@@ -157,7 +157,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
       if (costCents > leftInPeriodCents(held)) return 'BUDGET_EXCEEDED' as const
       if (!held || held.balanceCents < costCents) return 'INSUFFICIENT_CREDITS' as const
 
-      const admission = await admitCharge(tx, consumerId, keyRow.lastUsedAt)
+      const admission = await admitCharge(tx, consumerId, body.keyId, keyRow.lastUsedAt)
       if (admission.refused) return admission.refused
       const id = randomUUID()
       const [invocation] = await tx
