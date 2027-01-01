@@ -14,7 +14,7 @@
  * LedgerEntry type + validator.
  */
 
-import { createHash } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import { db } from '@/lib/db'
 import { accounts, ledgerEntries } from '@/lib/db/schema'
 import { eq, and, or, isNull, sql } from 'drizzle-orm'
@@ -468,6 +468,22 @@ export async function recordSettlementEntry(
       }).onConflictDoNothing()
     },
   )
+}
+
+/**
+ * {@link recordSettlementEntry} for a payment that may be used once. True for the one call whose
+ * entry is in the ledger; false if the payment has an entry already, also from a call that runs
+ * at the same time. The entry carries a mark of its call, and only the first is kept.
+ */
+export async function recordSettlementOnce(input: RailSettlementRow): Promise<boolean> {
+  const call = randomUUID()
+  await recordSettlementEntry({ ...input, metadata: { ...input.metadata, call } })
+  const [kept] = await db
+    .select({ metadata: ledgerEntries.metadata })
+    .from(ledgerEntries)
+    .where(eq(ledgerEntries.id, settlementEntryId(input.invocationId)))
+    .limit(1)
+  return (kept?.metadata as { call?: string } | null)?.call === call
 }
 
 /**

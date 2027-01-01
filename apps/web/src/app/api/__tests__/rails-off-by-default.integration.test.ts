@@ -1,6 +1,6 @@
 /**
- * ACP is off. AP2 stays off until its switch is exactly "true". Both also when their keys are
- * set. Real routes, adapters, credentials, queries and ledger on pglite, with a test-only SQL
+ * The proxy refuses ACP and AP2, whichever keys and switches are set. The other AP2 routes stay
+ * off until the AP2 switch is exactly "true". Real routes, adapters, credentials, queries and ledger on pglite, with a test-only SQL
  * fixture. Redis and the outside servers are stand-ins. No settlement switch or key is set in
  * the environment: lib/env's readers stand in for the keys, and for a switch that is on.
  */
@@ -14,7 +14,8 @@ const H = vi.hoisted(() => ({
   db: null as unknown,
   /** Every outside server that was called. */
   called: [] as string[],
-  after: [] as Promise<unknown>[],
+  /** Whether the ACP and AP2 keys are set. */
+  hasKeys: true,
   /** Whether AP2 is on. If not, the real reader is asked, which finds nothing set. */
   isAp2On: false,
   /** The proxy's routing mode: the adapter registry, or the older chain of checks. */
@@ -31,18 +32,14 @@ vi.mock('@/lib/env', async (original) => {
   const env = await original<typeof import('@/lib/env')>()
   return {
     ...env,
-    isAcpEnabled: () => true,
+    isAcpEnabled: () => H.hasKeys,
     getAcpStripeKey: () => 'sk_test_fake',
-    isAp2Enabled: () => true,
+    isAp2Enabled: () => H.hasKeys,
     getAp2SigningSecret: () => H.secret,
     useUnifiedAdapters: () => H.unified,
     isAp2SettlementEnabled: () => H.isAp2On || env.isAp2SettlementEnabled(),
   }
 })
-vi.mock('next/server', async (original) => ({
-  ...(await original<typeof import('next/server')>()),
-  after: (task: () => Promise<unknown>) => void H.after.push(Promise.resolve(task())),
-}))
 vi.mock('@/lib/redis', () => ({ getRedis: () => ({}), tryRedis: async () => null }))
 vi.mock('@/lib/rate-limit', () => ({
   getClientIp: () => '192.0.2.1',
@@ -95,7 +92,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   H.called = []
-  H.after = []
+  H.hasKeys = true
   H.isAp2On = false
   H.unified = true
   vi.mocked(logger.info).mockClear()
@@ -109,7 +106,8 @@ beforeEach(async () => {
     TRUNCATE developers, tools, invocations, ledger_entries;
     INSERT INTO developers (id) VALUES ('${DEV}');
     INSERT INTO tools (id, developer_id, slug, name, proxy_endpoint, pricing_config) VALUES
-      ('${TOOL}', '${DEV}', 'demo', 'Demo', 'https://main.example', '{"defaultCostCents":200}');
+      ('${TOOL}', '${DEV}', 'demo', 'Demo', 'https://main.example', '{"defaultCostCents":200}'),
+      ('${TOOL.replace('1', '2')}', '${DEV}', 'demo-2', 'Demo 2', 'https://main.example', '{"defaultCostCents":200}');
   `)
 })
 
@@ -122,21 +120,18 @@ afterAll(async () => {
 const post = (body: object, headers: Record<string, string> = {}) =>
   new NextRequest('https://settlegrid.ai/', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
 
-async function viaProxy(headers: Record<string, string>) {
-  const reply = await proxy(post({ q: 1 }, headers), { params: Promise.resolve({ slug: 'demo' }) })
-  await Promise.all(H.after)
-  return reply
-}
+const viaProxy = (headers: Record<string, string>) => proxy(post({ q: 1 }, headers), { params: Promise.resolve({ slug: 'demo' }) })
 /** How the proxy has routed its requests. */
 const routes = () => vi.mocked(logger.info).mock.calls.flatMap(([what, details]) => (what === 'proxy.dispatch' ? [details?.path] : []))
 const MODES = ['unified-adapter', 'legacy-13-branch']
-/** Every header that marks a request as ACP. */
+/** Every header that marks a request as ACP or AP2. */
 const ACP_HEADERS = ['x-acp-token: cs_1', 'x-acp-session-id: cs_1', 'x-settlegrid-protocol: acp', 'authorization: Bearer acp_1']
+const AP2_HEADERS = ['x-ap2-credential: VDC', 'x-ap2-mandate: m_1', 'x-settlegrid-protocol: ap2', 'authorization: Bearer ap2_VDC']
 const one = async (query: string) => (await pg.query<{ v: number }>(query)).rows[0].v
 const earned = () => one('SELECT balance_cents v FROM developers')
 const callsRecorded = () => one('SELECT count(*)::int v FROM invocations')
 
-const ledger = async () => (await pg.query('SELECT operation_id, account_id, rail, amount_cents, settlement_status, settled_at IS NOT NULL AS is_settled FROM ledger_entries ORDER BY operation_id')).rows
+const ledger = async () => (await pg.query('SELECT operation_id, description, account_id, rail, amount_cents, settlement_status, settled_at IS NOT NULL AS is_settled FROM ledger_entries ORDER BY operation_id')).rows
 
 const provision = () =>
   skills(post({
@@ -146,7 +141,13 @@ const provision = () =>
 /** A correctly signed credential, made without the route. */
 const made = (amountCents: number) => provisionCredentials(BUYER, 'settlegrid_balance', amountCents, 'USD', 'settlegrid_platform')
 const credential = () => made(500).vdc
-const ap2Call = () => ({ protocol: 'ap2', toolSlug: 'demo', method: 'default', paymentContext: { payment: { type: 'vdc', proof: credential() } } })
+const ap2Call = (toolSlug = 'demo', method = 'default', proof = credential()) => ({ protocol: 'ap2', toolSlug, method, paymentContext: { payment: { type: 'vdc', proof } } })
+/** How a settle request is answered. */
+const settled = async (body: object) => {
+  const reply = await settle(post(body))
+  const { status, code, operationId } = await reply.json()
+  return { http: reply.status, is: status ?? code, operationId }
+}
 
 it.each([
   [undefined, false], ['', false], ['false', false], ['1', false], ['TRUE', false], [' true', false], ['true', true],
@@ -155,14 +156,20 @@ it.each([
   expect(isAp2SettlementEnabled(value)).toBe(on)
 })
 
-describe('when the switches are not set', () => {
-  it.each(MODES.flatMap((route) => ACP_HEADERS.map((header) => [route, header])))('a paid ACP checkout is refused before Stripe or the tool is called (%s, %s)', async (route, header) => {
-    H.unified = route === 'unified-adapter'
-    const reply = await viaProxy(Object.fromEntries([header.split(': ')]))
+describe.each([
+  ['its keys are not set', false, false], ['its keys are set', true, false], ['its keys and the AP2 switch are set', true, true],
+])('the proxy refuses a rail when %s', (_case, hasKeys, isAp2On) => {
+  it.each(MODES.flatMap((route) => [...ACP_HEADERS.map((header) => ['ACP', route, header]), ...AP2_HEADERS.map((header) => ['AP2', route, header])]))('%s: before Stripe or the tool is called (%s, %s)', async (rail, route, header) => {
+    const sent = header.replace('VDC', credential())
+    Object.assign(H, { hasKeys, isAp2On, unified: route === 'unified-adapter' })
+    const reply = await viaProxy(Object.fromEntries([sent.split(': ')]))
     expect(routes()).toEqual([route])
-    expect([reply.status, (await reply.json()).code]).toEqual([503, 'SETTLEMENT_NOT_CONFIGURED'])
-    expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
+    expect([reply.status, await reply.json()]).toEqual([503, expect.objectContaining({ code: 'SETTLEMENT_NOT_CONFIGURED', error: expect.stringContaining(rail) })])
+    expect([H.called, await earned(), await callsRecorded(), await ledger()]).toEqual([[], 0, 0, []])
   })
+})
+
+describe('when the AP2 switch is not set', () => {
 
   it('no AP2 credential is given out, and a correct one is not accepted', async () => {
     const given = await provision()
@@ -171,8 +178,6 @@ describe('when the switches are not set', () => {
     const checked = await verify(post(ap2Call()))
     expect([checked.status, await checked.json()]).toEqual([200, expect.objectContaining({ valid: false, code: 'AP2_NOT_CONFIGURED' })])
     expect((await settle(post(ap2Call()))).status).toBe(503)
-    expect((await viaProxy({ 'x-settlegrid-protocol': 'ap2', 'x-ap2-credential': credential() })).status).toBe(503)
-    await Promise.all(H.after)
     expect([H.called, await earned(), await callsRecorded(), await ledger()]).toEqual([[], 0, 0, []])
   })
 })
@@ -180,26 +185,44 @@ describe('when the switches are not set', () => {
 describe('when the AP2 switch is on', () => {
   beforeEach(() => void (H.isAp2On = true))
 
-  it('a credential is given out and accepted, and ACP stays off', async () => {
+  it('a credential is given out and accepted', async () => {
     expect((await (await provision()).json()).data.vdc).toBeTruthy()
     expect(await (await verify(post(ap2Call()))).json()).toMatchObject({ valid: true })
-    for (const mode of MODES) {
-      H.unified = mode === MODES[0]
-      expect((await viaProxy({ 'x-acp-token': 'cs_1' })).status).toBe(503)
-    }
     expect([H.called, await earned(), await callsRecorded(), await ledger()]).toEqual([[], 0, 0, []])
   })
 
-  it('a credential is recorded as settled once, however often it is sent, and settling adds nothing to a balance', async () => {
-    const [call, other] = [ap2Call(), ap2Call()]
-    const replies = await Promise.all([call, call, other, call].map(async (body) => (await settle(post(body))).json()))
-    replies.push(await (await settle(post(call))).json())
-    await Promise.all(H.after)
-    const [first, , second] = replies.map(({ operationId }) => operationId as string)
-    expect(replies.map(({ operationId }) => operationId)).toEqual([first, first, second, first, first])
-    const row = { account_id: DEV, rail: 'ap2', amount_cents: 200, settlement_status: 'settled', is_settled: true }
-    expect(await ledger()).toEqual([first, second].sort().map((operation_id) => ({ operation_id, ...row })))
+  it('a credential settles one call, for one tool and method, and adds nothing to a balance', async () => {
+    const [mine, other] = [credential(), credential()]
+    const uses = [ap2Call('demo', 'default', mine), ap2Call('demo', 'default', mine), ap2Call('demo', 'second', mine), ap2Call('demo-2', 'default', mine)]
+    const answers = await Promise.all([...uses, ap2Call('demo', 'default', other)].map(settled))
+    for (const use of uses) answers.push(await settled(use)) // and once more, one after the other
+
+    const ok = answers.filter(({ http }) => http === 200)
+    expect(ok).toEqual([expect.objectContaining({ is: 'settled' }), { ...answers[4], is: 'settled' }])
+    expect(answers.filter(({ http }) => http !== 200)).toEqual(Array(7).fill({ http: 409, is: 'AP2_CREDENTIAL_USED', operationId: undefined }))
+    const used = uses[answers.indexOf(ok[0])]
+    const row = (answer: typeof ok[0], { toolSlug, method }: typeof used) => ({
+      operation_id: answer.operationId, description: `ap2 settlement for tool ${toolSlug} (${method})`,
+      account_id: DEV, rail: 'ap2', amount_cents: 200, settlement_status: 'settled', is_settled: true,
+    })
+    expect(await ledger()).toEqual([row(ok[0], used), row(ok[1], uses[0])].sort((a, b) => (a.operation_id < b.operation_id ? -1 : 1)))
     expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
+  })
+
+  it('a credential is not settled if its entry cannot be written, and can be used after that', async () => {
+    const call = ap2Call()
+    await pg.exec('ALTER TABLE ledger_entries RENAME TO gone')
+    expect((await settled(call)).http).toBe(500)
+    await pg.exec('ALTER TABLE gone RENAME TO ledger_entries')
+    expect([await ledger(), (await settled(call)).is, (await ledger()).length]).toEqual([[], 'settled', 1])
+  })
+
+  it('a credential that the proxy refused can still be settled', async () => {
+    const call = ap2Call()
+    expect((await viaProxy({ 'x-ap2-credential': call.paymentContext.payment.proof })).status).toBe(503)
+    expect((await settled(call)).is).toBe('settled')
+    expect((await viaProxy({ 'x-ap2-credential': call.paymentContext.payment.proof })).status).toBe(503)
+    expect([H.called, await earned(), await callsRecorded(), (await ledger()).length]).toEqual([[], 0, 0, 1])
   })
 
   it.each([
@@ -210,7 +233,6 @@ describe('when the AP2 switch is on', () => {
     ['is missing', () => undefined],
   ])('a credential that %s is not settled', async (_name, proof) => {
     const reply = await settle(post({ ...ap2Call(), paymentContext: { payment: { type: 'vdc', proof: proof() } } }))
-    await Promise.all(H.after)
     expect([reply.status, H.called, await earned(), await ledger()]).toEqual([402, [], 0, []])
   })
 })

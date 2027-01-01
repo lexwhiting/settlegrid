@@ -48,7 +48,7 @@ export async function validateAp2Payment(
  * request headers. Injects the same env-derived secret + enablement +
  * logger as the request-based wrapper, so both paths validate identically.
  * The transaction id is made from the credential, so one that is sent again
- * is the same transaction: settle records it once.
+ * is the same transaction: settle accepts it once.
  */
 export async function validateAp2CredentialString(
   credential: string | null,

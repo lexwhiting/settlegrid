@@ -10,15 +10,13 @@
  * AP2 has no external settlement-rail call: the VDC IS the payment
  * authorization. "Settle" here re-validates the credential (verify-first,
  * mirroring /api/x402/settle) and returns the canonical SettlementResult
- * the adapter formats for the consumer. Writing the unified ledger is
- * deferred to P3.K4 router-wiring — the SAME gap x402/mpp settlement
- * already has through the kernel; AP2 ships at parity, not deeper. (Tracked
- * as DEBT in the audit chain.)
+ * the adapter formats for the consumer. Each credential settles one call; its
+ * entry in the unified ledger is what a second use is refused by.
  *
  * Money-safety: identical to the verify route — the demo reaches the
  * /api/demo/sandbox stub, never this route.
  */
-import { after, NextRequest } from 'next/server'
+import { NextRequest } from 'next/server'
 import { z } from 'zod'
 import { eq } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
@@ -31,7 +29,7 @@ import { validateAp2CredentialString } from '@/lib/ap2-proxy'
 import { db } from '@/lib/db'
 import { tools } from '@/lib/db/schema'
 import { logger } from '@/lib/logger'
-import { recordSettlementEntry } from '@/lib/settlement/ledger'
+import { recordSettlementOnce } from '@/lib/settlement/ledger'
 // V-N3-log-redaction — `settlement.operationId` here is a synthetic randomUUID /
 // VDC transactionId (NOT a payer-bearing op_id); `redactOpId` passes it through
 // unchanged while satisfying the no-raw-op_id guard.
@@ -151,58 +149,36 @@ export const POST = withCors(async function POST(request: NextRequest) {
       },
     }
 
+    // One credential settles one call. Its entry in the unified ledger is written before the
+    // answer: a second use, for this or for another tool, finds it and is refused. If it can't be
+    // written, nothing is settled. AP2 credits no balance: the entry is a record, and takeBps is 0
+    // because our share is taken at payout. accountId is the developer who owns the tool.
+    if (costCents > 0) {
+      const isFirst = await recordSettlementOnce({
+        invocationId: settlement.operationId,
+        rail: 'ap2',
+        protocol: 'ap2',
+        amountCents: costCents,
+        currency: 'USD',
+        takeBps: 0,
+        status: 'settled',
+        settledAt: new Date().toISOString(), // required for a settled entry
+        accountId: toolRow.developerId,
+        metadata: { method, settlementType: 'real-time' },
+        description: `ap2 settlement for tool ${toolRow.slug} (${method})`,
+      })
+      if (!isFirst) {
+        logger.info('ap2.settle_rejected', { toolSlug, method, code: 'AP2_CREDENTIAL_USED' })
+        return errorResponse('This AP2 credential has been used.', 409, 'AP2_CREDENTIAL_USED')
+      }
+    }
+
     logger.info('ap2.settle_success', {
       toolSlug,
       method,
       operationId: redactOpId(settlement.operationId),
       costCents,
     })
-
-    // P3.K4 (A1) — record the settlement to the unified ledger. AP2's VDC IS
-    // the payment authorization (no external rail), so the row is honestly
-    // 'settled' at validation. Durable (Vercel after()) + guarded: a ledger hiccup or a
-    // zero-cost call never breaks the SettlementResult the kernel needs. The
-    // write is idempotent by invocationId (= operationId = the VDC transactionId
-    // when present) via the writer's deterministic-id + ON CONFLICT DO NOTHING,
-    // so a settle retry for the same VDC does not double-record. accountId = the
-    // tool's owning developer — `ledger_entries.account_id` has no FK and the
-    // `accounts` table has no provisioning path to resolve a provider account
-    // from (see docs/tech-debt/a1-facilitator-ledger-writes-2026-05-30.md).
-    if (costCents > 0 && toolRow.developerId) {
-      // Durable best-effort: after() keeps the Fluid invocation alive until the
-      // write settles (off the response critical path), so a serverless freeze
-      // can't drop this audit row (A1 debt #3 — the fire-and-forget hole). The
-      // callback RETURNS the write's promise so after() awaits it; wrapping the
-      // void-returning recordSettlementEntryAsync would give after() nothing to
-      // await (not durable). AP2 is a facilitator (no balance credit), so this is
-      // an audit record, not funds; takeBps:0 is the correct settlement-time take
-      // (the platform take is realized progressively at payout — lib/pricing.ts).
-      after(() =>
-        recordSettlementEntry({
-          invocationId: settlement.operationId,
-          rail: 'ap2',
-          protocol: 'ap2',
-          amountCents: costCents,
-          currency: 'USD',
-          takeBps: 0,
-          status: 'settled',
-          // A 'settled' row MUST carry settledAt — the canonical validator
-          // (packages/mcp/src/ledger.ts) throws RangeError without it, backed by
-          // the DB `ledger_entries_settled_at_shape` check. AP2 settles AT
-          // validation (the VDC IS the payment), so "now" is the settlement time.
-          settledAt: new Date().toISOString(),
-          accountId: toolRow.developerId,
-          metadata: { method, settlementType: 'real-time' },
-          description: `ap2 settlement for tool ${toolRow.slug} (${method})`,
-        }).catch((err) =>
-          logger.error(
-            'settlement.ledger_write_failed',
-            { invocationId: redactOpId(settlement.operationId), rail: 'ap2', protocol: 'ap2' },
-            err,
-          ),
-        ),
-      )
-    }
 
     return successResponse(settlement)
   } catch (error) {
