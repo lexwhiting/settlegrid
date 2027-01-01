@@ -1,4 +1,8 @@
-import { getRedis, tryRedis } from './redis'
+import { randomUUID } from 'node:crypto'
+import { and, eq, sql } from 'drizzle-orm'
+import { db } from './db'
+import { invocations } from './db/schema'
+import { getRedis, tryRedis as tryRedisForLong } from './redis'
 import { logger } from './logger'
 import { accountLockedEmail, sendEmail } from './email'
 
@@ -23,6 +27,15 @@ export interface FraudResult {
   riskScore: number // 0-100
 }
 
+/** A buyer's use up to a call that is checked later. The amounts are those of the last 20 calls to the tool in 24 hours, the latest first. */
+export type PastUsage = { at: Date; isDuplicate: boolean; amounts: number[] } & Record<'callsPerMinute' | 'callsPerHour' | 'centsPerHour', number>
+
+/** Runs Redis commands. Together they get half a second: one that fails or is late gives null, and the counters in memory are used. */
+function redisForHalfASecond() {
+  const timeIsUp = new Promise<null>((done) => setTimeout(done, 500, null))
+  return <T>(run: () => Promise<T>) => Promise.race([tryRedisForLong(run), timeIsUp])
+}
+const tryRedis = <T>(run: () => Promise<T>) => redisForHalfASecond()(run)
 // In-memory fallback counters (used when Redis is unavailable)
 const memoryCounters = new Map<string, { count: number; resetAt: number }>()
 const memoryDuplicates = new Map<string, number>()
@@ -73,13 +86,18 @@ export async function detectFraud(params: {
   consumerId: string
   toolId: string
   costCents: number
-  ip: string
+  ip?: string
   keyId?: string
   keyCreatedAt?: Date
   keyLastUsedAt?: Date | null
   method?: string
+  isProxy?: boolean // The proxy keeps its own counters: its unpaid calls must not refuse the buyer's SDK calls.
+  past?: PastUsage // Checks a call as of then, and counts nothing. Its address isn't known any more.
 }): Promise<FraudResult> {
-  const { consumerId, toolId, costCents, ip, keyId, keyCreatedAt, keyLastUsedAt } = params
+  const { consumerId, toolId, costCents, ip, keyId, keyCreatedAt, keyLastUsedAt, past } = params
+  const now = past?.at.getTime() ?? Date.now()
+  const tryRedis = redisForHalfASecond()
+  const counters = params.isProxy ? 'fraud:proxy' : 'fraud'
   const reasons: string[] = []
   const signals: FraudSignal[] = []
   let riskScore = 0
@@ -88,11 +106,13 @@ export async function detectFraud(params: {
     const redis = getRedis()
 
     // ── Signal 1: Rate spike (>50 invocations in 60s) ─────────────────────────
-    const rateKey = `fraud:rate:${consumerId}`
-    const rateCount = await tryRedis(async () => {
+    // 'NX' in the counters below: the window ends a fixed time after its first call. Without
+    // it, each call would extend the window, and steady use would add up without end.
+    const rateKey = `${counters}:rate:${consumerId}`
+    const rateCount = past ? past.callsPerMinute : await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incr(rateKey)
-      pipeline.expire(rateKey, 60)
+      pipeline.expire(rateKey, 60, 'NX')
       const results = await pipeline.exec()
       return (results?.[0] as number) ?? null
     })
@@ -109,7 +129,7 @@ export async function detectFraud(params: {
 
     // ── Signal 2: New key high value ──────────────────────────────────────────
     if (keyCreatedAt) {
-      const keyAgeMs = Date.now() - keyCreatedAt.getTime()
+      const keyAgeMs = now - keyCreatedAt.getTime()
       const isNewKey = keyAgeMs < 24 * 60 * 60 * 1000 // <24h
       if (isNewKey && costCents > 1000) {
         reasons.push(`New key high value: key age ${Math.floor(keyAgeMs / 3600000)}h, cost ${costCents} cents (threshold: 1000)`)
@@ -119,8 +139,8 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 3: Rapid duplicate (same consumer+tool+cost in 2s) ─────────────
-    const dupeKey = `fraud:dupe:${consumerId}:${toolId}:${costCents}`
-    const dupeResult = await tryRedis(async () => {
+    const dupeKey = `${counters}:dupe:${consumerId}:${toolId}:${costCents}`
+    const dupeResult = past ? past.isDuplicate : await tryRedis(async () => {
       const existing = await redis.get<string>(dupeKey)
       await redis.set(dupeKey, '1', { ex: 2 })
       return existing !== null
@@ -135,11 +155,11 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 4: Multi-Window Velocity (Hourly) ──────────────────────────────
-    const hourlyKey = `fraud:rate:1h:${consumerId}`
-    const hourlyCount = await tryRedis(async () => {
+    const hourlyKey = `${counters}:rate:1h:${consumerId}`
+    const hourlyCount = past ? past.callsPerHour : await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incr(hourlyKey)
-      pipeline.expire(hourlyKey, 3600)
+      pipeline.expire(hourlyKey, 3600, 'NX')
       const results = await pipeline.exec()
       return (results?.[0] as number) ?? null
     })
@@ -153,11 +173,11 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 5: Per-IP Velocity ─────────────────────────────────────────────
-    const ipRateKey = `fraud:ip-rate:${ip}`
-    const ipRateCount = await tryRedis(async () => {
+    const ipRateKey = `${counters}:ip-rate:${ip}`
+    const ipRateCount = past ? 0 : await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incr(ipRateKey)
-      pipeline.expire(ipRateKey, 60)
+      pipeline.expire(ipRateKey, 60, 'NX')
       const results = await pipeline.exec()
       return (results?.[0] as number) ?? null
     })
@@ -171,11 +191,11 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 6: Spending Velocity ($/hour) ──────────────────────────────────
-    const spendKey = `fraud:spend:1h:${consumerId}`
-    const hourlySpend = await tryRedis(async () => {
+    const spendKey = `${counters}:spend:1h:${consumerId}`
+    const hourlySpend = past ? past.centsPerHour : await tryRedis(async () => {
       const pipeline = redis.pipeline()
       pipeline.incrbyfloat(spendKey, costCents)
-      pipeline.expire(spendKey, 3600)
+      pipeline.expire(spendKey, 3600, 'NX')
       const results = await pipeline.exec()
       return (results?.[0] as number) ?? null
     })
@@ -187,9 +207,9 @@ export async function detectFraud(params: {
     }
 
     // ── Signal 7: Key Used from Multiple IPs ──────────────────────────────────
-    if (keyId) {
+    if (keyId && ip) {
       const fiveMinBucket = Math.floor(Date.now() / (5 * 60 * 1000))
-      const keyIpKey = `fraud:key-ips:${keyId}:${fiveMinBucket}`
+      const keyIpKey = `${counters}:key-ips:${keyId}:${fiveMinBucket}`
       const uniqueIps = await tryRedis(async () => {
         const pipeline = redis.pipeline()
         pipeline.sadd(keyIpKey, ip)
@@ -214,7 +234,7 @@ export async function detectFraud(params: {
 
     // ── Signal 8: Dormant Key Reactivation ────────────────────────────────────
     if (keyLastUsedAt) {
-      const dormantMs = Date.now() - keyLastUsedAt.getTime()
+      const dormantMs = now - keyLastUsedAt.getTime()
       const dormantDays = dormantMs / (24 * 60 * 60 * 1000)
 
       if (dormantDays > 90) {
@@ -230,8 +250,8 @@ export async function detectFraud(params: {
 
     // ── Signal 9: Unusual Amount Pattern ──────────────────────────────────────
     if (costCents > 0) {
-      const amountsKey = `fraud:amounts:${consumerId}:${toolId}`
-      const recentAmounts = await tryRedis(async () => {
+      const amountsKey = `${counters}:amounts:${consumerId}:${toolId}`
+      const recentAmounts = past ? past.amounts : await tryRedis(async () => {
         await redis.lpush(amountsKey, costCents)
         await redis.ltrim(amountsKey, 0, 19)
         await redis.expire(amountsKey, 86400) // 24h TTL
@@ -287,6 +307,39 @@ export async function detectFraud(params: {
     signals,
     riskScore,
   }
+}
+
+// ── What follows from a high score ──────────────────────────────────────────
+export const REFUSED_SECONDS = 60
+const WARNED_SECONDS = 24 * 60 * 60
+
+/** Refuses the buyer's key checks until then. Redis may do this late, again or after a newer one: each deadline is an entry of its own. */
+export async function refuseKeyChecks(consumerId: string, until: number): Promise<void> {
+  const key = `fraud:refused:${consumerId}`
+  await getRedis().pipeline().zadd(key, { score: until, member: until }).expire(key, 2 * REFUSED_SECONDS).exec()
+}
+
+/** Whether Redis or a stored call says so, since either may have missed it. Fails if the calls can't be read. A call is scored
+ * within the minute that /sdk/meter can run, and the refusal lasts a minute from then: so only the last two minutes matter. */
+export async function areKeyChecksRefused(consumerId: string): Promise<boolean> {
+  const refuses = sql`${invocations.createdAt} > now() - interval '2 minutes' AND ${invocations.metadata} #>> '{settlegrid,id}' = ${invocations.id}::text AND ${invocations.metadata} #> '{settlegrid,refusedUntil}' > to_jsonb(${Date.now()}::bigint)`
+  const [inRedis, calls] = await Promise.all([
+    tryRedis(() => getRedis().zcount(`fraud:refused:${consumerId}`, `(${Date.now()}`, '+inf')),
+    db.select({ id: invocations.id }).from(invocations).where(and(eq(invocations.consumerId, consumerId), refuses)).limit(1),
+  ])
+  return (inRedis ?? 0) > 0 || calls.length > 0
+}
+
+/** True once a day per buyer: whether to send the warning email now. */
+export async function claimDailyWarning(consumerId: string): Promise<boolean> {
+  const [key, id] = [`fraud:warned:${consumerId}`, randomUUID()]
+  const claimed = await tryRedis(async () => {
+    if ((await getRedis().set(key, id, { ex: WARNED_SECONDS, nx: true })) === 'OK') return true
+    // The client sends a command again if its answer is lost, so this call may have set the key itself.
+    return (await getRedis().get<string>(key)) === id
+  })
+  // This server remembers its own warnings too, so that it doesn't send a second one when the store fails or comes back.
+  return (claimed ?? true) && incrMemoryCount(key, WARNED_SECONDS * 1000) === 1
 }
 
 // ── Signal 7 helpers: Failed Auth Tracking ──────────────────────────────────
