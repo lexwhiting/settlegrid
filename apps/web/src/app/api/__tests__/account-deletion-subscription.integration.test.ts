@@ -179,6 +179,15 @@ describe('account deletion ends the plan subscription', () => {
     await expectWiped()
   })
 
+  it('finds a subscription of another customer that an older checkout has replaced in the row, and that no search shows yet', async () => {
+    await seed()
+    addSub('sub_1', 'canceled')
+    addSub('sub_new', 'active', 'cus_2')
+    for (const id of ['sub_new', 'sub_1']) expect((await checkoutCompleted(`evt_${id}`, id)).status).toBe(200)
+    expect([(await developer()).stripeSubscriptionId, status('sub_new')]).toEqual(['sub_1', 'active'])
+    expect([(await deleteDeveloper(deleteRequest())).status, status('sub_new')]).toEqual([200, 'canceled'])
+  })
+
   it.each([
     ['that the stored subscription belongs to', 'cus_1', () => H.search.mockResolvedValue({ data: [], has_more: false, next_page: null })],
     ['that only a search finds', 'cus_2', () => {}],

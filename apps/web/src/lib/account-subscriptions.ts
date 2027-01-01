@@ -22,10 +22,10 @@ export const isLeaving = (developerId: string) => sql<boolean>`(${developers.ema
 export const developerIsStaying = (developerId: string) => sql`NOT ${isLeaving(developerId)}`
 
 /**
- * A subscription that an event reports for an account that is being deleted is written down with the events, under this
- * id, before it is cancelled. The deletion looks at all of them, so it can't be completed while one still runs.
+ * Each subscription of a completed checkout is written down with the events, under this id. The deletion looks at all of
+ * them, so it can't be completed while one still runs, also if a later event has replaced it in the row.
  */
-const notedId = (developerId: string, subscriptionId = '') => `subscription-to-end:${developerId}:${subscriptionId}`
+const notedId = (developerId: string, subscriptionId = '') => `plan-subscription:${developerId}:${subscriptionId}`
 /** As a column of a select: those that are written down, with commas. */
 export const notedSubscriptions = (developerId: string) => sql<string | null>`(SELECT string_agg(split_part(e.event_id, ':', 3), ',')
   FROM processed_webhook_events e WHERE starts_with(e.event_id, ${notedId(developerId)}))`
@@ -46,13 +46,19 @@ export async function lockAccount(tx: Transaction, developerId: string) {
   return account
 }
 
-/** Writes the subscription down if the account is being deleted, or is deleted. Waits for a wipe that is running. */
-export async function noteIfLeaving(developerId: string, subscriptionId: string): Promise<boolean> {
+/**
+ * Writes the subscription down, and changes the row unless the account is being deleted, or is deleted. Both with the row
+ * locked, so it waits for a wipe that is running, and a deletion that was asked for while it waited counts.
+ */
+export async function addSubscription(developerId: string, subscriptionId: string, change: (tx: Transaction) => Promise<unknown>): Promise<'active' | 'leaving' | 'unknown'> {
   return db.transaction(async (tx) => {
-    if (!(await lockAccount(tx, developerId))?.isLeaving) return false
-    const note = { eventId: notedId(developerId, subscriptionId), eventType: 'subscription.to_end' }
+    const account = await lockAccount(tx, developerId)
+    if (!account) return 'unknown'
+    const note = { eventId: notedId(developerId, subscriptionId), eventType: 'plan.subscription' }
     await tx.insert(processedWebhookEvents).values(note).onConflictDoNothing()
-    return true
+    if (account.isLeaving) return 'leaving'
+    await change(tx)
+    return 'active'
   })
 }
 
@@ -131,7 +137,7 @@ async function* searchOurs(developerId: string, run: Run, status?: string) {
   } while (page)
 }
 
-/** Those we know: the stored one, and the ones an event reported during the deletion. */
+/** Those we know: the stored one, and the ones of completed checkouts. */
 function retrieveKnown({ subscriptionId, noted }: Account, run: Run): Promise<Found> {
   const ids = [...new Set([subscriptionId, ...(noted?.split(',') ?? [])])].filter((id) => typeof id === 'string')
   return Promise.all(ids.map((id) => run((options) => getStripeClient().subscriptions.retrieve(id, {}, options))))

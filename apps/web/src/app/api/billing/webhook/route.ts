@@ -14,7 +14,7 @@ import {
   sendEmail,
 } from '@/lib/email'
 import { getStripeClient } from '@/lib/rails'
-import { cancelSubscriptions, developerIsStaying, noteIfLeaving } from '@/lib/account-subscriptions'
+import { addSubscription, cancelSubscriptions, developerIsStaying } from '@/lib/account-subscriptions'
 
 /** Valid paid plan tiers that map from Stripe subscription metadata.
  * 'starter' and 'growth' are legacy tiers — mapped to 'builder' internally. */
@@ -62,21 +62,6 @@ async function lookupConsumerAndTool(
   } catch {
     return null
   }
-}
-
-/**
- * A plan checkout can finish after the deletion of the account was asked for. Its
- * subscription is ended here, since the deletion may have looked already.
- */
-async function cancelIfDeveloperIsLeaving(developerId: string, subscriptionId: string): Promise<void> {
-  // An id we don't know is not ours to cancel.
-  if (!(await noteIfLeaving(developerId, subscriptionId))) {
-    logger.warn('stripe.webhook.subscription_developer_not_found', { developerId, subscriptionId })
-    return
-  }
-
-  await cancelSubscriptions({ developerId, subscriptionId })
-  logger.warn('stripe.webhook.subscription_ended_for_deleted_developer', { developerId, subscriptionId })
 }
 
 export async function POST(request: NextRequest) {
@@ -172,8 +157,8 @@ export async function POST(request: NextRequest) {
             // retry); the logger.info goes INSIDE so a throwing log-meta
             // rolls the write back instead of deleting-after-commit (DC-06).
             try {
-              const activated = await db.transaction(async (tx) => {
-                const updated = await tx
+              const result = await addSubscription(developerId, subscriptionId, async (tx) => {
+                await tx
                   .update(developers)
                   .set({
                     tier: normalizedTier,
@@ -181,20 +166,21 @@ export async function POST(request: NextRequest) {
                     // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
                     updatedAt: new Date(),
                   })
-                  .where(and(eq(developers.id, developerId), developerIsStaying(developerId)))
-                  .returning({ id: developers.id })
-                if (updated.length === 0) return false
+                  .where(eq(developers.id, developerId))
 
                 logger.info('stripe.webhook.subscription_activated', {
                   developerId,
                   plan: normalizedTier,
                   subscriptionId,
                 })
-                return true
               })
-              // Outside the transaction, but inside this try: if Stripe fails,
-              // the event is replayed.
-              if (!activated) await cancelIfDeveloperIsLeaving(developerId, subscriptionId)
+              if (result === 'leaving') {
+                // The deletion may have looked already, so it is ended here. If Stripe fails, the event is replayed.
+                await cancelSubscriptions({ developerId, subscriptionId })
+                logger.warn('stripe.webhook.subscription_ended_for_deleted_developer', { developerId, subscriptionId })
+              } else if (result === 'unknown') {
+                logger.warn('stripe.webhook.subscription_developer_not_found', { developerId, subscriptionId }) // not ours to cancel
+              }
             } catch (handlerErr) {
               await db
                 .delete(processedWebhookEvents)

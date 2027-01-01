@@ -13,6 +13,7 @@ const { mockDb, mockRequireConsumer, mockStripeCheckoutSessions, mockStripeCusto
     update: vi.fn().mockReturnThis(),
     set: vi.fn().mockReturnThis(),
     innerJoin: vi.fn().mockReturnThis(),
+    for: vi.fn().mockReturnThis(),
     orderBy: vi.fn().mockReturnThis(),
     // Consumer-audit #1 — webhook idempotency uses .onConflictDoNothing()
     onConflictDoNothing: vi.fn().mockReturnThis(),
@@ -522,6 +523,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
   })
 
   it('handles checkout.session.completed for developer subscription (builder)', async () => {
+    mockDb.where.mockReturnValueOnce(mockDb).mockReturnValueOnce([{ isLeaving: false }]) // the account
     mockStripeWebhooks.constructEvent.mockReturnValueOnce({
       type: 'checkout.session.completed',
       data: {
@@ -562,6 +564,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
   })
 
   it('normalizes legacy starter plan to builder on subscription', async () => {
+    mockDb.where.mockReturnValueOnce(mockDb).mockReturnValueOnce([{ isLeaving: false }]) // the account
     mockStripeWebhooks.constructEvent.mockReturnValueOnce({
       type: 'checkout.session.completed',
       data: {
