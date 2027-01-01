@@ -2,9 +2,9 @@ import { and, eq, notInArray, sql, type SQLWrapper } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { finishAfterReply } from './after-reply'
 import { db } from './db'
-import { apiKeys, consumers, invocations, tools } from './db/schema'
+import { apiKeys, consumers, developers, invocations, tools } from './db/schema'
 import { suspiciousActivityEmail } from './email'
-import { claimDailyWarning, detectFraud, type FraudResult, type PastUsage } from './fraud'
+import { claimDailyWarning, detectFraud, planLimit, type FraudResult, type PastUsage, type Plan } from './fraud'
 import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
 
@@ -56,11 +56,12 @@ export async function doOpenFraudChecks(): Promise<number> {
   let done = 0
   while (performance.now() < stopAt) {
     const calls = await inTime(openChecks(failed), stopAt - performance.now())
-    for (const { createdAt, keyCreatedAt, keyLastUsedAt, ...call } of calls) {
+    for (const { createdAt, keyCreatedAt, keyLastUsedAt, tier, isFoundingMember, ...call } of calls) {
       if (performance.now() > stopAt) return done
       try {
-        const past = { ...(await inTime(usageUpTo(call.id))), at: createdAt }
-        const check = detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, past })
+        const plan = { tier, isFoundingMember }
+        const past = { ...(await inTime(usageUpTo(call.id, plan))), at: createdAt }
+        const check = detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, plan, past })
         await inTime(check.then((result) => closeFraudCheck(call, result)))
         done++
       } catch (err) {
@@ -79,33 +80,49 @@ const openChecks = (failed: string[]) =>
     .select({
       ...{ id: invocations.id, consumerId: invocations.consumerId, toolId: invocations.toolId, developerId: tools.developerId },
       ...{ costCents: invocations.costCents, createdAt: invocations.createdAt, keyCreatedAt: apiKeys.createdAt },
+      ...{ tier: developers.tier, isFoundingMember: developers.isFoundingMember },
       keyLastUsedAt: sql<string | null>`${invocations.metadata} #>> '{settlegrid,fraudCheck,keyLastUsedAt}'`,
     })
     .from(invocations)
     .innerJoin(tools, eq(tools.id, invocations.toolId))
+    .innerJoin(developers, eq(developers.id, tools.developerId))
     .innerJoin(apiKeys, eq(apiKeys.id, invocations.apiKeyId))
     .where(and(isOpen, sql`${invocations.createdAt} <= now() - interval '2 minutes'`, notInArray(invocations.id, failed)))
     .orderBy(sql`random()`)
     .limit(BATCH)
 
 /** The buyer's paid SDK calls in the minute, the hour and the day up to this one. Calls through the proxy, which has its own
- * counters, don't have our notes, and neither do calls from before the notes existed. A window of the counters in Redis starts with its first call, so they can say less than this. */
-async function usageUpTo(id: string): Promise<Omit<PastUsage, 'at'>> {
+ * counters, don't have our notes, and neither do calls from before the notes existed. Like the counters, the numbers of calls
+ * are of those to tools on plans with the same limit, by the plans as they are now. A window of the counters in Redis starts with its first call, so they can say less than this. */
+async function usageUpTo(id: string, plan: Plan): Promise<Omit<PastUsage, 'at'>> {
   const prior = alias(invocations, 'prior')
   const within = (time: string) => sql`${prior.createdAt} > ${invocations.createdAt} - ${sql.raw(`interval '${time}'`)}`
   const isSameTool = eq(prior.toolId, invocations.toolId)
-  const [usage] = await db
+  const isCounted = and(eq(prior.consumerId, invocations.consumerId), sql`${prior.createdAt} <= ${invocations.createdAt}`, within('24 hours'),
+    sql`${prior.costCents} > 0`, eq(prior.isTest, false), isOwn(prior))
+  const counts = db
     .select({
-      callsPerMinute: sql<number>`(count(*) FILTER (WHERE ${within('1 minute')}))::int`,
-      callsPerHour: sql<number>`(count(*) FILTER (WHERE ${within('1 hour')}))::int`,
+      ...{ tier: developers.tier, isFoundingMember: developers.isFoundingMember, perHour: sql<number>`count(*)::int` },
+      perMinute: sql<number>`(count(*) FILTER (WHERE ${within('1 minute')}))::int`,
+    })
+    .from(invocations)
+    .innerJoin(prior, and(isCounted, within('1 hour')))
+    .innerJoin(tools, eq(tools.id, prior.toolId))
+    .innerJoin(developers, eq(developers.id, tools.developerId))
+    .where(eq(invocations.id, id))
+    .groupBy(developers.tier, developers.isFoundingMember)
+  const others = db
+    .select({
       centsPerHour: sql<number>`(sum(${prior.costCents}) FILTER (WHERE ${within('1 hour')}))::float8`,
       isDuplicate: sql<boolean>`bool_or(${prior.id} <> ${invocations.id} AND ${isSameTool} AND ${prior.costCents} = ${invocations.costCents} AND ${within('2 seconds')})`,
       // The call itself, then the ones before it
       amounts: sql<number[]>`to_json((array_agg(${prior.costCents} ORDER BY ${prior.id} = ${invocations.id} DESC, ${prior.createdAt} DESC) FILTER (WHERE ${isSameTool}))[1:20])`,
     })
     .from(invocations)
-    .innerJoin(prior, and(eq(prior.consumerId, invocations.consumerId), sql`${prior.createdAt} <= ${invocations.createdAt}`, within('24 hours'),
-      sql`${prior.costCents} > 0`, eq(prior.isTest, false), isOwn(prior)))
+    .innerJoin(prior, isCounted)
     .where(eq(invocations.id, id))
-  return usage
+  const [byPlan, [usage]] = await Promise.all([counts, others])
+  const samePlan = byPlan.filter((one) => planLimit(one) === planLimit(plan))
+  const total = (key: 'perMinute' | 'perHour') => samePlan.reduce((sum, one) => sum + one[key], 0)
+  return { ...usage, callsPerMinute: total('perMinute'), callsPerHour: total('perHour') }
 }
