@@ -699,10 +699,19 @@ describe('a paid charge needs a key that passed a check', () => {
       await vi.waitFor(() => expect(vi.mocked(logger.error).mock.calls.some(([, what]) => (what as { what?: string })?.what === 'sdk.close_fraud_check')).toBe(true))
       const isRefusalStored = !(failing as readonly string[][]).includes(REFUSAL)
       expect(await records()).toEqual([1, 0, isRefusalStored ? 1 : 0])
+      // A key check meanwhile, with Redis down: whichever record is there refuses it, so it doesn't count as passed.
+      if (failing.length < 3) {
+        const before = await lastCheck()
+        holder.isStoreDown = true
+        expect([(await checkKey()).status, await lastCheck()]).toEqual([429, before])
+        holder.isStoreDown = false
+      }
       // Before the job has done anything. If nothing at all could be stored, that is noticed after 5 seconds.
       if (failing.length === 3) pass(5)
       for (let i = 0; i < 25; i++) for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([200, true])
       const limited = async () => { for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([429, 'FRAUD_DETECTED']) }
+      await limited()
+      if (failing.length < 3) await expectKeyChecks([0, 429])
       await limited()
       expect(await books()).toMatchObject({ buyer: 10000 - 1100 - 50 * 5, developer: 1100 + 50 * 5 })
       await undo()

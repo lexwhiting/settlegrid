@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, lte, or, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
+import { and, eq, gt, gte, inArray, lte, or, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
 import { errorResponse } from './api'
 import { db } from './db'
 import { consumers, invocations, processedWebhookEvents } from './db/schema'
@@ -75,7 +75,11 @@ export const notAdmitted = (code: NotAdmitted) =>
 const LATER_STAYS = sql`(event_id) DO UPDATE SET processed_at = greatest(processed_webhook_events.processed_at, excluded.processed_at)`
 const time = (at: Date) => sql`${at.toISOString()}::timestamptz`
 
-/** Stores until when the buyer's key checks are refused. Runs in the transaction that stores the result of the fraud check. */
+/** Whether the stored refusal of the buyer's key checks lasts until later than now. */
+export const isRefusalStored = async (consumerId: string) => (await db.select({ id: processedWebhookEvents.eventId }).from(processedWebhookEvents)
+  .where(and(eq(processedWebhookEvents.eventId, refusedId(consumerId)), gt(processedWebhookEvents.processedAt, new Date()))).limit(1)).length > 0
+
+/** Stores until when the buyer's key checks are refused: in the transaction that stores the result of the fraud check, or on its own if that fails. */
 export const storeRefusal = (to: Pick<typeof db, 'execute'>, consumerId: string, until: number) =>
   to.execute(sql`INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at)
     VALUES (${refusedId(consumerId)}, ${SOURCE.source}, ${SOURCE.eventType}, ${time(new Date(until))}) ON CONFLICT ${LATER_STAYS}`)
