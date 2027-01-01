@@ -133,6 +133,7 @@ vi.mock('@/lib/fraud', () => ({
   detectFraud: mockDetectFraud,
   isIpBlocked: vi.fn().mockResolvedValue(false),
   trackFailedAuth: vi.fn().mockResolvedValue(undefined),
+  areKeyChecksRefused: vi.fn().mockResolvedValue(false), refuseKeyChecks: vi.fn().mockResolvedValue(undefined), claimDailyWarning: vi.fn().mockResolvedValue(false), REFUSED_SECONDS: 60,
 }))
 
 vi.mock('@/lib/logger', () => ({
@@ -400,6 +401,18 @@ describe('Meter (POST /api/sdk/meter)', () => {
     expect(response.status).toBe(200)
     expect(data.success).toBe(true)
     expect(data.costCents).toBe(5)
+  })
+
+  it('closes the check of a call with a high score without an error', async () => {
+    const [consumerId, toolId, keyId] = [0, 1, 2].map((n) => `550e8400-e29b-41d4-a716-44665544000${n}`)
+    mockDetectFraud.mockResolvedValue({ flagged: true, reasons: ['r'], signals: [], riskScore: 96 })
+    for (const row of [{ id: keyId, consumerId, toolId, status: 'active' }, { developerId: 'dev-1' }, { createdAt: new Date() }]) mockDb.limit.mockResolvedValueOnce([row])
+    mockDb.for.mockResolvedValueOnce([{ balanceCents: 5000, limitCents: null, spentCents: 0, resetAt: null }])
+    mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
+    const reply = await meter(makeRequest('/api/sdk/meter', { toolSlug: 'my-tool', consumerId, toolId, keyId, method: 'm', costCents: 5 }, { 'x-api-key': 'sg_live_meter_test_key_000000000' }))
+    expect(await reply.json()).toMatchObject({ success: true, isFlagged: true, rateLimited: true })
+    expect(mockDb.set).toHaveBeenCalledWith(expect.objectContaining({ isFlagged: true }))
+    expect((await import('@/lib/logger')).logger.error).not.toHaveBeenCalled()
   })
 
   it("applies the founding member's plan limits to the tiered rate limit", async () => {
