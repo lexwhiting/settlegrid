@@ -44,6 +44,7 @@ import {
   verifyIntentMandate,
   verifyCartMandate,
   signJwt,
+  ap2CredentialKey,
   verifyJwt,
 } from '@/lib/settlement/ap2/credentials'
 
@@ -251,10 +252,10 @@ describe('provisionCredentials', () => {
       'USD',
       TEST_MERCHANT_ID
     )
-    // provisionCredentials now signs with the fail-closed getter's secret
+    // provisionCredentials signs with a key made from the fail-closed getter's secret
     // (the vitest.config-injected AP2_SIGNING_SECRET), not the removed
     // 'ap2-dev-secret' fallback. Verify against the same injected value.
-    const claims = verifyJwt(result.vdc, process.env.AP2_SIGNING_SECRET!)
+    const claims = verifyJwt(result.vdc, ap2CredentialKey())
     expect(claims).not.toBeNull()
     expect(claims!.iss).toBe('settlegrid.ai')
     expect(claims!.sub).toBe(TEST_CONSUMER_ID)

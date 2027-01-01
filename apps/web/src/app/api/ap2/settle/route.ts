@@ -26,6 +26,7 @@ import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { isAp2Enabled, isAp2SettlementEnabled } from '@/lib/env'
 import { ap2TransactionId, validateAp2CredentialString } from '@/lib/ap2-proxy'
+import { isAdmitted } from '@/lib/ap2-admission'
 import { db } from '@/lib/db'
 import { tools } from '@/lib/db/schema'
 import { logger } from '@/lib/logger'
@@ -43,8 +44,7 @@ const settleSchema = z.object({
   toolSlug: z.string().min(1).max(200),
   method: z.string().min(1).max(200),
   latencyMs: z.number().nonnegative().optional(),
-  // A random value for this call, made by the tool's server, never taken from its caller. With it,
-  // the server can ask again if it got no answer. Without it, the second request is a second use.
+  // A random value for this call, made by the tool's server, never by its caller. With it, the server can ask again after no answer.
   idempotencyKey: z.string().min(16).max(200).optional(),
   paymentContext: z
     .object({
@@ -116,26 +116,18 @@ export const POST = withCors(async function POST(request: NextRequest) {
         : null
     // What makes two requests the same call. AP2 credits no balance: the entry is a record, and
     // takeBps is 0 because our share is taken at payout. accountId is the developer who owns the tool.
+    const rail = { rail: 'ap2', protocol: 'ap2', currency: 'USD', takeBps: 0, status: 'settled' } as const
     const call = toolRow && {
-      rail: 'ap2' as const,
-      protocol: 'ap2' as const,
-      currency: 'USD',
-      takeBps: 0,
-      status: 'settled' as const,
+      ...rail,
       accountId: toolRow.developerId,
       metadata: { toolId: toolRow.id, method, settlementType: 'real-time' },
       description: `ap2 settlement for tool ${toolRow.slug} (${method})`,
       idempotencyKey: body.idempotencyKey,
     }
-    const answer = (operationId: string, settledCents: number) => successResponse({
-      status: 'settled' as const,
-      operationId,
-      costCents: settledCents,
-      metadata: { protocol: 'ap2' as const, latencyMs, settlementType: 'real-time' as const },
-    })
+    const answer = (operationId: string, costCents: number) =>
+      successResponse({ status: 'settled', operationId, costCents, metadata: { protocol: 'ap2', latencyMs, settlementType: 'real-time' } })
 
-    // A call that was settled, and whose answer got lost, gets that result again. This comes before
-    // the price, the tool's status and the credential's expiry: they can have changed since.
+    // A call whose answer got lost gets it again, also if the price, the tool's status or the credential's expiry changed since.
     if (call && credential && body.idempotencyKey) {
       const operationId = ap2TransactionId(credential)
       const kept = await findSameSettlement({ ...call, invocationId: operationId })
@@ -177,12 +169,11 @@ export const POST = withCors(async function POST(request: NextRequest) {
       )
     }
 
-    // One credential settles one call. Its entry in the unified ledger is written before the
-    // answer: a second use, for this or for another tool, finds it and is refused. If it can't be
-    // written, nothing is settled. If the same call is settled by another request at this moment,
-    // the answer is what that one settled.
+    // One credential settles one call, the one that verify admitted. Its entry in the unified ledger is written before the
+    // answer, so a second request finds it. If it can't be written, nothing is settled. If the same call is settled by
+    // another request at this moment, the answer is what that one settled.
     const operationId = verification.transactionId ?? randomUUID()
-    const kept = await recordSettlementOnce({
+    const kept = (await isAdmitted(operationId, toolRow.id, method)) && await recordSettlementOnce({
       ...call,
       invocationId: operationId,
       amountCents: costCents,
@@ -190,7 +181,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     })
     if (!kept) {
       logger.info('ap2.settle_rejected', { toolSlug, method, code: 'AP2_CREDENTIAL_USED' })
-      return errorResponse('This AP2 credential has been used.', 409, 'AP2_CREDENTIAL_USED')
+      return errorResponse('This AP2 credential has been used, or was not verified for this call.', 409, 'AP2_CREDENTIAL_USED')
     }
 
     logger.info('ap2.settle_success', {

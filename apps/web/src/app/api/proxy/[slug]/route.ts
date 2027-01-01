@@ -2509,12 +2509,7 @@ async function handleVisaTapProxy(
   )
 }
 
-// ─── ACP and AP2: refused ───────────────────────────────────────────────────
-
-/**
- * The proxy takes no ACP or AP2 payment, and no setting changes that: it has no code that bills one.
- * A request is refused before Stripe or the tool is called, whichever keys and switches are set.
- */
+/** The proxy takes no ACP or AP2 payment, whichever keys and switches are set: it has no code that bills one. Stripe and the tool aren't called. */
 function refuseRail(rail: 'acp' | 'ap2', slug: string, requestId: string): NextResponse {
   logger.info(`proxy.${rail}_settlement_not_configured`, { slug, requestId })
   return errorResponse(`${rail.toUpperCase()} settlement is not currently available on this SettleGrid instance.`, 503, 'SETTLEMENT_NOT_CONFIGURED', requestId)

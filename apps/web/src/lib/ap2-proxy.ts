@@ -13,7 +13,8 @@ import {
   generateAp2_402Response as generateAp2_402ResponseCore,
 } from '@settlegrid/mcp'
 import type { Ap2PaymentResult, Ap2ToolConfig, Ap2ErrorCode, AdapterLogger } from '@settlegrid/mcp'
-import { isAp2Enabled, getAp2SigningSecret, getAppUrl } from './env'
+import { isAp2Enabled, getAppUrl } from './env'
+import { ap2CredentialKey } from './settlement/ap2/credentials'
 import { createSanitizingAdapterLogger } from './sanitizing-adapter-logger'
 
 const ap2Adapter = new AP2Adapter()
@@ -36,7 +37,7 @@ export async function validateAp2Payment(
   return validateAp2PaymentCore(request, {
     enabled,
     toolConfig,
-    signingSecret: enabled ? getAp2SigningSecret() : '',
+    signingSecret: enabled ? ap2CredentialKey() : '',
     logger: appLogger,
   })
 }
@@ -50,7 +51,7 @@ export const ap2TransactionId = (credential: string) => createHash('sha256').upd
  * which receive the VDC in `paymentContext.payment.proof` rather than in
  * request headers. Injects the same env-derived secret + enablement +
  * logger as the request-based wrapper, so both paths validate identically.
- * Settle accepts a transaction id once.
+ * Verify and settle accept a transaction id once.
  */
 export async function validateAp2CredentialString(
   credential: string | null,
@@ -61,7 +62,7 @@ export async function validateAp2CredentialString(
   const result = await validateAp2CredentialStringCore(credential, {
     enabled,
     toolConfig,
-    signingSecret: enabled ? getAp2SigningSecret() : '',
+    signingSecret: enabled ? ap2CredentialKey() : '',
     logger: appLogger,
   })
   return result.valid && credential ? { ...result, transactionId: ap2TransactionId(credential) } : result

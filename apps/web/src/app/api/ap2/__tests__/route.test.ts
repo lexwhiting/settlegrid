@@ -52,6 +52,7 @@ vi.mock('@/lib/ap2-proxy', () => ({
   validateAp2CredentialString: mockValidate,
   ap2TransactionId: () => 'tx-9',
 }))
+vi.mock('@/lib/ap2-admission', () => ({ admitOnce: async () => true, isAdmitted: async () => true }))
 vi.mock('@/lib/settlement/ledger', () => ({
   recordSettlementOnce: mockRecordSettlement,
   findSameSettlement: vi.fn(async () => null),

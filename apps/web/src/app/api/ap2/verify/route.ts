@@ -28,7 +28,8 @@ import { parseBody, successResponse, errorResponse, internalErrorResponse } from
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { isAp2Enabled, isAp2SettlementEnabled } from '@/lib/env'
-import { validateAp2CredentialString } from '@/lib/ap2-proxy'
+import { ap2TransactionId, validateAp2CredentialString } from '@/lib/ap2-proxy'
+import { admitOnce } from '@/lib/ap2-admission'
 import { db } from '@/lib/db'
 import { tools } from '@/lib/db/schema'
 import { logger } from '@/lib/logger'
@@ -103,6 +104,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     // tool's REGISTERED cost resolved here, never a client-supplied value.
     const [toolRow] = await db
       .select({
+        id: tools.id,
         name: tools.name,
         slug: tools.slug,
         status: tools.status,
@@ -148,6 +150,12 @@ export const POST = withCors(async function POST(request: NextRequest) {
         error: result.error?.message ?? 'AP2 verification failed.',
         code: result.error?.code ?? 'AP2_PAYMENT_FAILED',
       })
+    }
+
+    // The tool runs after this answer, so a credential that is sent again has to be refused here.
+    if (!credential || !(await admitOnce(ap2TransactionId(credential), toolRow.id, method))) {
+      logger.info('ap2.verify_rejected', { toolSlug, method, code: 'AP2_CREDENTIAL_USED' })
+      return successResponse({ valid: false, error: 'This AP2 credential has been used.', code: 'AP2_CREDENTIAL_USED' })
     }
 
     return successResponse({ valid: true })

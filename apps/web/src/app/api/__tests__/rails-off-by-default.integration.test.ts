@@ -9,13 +9,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
+import { createDispatchKernel, settlegrid, validateAp2CredentialString } from '@settlegrid/mcp'
 
 const H = vi.hoisted(() => ({
   db: null as unknown,
-  /** Every outside server that was called. */
-  called: [] as string[],
-  /** Whether the ACP and AP2 keys are set. */
-  hasKeys: true,
+  called: [] as string[], // every outside server that was called
+  hasKeys: true, // whether the ACP and AP2 keys are set
   /** Whether AP2 is on. If not, the real reader is asked, which finds nothing set. */
   isAp2On: false,
   /** The proxy's routing mode: the adapter registry, or the older chain of checks. */
@@ -23,31 +22,17 @@ const H = vi.hoisted(() => ({
   secret: '',
 }))
 
-vi.mock('@/lib/db', () => ({
-  get db() {
-    return H.db
-  },
-}))
+vi.mock('@/lib/db', () => ({ get db() { return H.db } }))
 vi.mock('@/lib/env', async (original) => {
   const env = await original<typeof import('@/lib/env')>()
-  return {
-    ...env,
-    isAcpEnabled: () => H.hasKeys,
-    getAcpStripeKey: () => 'sk_test_fake',
-    isAp2Enabled: () => H.hasKeys,
-    getAp2SigningSecret: () => H.secret,
-    useUnifiedAdapters: () => H.unified,
-    isAp2SettlementEnabled: () => H.isAp2On || env.isAp2SettlementEnabled(),
-  }
+  const keys = { isAcpEnabled: () => H.hasKeys, getAcpStripeKey: () => 'sk_test_fake', isAp2Enabled: () => H.hasKeys, getAp2SigningSecret: () => H.secret }
+  return { ...env, ...keys, useUnifiedAdapters: () => H.unified, isAp2SettlementEnabled: () => H.isAp2On || env.isAp2SettlementEnabled() }
 })
 vi.mock('@/lib/redis', () => ({ getRedis: () => ({}), tryRedis: async () => null }))
 vi.mock('@/lib/rate-limit', () => ({
   getClientIp: () => '192.0.2.1',
-  sdkLimiter: {},
-  apiLimiter: {},
-  createRateLimiter: () => ({}),
-  checkRateLimit: async () => ({ success: true }),
-  checkTieredRateLimit: async () => ({ success: true }),
+  ...{ sdkLimiter: {}, apiLimiter: {}, createRateLimiter: () => ({}) },
+  ...{ checkRateLimit: async () => ({ success: true }), checkTieredRateLimit: async () => ({ success: true }) },
 }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 vi.mock('@/lib/safe-egress', () => ({
@@ -65,8 +50,8 @@ import { GET as agentCard } from '@/app/api/a2a/route'
 import { POST as verify } from '@/app/api/ap2/verify/route'
 import { POST as settle } from '@/app/api/ap2/settle/route'
 import { logger } from '@/lib/logger'
-import { provisionCredentials } from '@/lib/settlement/ap2/credentials'
-import { recordSettlementOnce } from '@/lib/settlement/ledger'
+import { provisionCredentials, signJwt, verifyJwt, ap2CredentialKey } from '@/lib/settlement/ap2/credentials'
+import { recordSettlementEntry, recordSettlementOnce } from '@/lib/settlement/ledger'
 
 const DEV = '10000000-0000-4000-8000-000000000001'
 const TOOL = '20000000-0000-4000-8000-000000000001'
@@ -88,23 +73,20 @@ beforeAll(async () => {
       metadata jsonb, tax_cents int NOT NULL DEFAULT 0, tax_jurisdiction text, session_id uuid, rail text, protocol text, take_bps int, take_cents int,
       settlement_status text, settled_at timestamptz, external_ref text, last_reconciled_at timestamptz, credited_at timestamptz,
       authorization_signals jsonb, authorization_artifact text);
+    CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text NOT NULL DEFAULT 'stripe', event_type text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now());
   `)
 }, 60_000)
 
 beforeEach(async () => {
-  H.called = []
-  H.hasKeys = true
-  H.isAp2On = false
-  H.unified = true
+  Object.assign(H, { called: [], hasKeys: true, isAp2On: false, unified: true, secret: randomUUID() })
   vi.mocked(logger.info).mockClear()
-  H.secret = randomUUID()
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://settlegrid.ai')
   vi.stubGlobal('fetch', async (url: string) => {
     H.called.push(new URL(url).hostname)
     return Response.json({ id: 'cs_1', payment_status: 'paid', payment_intent: 'pi_1', amount_total: 200, currency: 'usd' })
   })
   await pg.exec(`
-    TRUNCATE developers, tools, invocations, ledger_entries;
+    TRUNCATE developers, tools, invocations, ledger_entries, processed_webhook_events;
     INSERT INTO developers (id) VALUES ('${DEV}');
     INSERT INTO tools (id, developer_id, slug, name, proxy_endpoint, pricing_config) VALUES
       ('${TOOL}', '${DEV}', 'demo', 'Demo', 'https://main.example', '{"defaultCostCents":200}'),
@@ -113,11 +95,7 @@ beforeEach(async () => {
   `)
 })
 
-afterAll(async () => {
-  vi.unstubAllEnvs()
-  vi.unstubAllGlobals()
-  await pg.close()
-})
+afterAll(() => (vi.unstubAllEnvs(), vi.unstubAllGlobals(), pg.close()))
 
 const post = (body: object, headers: Record<string, string> = {}) =>
   new NextRequest('https://settlegrid.ai/', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
@@ -132,28 +110,22 @@ const AP2_HEADERS = ['x-ap2-credential: VDC', 'x-ap2-mandate: m_1', 'x-settlegri
 const one = async (query: string) => (await pg.query<{ v: number }>(query)).rows[0].v
 const earned = () => one('SELECT balance_cents v FROM developers')
 const callsRecorded = () => one('SELECT count(*)::int v FROM invocations')
-
 const ledger = async () => (await pg.query('SELECT operation_id, description, account_id, rail, amount_cents, settlement_status, settled_at IS NOT NULL AS is_settled FROM ledger_entries ORDER BY operation_id')).rows
 
-const provision = () =>
-  skills(post({
-    skill: 'provision_credentials',
-    params: { consumerId: BUYER, paymentMethodType: 'settlegrid_balance', amountCents: 500, currency: 'USD', merchantId: 'settlegrid_platform' },
-  }))
+const provision = () => skills(post({ skill: 'provision_credentials', params: { consumerId: BUYER, paymentMethodType: 'settlegrid_balance', amountCents: 500, currency: 'USD', merchantId: 'settlegrid_platform' } }))
 /** A correctly signed credential, made without the route. */
 const made = (amountCents: number) => provisionCredentials(BUYER, 'settlegrid_balance', amountCents, 'USD', 'settlegrid_platform')
 const credential = () => made(500).vdc
 const ap2Call = (toolSlug = 'demo', method = 'default', proof = credential()) => ({ protocol: 'ap2', toolSlug, method, paymentContext: { payment: { type: 'vdc', proof } } })
+/** The call, after verify has admitted its credential for it. */
+const admitted = async <T extends object>(call: T) => (expect(await (await verify(post(call))).json()).toEqual({ valid: true }), call)
 /** How a settle request is answered. */
-const settled = async (body: object) => {
-  const reply = await settle(post(body))
+const settled = (body: object) => settle(post(body)).then(async (reply) => {
   const { status, code, operationId } = await reply.json()
   return { http: reply.status, is: status ?? code, operationId }
-}
+})
 
-it.each([
-  [undefined, false], ['', false], ['false', false], ['1', false], ['TRUE', false], [' true', false], ['true', true],
-])('the AP2 switch with the value %j counts as on: %s', async (value, on) => {
+it.each([[undefined, false], ['', false], ['false', false], ['1', false], ['TRUE', false], [' true', false], ['true', true]])('the AP2 switch with the value %j counts as on: %s', async (value, on) => {
   const { isAp2SettlementEnabled } = await vi.importActual<typeof import('@/lib/env')>('@/lib/env')
   expect(isAp2SettlementEnabled(value)).toBe(on)
 })
@@ -172,11 +144,9 @@ describe.each([
 })
 
 describe('when the AP2 switch is not set', () => {
-
   it('no AP2 credential is given out, and a correct one is not accepted', async () => {
     const given = await provision()
     expect([given.status, (await given.json()).data]).toEqual([503, undefined])
-
     const checked = await verify(post(ap2Call()))
     expect([checked.status, await checked.json()]).toEqual([200, expect.objectContaining({ valid: false, code: 'AP2_NOT_CONFIGURED' })])
     expect((await settle(post(ap2Call()))).status).toBe(503)
@@ -193,16 +163,17 @@ describe('when the AP2 switch is on', () => {
     expect([H.called, await earned(), await callsRecorded(), await ledger()]).toEqual([[], 0, 0, []])
   })
 
-  it('a credential settles one call, for one tool and method, and adds nothing to a balance', async () => {
+  it('a credential settles one call, for the tool and method that verify admitted, and adds nothing to a balance', async () => {
+    expect([await settled(ap2Call()), await ledger()]).toEqual([{ http: 409, is: 'AP2_CREDENTIAL_USED', operationId: undefined }, []]) // not admitted
     const [mine, other] = [credential(), credential()]
-    const uses = [ap2Call('demo', 'default', mine), ap2Call('demo', 'default', mine), ap2Call('demo', 'second', mine), ap2Call('demo-2', 'default', mine)]
-    const answers = await Promise.all([...uses, ap2Call('demo', 'default', other)].map(settled))
+    const uses = [await admitted(ap2Call('demo', 'default', mine)), ap2Call('demo', 'default', mine), ap2Call('demo', 'second', mine), ap2Call('demo-2', 'default', mine)]
+    const answers = await Promise.all([...uses, await admitted(ap2Call('demo', 'default', other))].map(settled))
     for (const use of uses) answers.push(await settled(use)) // and once more, one after the other
 
     const ok = answers.filter(({ http }) => http === 200)
     expect(ok).toEqual([expect.objectContaining({ is: 'settled' }), { ...answers[4], is: 'settled' }])
     expect(answers.filter(({ http }) => http !== 200)).toEqual(Array(7).fill({ http: 409, is: 'AP2_CREDENTIAL_USED', operationId: undefined }))
-    const used = uses[answers.indexOf(ok[0])]
+    const used = uses[0]
     const row = (answer: typeof ok[0], { toolSlug, method }: typeof used) => ({
       operation_id: answer.operationId, description: `ap2 settlement for tool ${toolSlug} (${method})`,
       account_id: DEV, rail: 'ap2', amount_cents: 200, settlement_status: 'settled', is_settled: true,
@@ -211,8 +182,8 @@ describe('when the AP2 switch is on', () => {
     expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
   })
 
-  it('a credential is not settled if its entry cannot be written, and can be used after that', async () => {
-    const call = ap2Call()
+  it('a credential is not settled if its entry cannot be written, and the same call can be settled after that', async () => {
+    const call = await admitted(ap2Call())
     await pg.exec('ALTER TABLE ledger_entries RENAME TO gone')
     expect((await settled(call)).http).toBe(500)
     await pg.exec('ALTER TABLE gone RENAME TO ledger_entries')
@@ -221,16 +192,16 @@ describe('when the AP2 switch is on', () => {
 
   it('a call without a price takes no credential, a new one or a used one', async () => {
     const [fresh, used] = [credential(), credential()]
-    await settled(ap2Call('demo', 'default', used))
+    await settled(await admitted(ap2Call('demo', 'default', used)))
     for (const proof of [fresh, fresh, used]) {
       expect(await (await verify(post(ap2Call('free', 'default', proof)))).json()).toMatchObject({ valid: false, code: 'AP2_NO_PRICE' })
       expect(await settled(ap2Call('free', 'default', proof))).toEqual({ http: 409, is: 'AP2_NO_PRICE', operationId: undefined })
     }
-    expect([(await settled(ap2Call('demo', 'default', fresh))).is, (await ledger()).length]).toEqual(['settled', 2])
+    expect([(await settled(await admitted(ap2Call('demo', 'default', fresh)))).is, (await ledger()).length]).toEqual(['settled', 2])
   })
 
   it('a tool server that got no answer can ask again with the key of its call, and no other call can', async () => {
-    const call = ap2Call()
+    const call = await admitted(ap2Call())
     const mine = { ...call, idempotencyKey: randomUUID() }
     // The entry is written, and the connection to the database is lost right after that.
     const db = H.db as ReturnType<typeof drizzle>
@@ -258,7 +229,7 @@ describe('when the AP2 switch is on', () => {
     ['is switched off', `UPDATE tools SET status = 'disabled'`],
     ['is the same, and the credential has expired', ''],
   ])('the same call asked again gets what was settled, when the tool %s', async (_case, change) => {
-    const mine = { ...ap2Call(), idempotencyKey: randomUUID() }
+    const mine = { ...(await admitted(ap2Call())), idempotencyKey: randomUUID() }
     const ask = async (body: object) => { const reply = await settle(post(body)); return [reply.status, await reply.json()] }
     const first = await ask(mine)
     expect(first).toEqual([200, expect.objectContaining({ status: 'settled', costCents: 200 })])
@@ -272,6 +243,41 @@ describe('when the AP2 switch is on', () => {
       vi.useRealTimers()
     }
     expect([await ledger(), entry]).toEqual([entry, [expect.objectContaining({ amount_cents: 200 })]])
+  })
+
+  /** Calls a tool through the SDK's dispatcher, with the real verify and settle routes behind it. Gives the HTTP status. */
+  const viaSdk = async (proof: string, handler: () => unknown, toolSlug = 'demo') => {
+    vi.stubGlobal('fetch', async (url: string, init: { body: string }) => (url.endsWith('/verify') ? verify : settle)(post(JSON.parse(init.body))))
+    const kernel = createDispatchKernel(settlegrid.init({ toolSlug, pricing: { defaultCostCents: 200 }, toolSecret: randomUUID(), apiUrl: 'https://settlegrid.ai' }))
+    return (await kernel.handle(new Request('https://tool.example/', { method: 'POST', headers: { 'x-ap2-credential': proof } }), async () => handler())).status
+  }
+
+  it('through the SDK, a credential runs a tool once: at the same time, one after the other, and for another tool', async () => {
+    const [proof, other, run] = [credential(), credential(), vi.fn(() => ({ ok: true }))]
+    const answers = await Promise.all([viaSdk(proof, run), viaSdk(proof, run), viaSdk(proof, run, 'demo-2')])
+    expect([answers.sort(), run.mock.calls.length, (await ledger()).length]).toEqual([[200, 402, 402], 1, 1])
+    expect([await viaSdk(proof, run), await viaSdk(proof, run, 'demo-2'), run.mock.calls.length]).toEqual([402, 402, 1])
+    expect([await viaSdk(other, run), run.mock.calls.length, (await ledger()).length]).toEqual([200, 2, 2])
+  })
+
+  it('through the SDK, a credential is used up by a tool that fails, and not by a check that fails', async () => {
+    const [proof, run] = [credential(), vi.fn(() => { throw new Error('tool failed') })]
+    await pg.exec('ALTER TABLE processed_webhook_events RENAME TO gone')
+    const unchecked = [(await viaSdk(proof, run)) >= 500, run.mock.calls.length]
+    await pg.exec('ALTER TABLE gone RENAME TO processed_webhook_events')
+    expect([...unchecked, (await viaSdk(proof, run)) >= 400, run.mock.calls.length]).toEqual([true, 0, true, 1])
+    expect([await viaSdk(proof, run), run.mock.calls.length, await ledger()]).toEqual([402, 1, []])
+  })
+
+  it('a credential of an earlier version, settled there or not, runs nothing, and that version refuses a new one', async () => {
+    const [fresh, run] = [credential(), vi.fn()]
+    const old = signJwt(verifyJwt(fresh, ap2CredentialKey())!, H.secret)
+    const earlier = async (proof: string) => validateAp2CredentialString(proof, { enabled: true, signingSecret: H.secret, toolConfig: { slug: 'demo', costCents: 200, displayName: 'Demo' } })
+    const { valid, transactionId } = await earlier(old)
+    expect([valid, (await earlier(fresh)).valid]).toEqual([true, false])
+    expect([await viaSdk(old, run), (await settled(ap2Call('demo', 'default', old))).http]).toEqual([402, 402])
+    await recordSettlementEntry({ invocationId: transactionId!, rail: 'ap2', protocol: 'ap2', amountCents: 200, currency: 'USD', takeBps: 0, status: 'settled', settledAt: new Date().toISOString(), accountId: DEV, metadata: {} })
+    expect([await viaSdk(old, run), (await settled(ap2Call('demo', 'default', old))).http, run.mock.calls.length, (await ledger()).length]).toEqual([402, 402, 0, 1])
   })
 
   it('the ledger gives a repeated call its first amount, also at the same time and without a description', async () => {
@@ -288,7 +294,7 @@ describe('when the AP2 switch is on', () => {
   it('a credential that the proxy refused can still be settled', async () => {
     const call = ap2Call()
     expect((await viaProxy({ 'x-ap2-credential': call.paymentContext.payment.proof })).status).toBe(503)
-    expect((await settled(call)).is).toBe('settled')
+    expect((await settled(await admitted(call))).is).toBe('settled')
     expect((await viaProxy({ 'x-ap2-credential': call.paymentContext.payment.proof })).status).toBe(503)
     expect([H.called, await earned(), await callsRecorded(), (await ledger()).length]).toEqual([[], 0, 0, 1])
   })

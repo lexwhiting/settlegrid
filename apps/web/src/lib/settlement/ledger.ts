@@ -480,15 +480,12 @@ export type KeptSettlement = { amountCents: number }
 type KeyedSettlement = RailSettlementRow & { idempotencyKey?: string }
 
 /**
- * The entry of this same call, if a payment that may be used once has settled it: with the same
- * `idempotencyKey`, rail, protocol, account, description and metadata. The amount isn't compared,
- * because the price can have changed since.
+ * The entry of this same call, if a payment that may be used once has settled it: with the same `idempotencyKey`, rail, protocol,
+ * account, description and metadata. The amount isn't compared, because the price can have changed since.
  */
 export async function findSameSettlement({ idempotencyKey, ...input }: Omit<KeyedSettlement, 'amountCents'>): Promise<KeptSettlement | null> {
   if (!idempotencyKey) return null
-  const [kept] = await db
-    .select({ amountCents: ledgerEntries.amountCents })
-    .from(ledgerEntries)
+  const [kept] = await db.select({ amountCents: ledgerEntries.amountCents }).from(ledgerEntries)
     .where(and(
       eq(ledgerEntries.id, settlementEntryId(input.invocationId)),
       eq(ledgerEntries.rail, input.rail),
@@ -503,10 +500,9 @@ export async function findSameSettlement({ idempotencyKey, ...input }: Omit<Keye
 }
 
 /**
- * {@link recordSettlementEntry} for a payment that may be used once. Gives what was settled to the
- * one call whose entry is in the ledger, and null if the payment has an entry already, also from a
- * call that runs at the same time. A call that got no answer can be sent again with its
- * `idempotencyKey`: it gets what was settled then, see {@link findSameSettlement}.
+ * {@link recordSettlementEntry} for a payment that may be used once. Gives what was settled to the one call whose entry is in the
+ * ledger, and null if the payment has an entry already, also from a call that runs at the same time. A call that got no answer can
+ * be sent again with its `idempotencyKey`: it gets what was settled then, see {@link findSameSettlement}.
  */
 export async function recordSettlementOnce({ idempotencyKey, ...input }: KeyedSettlement): Promise<KeptSettlement | null> {
   let isFirst = false
