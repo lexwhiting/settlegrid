@@ -83,6 +83,7 @@ vi.mock('@/lib/fraud', () => ({
   detectFraud: vi.fn(async () => ({ flagged: false, reasons: [], signals: [], riskScore: 0 })),
   isIpBlocked: vi.fn(async () => false),
   trackFailedAuth: vi.fn(async () => undefined),
+  areKeyChecksRefused: vi.fn(async () => false), refuseKeyChecks: vi.fn(async () => undefined), claimDailyWarning: vi.fn(async () => false), REFUSED_SECONDS: 60,
 }))
 vi.mock('@/lib/rate-limit', () => ({
   sdkLimiter: {},
@@ -260,7 +261,7 @@ describe('POST /api/sdk/meter with general credit', () => {
     expect(await res.json()).toMatchObject({ success: true, costCents: 5, remainingBalanceCents: 95 })
     expect(await money()).toEqual({ tool: null, general: 95, developer: 5, revenue: 5, calls: 1 })
     const { rows } = await pg.query('SELECT cost_cents, status, metadata FROM invocations')
-    expect(rows).toEqual([{ cost_cents: 5, status: 'success', metadata: { collectedFrom: 'global' } }])
+    expect(rows).toEqual([{ cost_cents: 5, status: 'success', metadata: { collectedFrom: 'global', settlegrid: { id: expect.any(String) } } }])
     const other = await pg.query(`SELECT global_balance_cents v FROM consumers WHERE id = '${OTHER_BUYER}'`)
     expect(other.rows).toEqual([{ v: 700 }])
   })
@@ -464,7 +465,7 @@ describe('POST /api/sdk/meter-with-metadata spending limit', () => {
       { spent: 5, hours: null },
     ])
     const { rows } = await pg.query('SELECT id, cost_cents, status, metadata FROM invocations')
-    expect(rows).toEqual([{ id: (await retry.json()).invocationId, cost_cents: 5, status: 'success', metadata: { model: 'm' } }])
+    expect(rows).toEqual([{ id: (await retry.json()).invocationId, cost_cents: 5, status: 'success', metadata: { model: 'm', settlegrid: { id: expect.any(String) } } }])
   })
 
   it.each<[string, number, Limit]>([

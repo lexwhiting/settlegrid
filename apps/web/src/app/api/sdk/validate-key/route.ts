@@ -7,7 +7,7 @@ import { apiKeyHashCandidates } from '@/lib/crypto'
 import { parseBody, successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
 import { isIpInAllowlist } from '@/lib/ip-validation'
-import { isIpBlocked, trackFailedAuth } from '@/lib/fraud'
+import { areKeyChecksRefused, isIpBlocked, trackFailedAuth } from '@/lib/fraud'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { spendablePerCallCents } from '../general-credit'
 import { leftInPeriodCents } from '../spending-limit'
@@ -105,11 +105,15 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     // Apply tiered rate limit, to key checks and to the calls that /sdk/meter counts.
     // A buyer over the limit is refused here, before the tool runs.
-    const [checks, calls] = await Promise.all([
+    const [checks, calls, isSuspicious] = await Promise.all([
       checkTieredRateLimit(`sdk-validate:${row.consumerId}`, tier, 'sdk', dev?.isFoundingMember),
       checkTieredRateLimit(`sdk-meter:${row.consumerId}`, tier, 'sdk', dev?.isFoundingMember, { count: false }),
+      areKeyChecksRefused(row.consumerId),
       rememberCheckedKey(body.apiKey, row.consumerId),
     ])
+    if (isSuspicious) {
+      return errorResponse('Request blocked due to suspicious activity.', 429, 'FRAUD_DETECTED')
+    }
     if (!checks.success || !calls.success) {
       return errorResponse('Too many requests for your plan tier.', 429, 'RATE_LIMIT_EXCEEDED')
     }
