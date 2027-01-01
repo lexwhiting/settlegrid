@@ -4,11 +4,9 @@ import { findMethodCalls, findNewHandlers, keyName } from './routers.js'
 import { looksLikeFunction } from './shared.js'
 import type { Codemod } from './runner.js'
 
-/**
- * The server passes a handler `(request, extra)`, and a tool's callback `(args, extra)` or, for a tool without
- * parameters, `(extra)`. The key comes from `extra` only: `args` is what the caller entered for the tool. The MCP SDK puts
- * an `AbortSignal` in every `extra`, and no JSON that a caller sends can be one.
- */
+/** The server passes a handler `(request, extra)`, and a tool's callback `(args, extra)` or, for a tool without parameters,
+ * `(extra)`. The key comes from `extra` only: `args` is what the caller entered for the tool. The MCP SDK puts an
+ * `AbortSignal` in every `extra`, and no JSON that a caller sends can be one. */
 const HELPER_BODY = `    // Only the server's own argument has a signal. Another last argument can be what the caller entered for the tool.
     const { _meta: metadata, requestInfo, signal } = args.slice(-1).find((last) => last?.signal instanceof AbortSignal) ?? {}
     const header = requestInfo?.headers['x-api-key']
@@ -47,9 +45,7 @@ function toolName(j: JSCodeshift, path: ASTPath<CallExpression>) {
   const bindings: ASTPath[] = first.type === 'Identifier' ? (path.scope?.lookup(first.name)?.getBindings()[first.name] ?? []) : []
   const isConst = ({ parent }: ASTPath) => parent.node.type === 'VariableDeclarator' && parent.parent.node.kind === 'const'
   if (bindings.length > 0 && bindings.every(isConst)) return first
-
-  // `server.tool(…)`, `return server.tool(…)` or `const x = server.tool(…)`
-  const { type, declarations } = path.parent.node.type === 'VariableDeclarator' ? path.parent.parent.node : path.parent.node
+  const { type, declarations } = path.parent.node.type === 'VariableDeclarator' ? path.parent.parent.node : path.parent.node // `server.tool(…)`, `return server.tool(…)` or `const x = server.tool(…)`
   const statement = /^(Expression|Return)Statement$/.test(type) ? path.parent : declarations?.length === 1 ? path.parent.parent : undefined
   const body = statement?.parent.node.body
   if (!Array.isArray(body)) return undefined
@@ -64,11 +60,8 @@ function toolName(j: JSCodeshift, path: ASTPath<CallExpression>) {
 type Property = { key?: { name?: string; value?: unknown }; computed?: boolean; value?: { type: string } }
 
 /**
- * Bill the tool calls of an MCP server:
- *   - `server.tool(name, …, handler)` and `server.registerTool(name, config, handler)`,
- *     if the file shows that `server` is an `McpServer`: by how it is created or by its type
- *   - `server.setRequestHandler(CallToolRequestSchema, handler)`
- *
+ * Bill the tool calls of an MCP server: `server.setRequestHandler(CallToolRequestSchema, handler)`, and, if the file shows
+ * that `server` is an `McpServer`, `server.tool(name, …, handler)` and `server.registerTool(name, config, handler)`.
  * Each handler becomes `billed(handler, { method })`. Other requests, such as `tools/list`, stay free: clients send them
  * before any call, without a key. What looks like a tool, but isn't converted, is reported through `ctx.onSkip`.
  */
@@ -77,57 +70,44 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     const calls = findMethodCalls(root.get().node)
     const hasTools = [...calls.values()].some(({ router, method }) => router === 'mcp' && /^(t|registerT)ool$/.test(method ?? ''))
     const notConverted: string[] = []
-    let changed = false
-    let hasCallHandler = false
-    const report = (node: { loc?: { start: { line: number } } | null }, what: string) => {
-      // `monetize` parses the file without its `#!` line.
-      notConverted.push(`${what} (line ${(node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0)})`)
-    }
+    let [changed, hasCallHandler] = [false, false]
+    const skippedLines = source.startsWith('#!') ? 1 : 0 // `monetize` parses the file without its `#!` line
+    const report = (node: { loc?: { start: { line: number } } | null }, what: string) => notConverted.push(`${what} (line ${(node.loc?.start.line ?? 0) + skippedLines})`)
     root.find(j.CallExpression).forEach((p) => {
       const { method = '', router, isTool: [isTool, isFirstTool] = [], functions = [], firstArgument } = calls.get(p.node) ?? {}
       const args = p.node.arguments
       const [first] = args
       const last = args.length - 1
       const isHandler = last > 0 && (functions[last] ?? looksLikeFunction(args[last]))
-
       let name: 'call-tool' | 'of the tool' | undefined
       let looksLikeTool = method === 'registerToolTask'
       if (method === 'tool' || method === 'registerTool') {
         looksLikeTool = router === 'mcp' || (router === undefined && ((last > 0 && functions[last] !== false) || first?.type === 'SpreadElement'))
         if (router === 'mcp') name = 'of the tool'
       } else if (method === 'setRequestHandler' && first) {
-        // A schema of the file's own can have the same name, and be for another request.
-        const isSchema = firstArgument?.source.startsWith('@modelcontextprotocol/')
+        const isSchema = firstArgument?.source.startsWith('@modelcontextprotocol/') // A schema of the file's own can have the same name, and be for another request.
         const isCall = (isSchema && firstArgument?.name === 'CallToolRequestSchema') || (first as { value?: unknown }).value === 'tools/call'
         looksLikeTool = isCall || !(isSchema || first.type === 'StringLiteral')
-        // Added to `McpServer` tools or to another such handler, it can run those: that would charge a call twice.
-        if (isCall && !hasTools && !hasCallHandler) name = 'call-tool'
+        if (isCall && !hasTools && !hasCallHandler) name = 'call-tool' // Added to `McpServer` tools or to another such handler, it can run those: that would charge a call twice.
         hasCallHandler ||= isCall
       } else if (/^(assign|defineProperty|defineProperties|set)$/.test(method)) {
         looksLikeTool = isFirstTool ?? (hasTools && /\b(callback|handler)\b/.test(j(p).toSource())) // `Object.assign(registered, { handler: run })`
       } else if (method === 'update') {
-        // A registered tool gets a new handler, or changes that the file doesn't spell out.
-        const changes = first?.type === 'ObjectExpression' ? (first.properties as Property[]) : [{}]
+        const changes = first?.type === 'ObjectExpression' ? (first.properties as Property[]) : [{}] // A registered tool gets a new handler, or changes that the file doesn't spell out.
         looksLikeTool = changes.some(({ key, computed, value }) => (key && !computed ? (key.name ?? key.value) === 'callback' && !/Literal$/.test(value?.type ?? '') : isTool === true))
       }
-
       const canBill = name && isHandler && !args.some((argument) => argument.type === 'SpreadElement')
       const billedAs = canBill && (name === 'call-tool' ? name : toolName(j, p))
       if (billedAs) {
         args[last] = buildBilledCall(j, args[last], billedAs)
         changed = true
-      } else if (looksLikeTool) {
-        report(p.node, `${method}()`)
-      }
+      } else if (looksLikeTool) report(p.node, `${method}()`)
     })
-    // `const add = server.registerTool.bind(server)`
-    root.find(j.MemberExpression, { object: { type: 'MemberExpression' } }).forEach(({ node }) => {
+    root.find(j.MemberExpression, { object: { type: 'MemberExpression' } }).forEach(({ node }) => { // `const add = server.registerTool.bind(server)`
       const name = keyName(node.object) ?? ''
       if (/^(apply|bind|call)$/.test(keyName(node) ?? '') && /^(t|registerT)ool$/.test(name)) report(node, name)
     })
-    // It is named `callback` before version 1.24 of the MCP SDK.
-    for (const node of findNewHandlers(root.get().node, hasTools)) report(node, 'a new handler')
-
+    for (const node of findNewHandlers(root.get().node, hasTools)) report(node, 'a new handler') // It is named `callback` before version 1.24 of the MCP SDK.
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
     const comment = 'Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.'
     return changed ? [{ name: 'billed', comment, params: ['...args'], setup: helperSetup(ctx.toolSlug), body: HELPER_BODY }] : []

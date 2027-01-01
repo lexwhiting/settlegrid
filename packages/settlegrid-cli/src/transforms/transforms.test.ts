@@ -481,7 +481,6 @@ app.listen(3000)
     const before = "import express from 'express'\nconst port = <string>process.env.PORT\nconst app = express()\napp.get('/things', handler)\n"
     expect(addRestTransform(before, { filename: 'app.ts', toolSlug: 'x' })).toContain("app.get('/things', billed(handler, {")
   })
-
   const MCP = "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'; import { CallToolRequestSchema as Call, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'; "
   const mcp = (source: string) => {
     const reports: string[] = []
@@ -519,7 +518,6 @@ app.listen(3000)
     expect(addMcpTransform(`${line}\nserver.setRequestHandler('tools/call', run)\n`, { filename, toolSlug: 'x' })).toContain(added)
   })
   it('add-mcp: lists a method that is passed on', () => expect(mcp('const add = server.registerTool.bind(server)\nserver.tool.call(server, x)').reports.join()).toContain('registerTool (line 3), tool (line 4)'))
-
   it.each(['added.update(changes)', 'added.update({ ...changes })', 'added.update({ [key]: run })', 'added.handler = run', 'added.callback = run', "added['handler'] = run", "added['callback'] = run", 'added[key] = run', 'Object.assign(added, { handler: run })', "Reflect.set(added, 'handler', run)",
     '(added as any).handler = run', '[added.handler] = [run]', '({ run: (added as any)!.handler = log } = runs)', 'for (added.handler of runs) log()', '[...added[key]] = runs', 'const alias = added as any; alias.handler = run', 'let later; later = <any>added; later.handler = run', 'all.added.handler = run', 'const { x } = { x: added }; x.handler = run', 'let x; ({ x } = { x: added }); x.handler = run', 'Object.assign(all.added, { handler: run })', 'const set = (tool) => { tool.handler = run }', 'Object.assign(added as any, { handler: run })', '(added as any).update(changes)'])('add-mcp: lists a new handler for a tool that is billed: %s', (change) => {
     for (const cast of ['', ' as any', '!']) {
@@ -530,7 +528,7 @@ app.listen(3000)
   it('add-mcp: leaves other calls alone', () => expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); hash.update({ ...data }); view.handler = run; s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x'); program.tool('x', 'text'); expect(server.registerTool).toHaveBeenCalled()")).toEqual({ billed: [], reports: [] }))
   it.each([
     ['one from itself', 'let a = {}; ' + 'a = a; '.repeat(2000)], ['two from each other', 'let a = {}, b = a; ' + 'a = b; b = a; '.repeat(1000)],
-    ['each from the one before', 'let a = {}; ' + Array.from({ length: 2000 }, (_, i) => `let v${i} = ${i ? `v${i - 1}` : 'a'}; v${i}.log(v${i}); `).join('')],
+    ...[1, -1].map((order) => [`each from the one before, used in order ${order}`, 'let a = {}; ' + Array.from({ length: 2000 }, (_, i) => `let v${i} = ${i ? `v${i - 1}` : 'a'}; `).join('') + Array.from({ length: 2000 }, (_, i) => (order > 0 ? i : 1999 - i)).map((i) => `v${i}.log(v${i}); `).join('')]),
   ])('a file that sets variables many times takes seconds: %s', (_case, writes) => {
     const source = `${MCP}\n${writes}console.log(a); a.log(a); a.log(a)\n`
     const run = () => [addMcpTransform, addRestTransform].map((change) => change(source, { filename: 'a.ts', toolSlug: 'x' }) === source)
@@ -542,7 +540,6 @@ app.listen(3000)
     expect(addRestTransform(before, { filename: 'app.js', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })).toBe(before)
     expect(reports.join()).toContain('get /things (line 2)')
   })
-
   it('stops instead of declaring a name the file already uses', () => {
     const before = "import { Hono } from 'hono'\nconst sg = 1\nnew Hono().get('/things', handler)\n"
     expect(() => addRestTransform(before, { filename: 'app.js', toolSlug: 'x' })).toThrow('already uses the name "sg"')

@@ -203,12 +203,14 @@ function fieldStatus(path: Path): RouterStatus {
 
 /** What was found for an expression or variable, or `undefined` while it is looked up. */
 const answers = new WeakMap<object, RouterStatus>()
+let waiting = 0 // how many questions wait for the answer to another one
 
-/** `find()`, once for each `subject`. Variables can be set from each other, so a question can come back. */
+/** `find()`, once for each `subject`. Variables can be set from each other, so a question can come back. After 500 steps, the file doesn't show it. */
 function answerFor(subject: object, find: () => RouterStatus): RouterStatus {
   if (!answers.has(subject)) {
     answers.set(subject, undefined)
-    answers.set(subject, find())
+    if (++waiting <= 500) answers.set(subject, find())
+    waiting--
   }
   return answers.get(subject)
 }
@@ -309,34 +311,47 @@ function functionOf(path: Path, depth = 0): FunctionNode | false | undefined {
   return value && functionOf(value, depth + 1)
 }
 
-/** What `toolOf` has found for a variable. */
-const toolAnswers = new WeakMap<Binding, { answer: boolean | undefined }>()
+const toolAnswers = new WeakMap<Binding, boolean | undefined>() // what `toolOf` has found for a variable
 
 /** Whether `path`, an expression, is a tool: `server.registerTool(…)`, or a variable that gets one. `undefined` if the file doesn't show it. */
 function toolOf(path: Path): boolean | undefined {
-  const left = [path]
-  const seen = new Set<Binding>() // variables can be set from each other, so each is looked at once
-  let answer: boolean | undefined = false
-  for (let at of left) {
-    while (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(at.node.type)) at = at.get('expression') as Path
-    const { node, scope } = at
-    const binding = node.type === 'Identifier' ? scope.getBinding(node.name) : undefined
-    const isOther = /^(New|Object|This)Expression$|Function|Literal$/.test(node.type) || node.name === 'exports' || node.object?.name === 'module'
-    const isToolCall = /CallExpression$/.test(node.type) && isMember(calleeOf(at).node) && /^(t|registerT)ool$/.test(keyName(calleeOf(at).node) ?? '')
-    const found = binding ? toolAnswers.get(binding) : { answer: isOther ? false : isToolCall || undefined }
-    if (found && found.answer !== false) answer = found.answer
-    if (answer) break
-    if (!binding || found || seen.has(binding)) continue
-    seen.add(binding)
+  const found = toolOrVariable(path)
+  if (typeof found !== 'object') return found
+  if (!toolAnswers.has(found)) findTools(found)
+  return toolAnswers.get(found)
+}
+
+/** The same, but for a variable of the file the variable itself. */
+function toolOrVariable(path: Path): Binding | boolean | undefined {
+  const { node, scope } = path
+  if (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(node.type)) return toolOrVariable(path.get('expression') as Path)
+  const binding = node.type === 'Identifier' ? scope.getBinding(node.name) : undefined
+  if (binding) return binding
+  if (/^(New|Object|This)Expression$|Function|Literal$/.test(node.type) || node.name === 'exports' || node.object?.name === 'module') return false
+  const called = /CallExpression$/.test(node.type) ? calleeOf(path).node : undefined
+  return (called && isMember(called) && /^(t|registerT)ool$/.test(keyName(called) ?? '')) || undefined
+}
+
+/** Answers for `start` and all variables its value can come from. Each is read once per file, and passes its answer on once. */
+function findTools(start: Binding): void {
+  const users = new Map<Binding, Binding[]>([[start, []]]) // for each variable, those that are set from it
+  const known = new Map<boolean | undefined, Binding[]>([[undefined, []], [true, []], [false, []]])
+  for (const [binding] of users) {
     for (const write of [binding.path, ...binding.constantViolations] as Path[]) {
       const [name, value] = (write.isAssignmentExpression() ? ['left', 'right'] : ['id', 'init']).map((key) => write.get(key) as Path | undefined)
-      if (name?.node?.type === 'Identifier' && value?.node) left.push(value)
-      else answer = undefined
+      const found = name?.node?.type === 'Identifier' && value?.node ? toolOrVariable(value) : undefined
+      if (typeof found !== 'object') known.get(found)!.push(binding)
+      else if (toolAnswers.has(found)) known.get(toolAnswers.get(found))!.push(binding)
+      else if (users.get(found)?.push(binding) === undefined) users.set(found, [binding])
     }
   }
-  const [first] = seen
-  if (first) toolAnswers.set(first, { answer })
-  return answer
+  for (const binding of users.keys()) toolAnswers.set(binding, false)
+  for (const answer of [undefined, true]) { // a tool counts for more than what isn't shown
+    for (const binding of known.get(answer)!) {
+      if (toolAnswers.get(binding) !== answer) for (const user of users.get(binding)!) known.get(answer)!.push(user)
+      toolAnswers.set(binding, answer)
+    }
+  }
 }
 
 /** Every place that gives a tool a new handler: `added.handler = run`, `[added.callback] = [run]`. With `hasTools`, also those that may. */

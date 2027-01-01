@@ -220,7 +220,6 @@ export const request = (path, init) => path === '/hono' ? pages.request(path, in
     await check({ file: 'app.ts', source, isTyped: true }, { '/items/7': '{"id":"7"}', '/short': 'short', '/hono': 'hono' }, {})
   }, 30_000)
 })
-
 describe('converted MCP servers', () => {
   const SERVER = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
@@ -287,8 +286,7 @@ process.exit()`
     const output = await bill(source, calls.replace('process.exit()', direct).replace("import server from", 'import server, { settings } from'))
     expect(output).toEqual(['echo,ping', ...['metered echo 1,echo hi', 'metered ping 1,pong'].flatMap((ran) => [...ran.split(','), 'refused', 'refused', 'refused']), 'refused', 'refused'])
   }, 30_000)
-  // The handler for all calls is in one file, and the tool it runs in another
-  const TOOLS = `${APP}app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }], isError: text === 'fail' }))`
+  const TOOLS = `${APP}app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }], isError: text === 'fail' }))` // The handler for all calls is in one file, and the tool it runs in another
   const forward = (extra: string) => `import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { app } from './tools.js'; const run = (app.server as any)._requestHandlers.get('tools/call')
 app.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => run(request, ${extra})); export default app

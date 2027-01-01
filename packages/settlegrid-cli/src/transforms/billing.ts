@@ -35,11 +35,9 @@ function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean
  */
 export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[]): string {
   if (isAlreadyWrapped(source)) return source
-  // The printer would join a `#!` line and the line after it.
-  const shebang = /^#!.*\r?\n/.exec(source)?.[0] ?? ''
+  const shebang = /^#!.*\r?\n/.exec(source)?.[0] ?? '' // The printer would join a `#!` line and the line after it.
   const code = source.slice(shebang.length)
-  // `<string>value` is a cast in a .ts file, and JSX in every other kind of file.
-  const j = jscodeshift.withParser(/\.[mc]?ts$/.test(ctx.filename) ? 'ts' : 'tsx')
+  const j = jscodeshift.withParser(/\.[mc]?ts$/.test(ctx.filename) ? 'ts' : 'tsx') // `<string>value` is a cast in a .ts file, and JSX in every other kind of file.
   let root: Collection
   try {
     root = j(code)
@@ -60,8 +58,7 @@ function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: Codemod
   const uses = (name: string) => helpers.some((helper) => `${helper.setup}${helper.body}`.includes(name))
   const imported = uses('SettleGridError') ? ['SettleGridError', 'settlegrid'] : ['settlegrid']
   const imports = [[SETTLEGRID_MCP_IMPORT, ...imported]]
-  // Under a name of its own: a server may well use `AsyncLocalStorage` itself.
-  if (uses('CallStorage')) imports.unshift(['node:async_hooks', commonJs ? 'AsyncLocalStorage: CallStorage' : 'AsyncLocalStorage as CallStorage'])
+  if (uses('CallStorage')) imports.unshift(['node:async_hooks', commonJs ? 'AsyncLocalStorage: CallStorage' : 'AsyncLocalStorage as CallStorage']) // Under a name of its own: a server may well use `AsyncLocalStorage` itself.
   for (const name of [...imported, ...(uses('CallStorage') ? ['CallStorage'] : []), 'sg', ...helpers.map((helper) => helper.name)]) {
     if (usesName(j, original, name)) throw new Error(`the file already uses the name "${name}"`)
   }

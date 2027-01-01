@@ -207,8 +207,7 @@ function billRoutes(j: JSCodeshift, root: Collection, source: string, ctx: Codem
       const looksLikeRoute = router
         ? args.length > 1 || isChain || isHandler
         : router === undefined && isHandler && literalPath?.startsWith('/') && (args.length > 1 || isChain)
-      // `monetize` parses the file without its `#!` line.
-      const line = (p.node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0)
+      const line = (p.node.loc?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0) // `monetize` parses the file without its `#!` line
       if (looksLikeRoute) notConverted.push(`${verb} ${(!isUnclear && literalPath) || '(path not found)'} (line ${line})`)
       return
     }

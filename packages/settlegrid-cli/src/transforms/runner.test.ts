@@ -223,7 +223,6 @@ const server = new Server({ name: 'x', version: '0.0.0' })
       expect(await fsp.readFile(path.join(dir, 'package.json'), 'utf-8')).toBe(manifest)
     })
   })
-
   it('adds the dependency in a second run if the first one could not write package.json', async () => {
     await withTmp(async (dir) => {
       const manifest = path.join(dir, 'package.json')
@@ -237,7 +236,6 @@ const server = new Server({ name: 'x', version: '0.0.0' })
       expect(JSON.parse(await fsp.readFile(manifest, 'utf-8'))).toEqual({ dependencies: { '@settlegrid/mcp': SETTLEGRID_MCP_RANGE } })
     })
   })
-
   it('does NOT write to disk when dryRun is true (mtime unchanged)', async () => {
     await withTmp(async (dir) => {
       const src = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
