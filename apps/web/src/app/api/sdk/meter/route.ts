@@ -340,7 +340,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     // a charge, cost nothing to send, so they must not count against the buyer.
     const scoreCall = async () => {
       const key = { keyId: body.keyId, keyCreatedAt: keyInfo?.createdAt, keyLastUsedAt: keyInfo?.lastUsedAt }
-      const fraudResult = await detectFraud({ consumerId, toolId, costCents, ip, ...key, method: body.method })
+      const fraudResult = await detectFraud({ consumerId, toolId, costCents, ip, ...key, method: body.method, plan: { tier: toolDev.developerTier, isFoundingMember: toolDev.developerIsFoundingMember } })
       if (fraudResult.flagged) charge.isFlagged = true
       const call = { id: charge.id, consumerId, toolId, developerId: toolDev.developerId, costCents }
       // Above 95, the buyer's next key checks are refused, before the tool runs: for a minute from now, wherever that is stored.

@@ -35,8 +35,8 @@ const SIGNAL_DEFINITIONS: SignalDefinition[] = [
   {
     name: 'rate_spike',
     displayName: 'Rate Spike Detection',
-    description: 'Flags consumers exceeding 50 invocations within a 60-second window.',
-    threshold: '>50 req/60s',
+    description: 'Flags consumers exceeding twice your plan\'s call limit within a 60-second window, or 50 invocations through the Smart Proxy.',
+    threshold: '>2x plan limit/60s (proxy: >50)',
     riskContribution: '+50 risk score',
     redisKeyPattern: 'fraud:rate:{consumerId}:{toolId}',
     fallbackBehavior: 'Falls back to in-memory counter when Redis is unavailable.',
@@ -46,8 +46,8 @@ const SIGNAL_DEFINITIONS: SignalDefinition[] = [
   {
     name: 'hourly_velocity',
     displayName: 'Hourly Velocity',
-    description: 'Flags consumers exceeding 500 invocations in a rolling 1-hour window.',
-    threshold: '>500 req/hour',
+    description: 'Flags consumers whose calls in one hour exceed 122 times your plan\'s limit per minute, or 500 invocations through the Smart Proxy.',
+    threshold: '>122x plan limit/hour (proxy: >500)',
     riskContribution: '+35 risk score',
     redisKeyPattern: 'fraud:hourly:{consumerId}:{toolId}',
     fallbackBehavior: 'Falls back to in-memory counter when Redis is unavailable.',
@@ -57,8 +57,8 @@ const SIGNAL_DEFINITIONS: SignalDefinition[] = [
   {
     name: 'ip_velocity',
     displayName: 'IP Velocity',
-    description: 'Detects a single IP address making more than 100 requests per minute across all consumers.',
-    threshold: '>100 req/min per IP',
+    description: 'Detects a single IP address making more than 100 requests per minute across all consumers through the Smart Proxy. Not used for SDK calls, where the address is your own server.',
+    threshold: '>100 req/min per IP (proxy only)',
     riskContribution: '+40 risk score',
     redisKeyPattern: 'fraud:ip:{ip}',
     fallbackBehavior: 'Falls back to in-memory counter when Redis is unavailable.',

@@ -30,6 +30,7 @@ vi.mock('@/lib/redis', () => {
   }
   const commands = {
     zadd: (key: string, { score, member }: { score: number; member: number }) => change<Map<number, number>>(key, (set = new Map()) => set.set(member, score)).size,
+    zremrangebyscore: (key: string, from: number, to: number) => void change<Map<number, number>>(key, (set = new Map()) => new Map([...set].filter(([, score]) => score < from || score > to))),
     zcount: (key: string, over: string) => [...((read(key)?.value as Map<number, number>)?.values() ?? [])].filter((score) => score > Number(over.slice(1))).length,
     get: (key: string) => read(key)?.value ?? null,
     set: (key: string, value: unknown, options: { ex?: number; nx?: boolean } = {}) => {
@@ -77,7 +78,7 @@ vi.mock('@/lib/redis', () => {
 })
 vi.mock('@/lib/crypto', () => ({ apiKeyHashCandidates: (key: string) => [key] }))
 const allow = vi.hoisted(() => async () => ({ success: true }))
-vi.mock('@/lib/rate-limit', () => ({ sdkLimiter: {}, apiLimiter: {}, checkRateLimit: allow, checkTieredRateLimit: allow, getClientIp: () => '203.0.113.9' }))
+vi.mock('@/lib/rate-limit', async (original) => ({ getTierLimits: (await original<typeof import('@/lib/rate-limit')>()).getTierLimits, sdkLimiter: {}, apiLimiter: {}, checkRateLimit: allow, checkTieredRateLimit: allow, getClientIp: () => '203.0.113.9' }))
 vi.mock('@/lib/email', () => ({ suspiciousActivityEmail: () => ({ subject: 's', html: 'h' }), baseEmailTemplate: () => '', accountLockedEmail: vi.fn(), sendEmail: vi.fn() }))
 vi.mock('@/lib/notifications', () => ({ sendNotificationEmail: vi.fn(async () => undefined), notifyDeveloper: vi.fn(async () => undefined) }))
 vi.mock('@/lib/cron-auth', () => ({ verifyCronAuth: () => 'ok' }))
@@ -91,6 +92,7 @@ import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/rou
 import { POST as proxy } from '@/app/api/proxy/[slug]/route'
 import { GET as detectAnomalies } from '@/app/api/cron/anomaly-detection/route'
 import { invocations } from '@/lib/db/schema'
+import { detectFraud } from '@/lib/fraud'
 import { safeFetch } from '@/lib/safe-egress'
 import { logger } from '@/lib/logger'
 import { sendNotificationEmail } from '@/lib/notifications'
@@ -143,17 +145,29 @@ const charge = (extra = {}) =>
 /** What `work` gives, or nothing after three seconds. */
 const inTime = <T>(work: Promise<T>) => Promise.race([work, new Promise<undefined>((done) => setTimeout(done, 3_000))])
 /** `count` charges, one every `seconds`. Gives the number of answers with each status, and the last answer. */
-async function calls(count: number, seconds: number) {
+async function calls(count: number, seconds: number, costCents = 5) {
   const statuses: Record<number, number> = {}
   let last: unknown
   for (let i = 0; i < count; i++) {
-    const response = await charge()
+    const response = await charge({ costCents })
     statuses[response.status] = (statuses[response.status] ?? 0) + 1
     last = await response.json()
     vi.setSystemTime(Date.now() + seconds * 1000)
   }
   return { statuses, last }
 }
+/** Scores `count` calls as the meter route does, one every `seconds`, without charging them. Gives the highest score. */
+async function scored(count: number, seconds: number, { costCents = 5, consumerId = BUYER, tier = 'free' } = {}) {
+  let highest = 0
+  for (let i = 0; i < count; i++) {
+    const { riskScore } = await detectFraud({ consumerId, toolId: TOOL, costCents, ip: '203.0.113.9', plan: { tier } })
+    highest = Math.max(highest, riskScore)
+    vi.setSystemTime(Date.now() + seconds * 1000)
+  }
+  return highest
+}
+/** As many calls as the free plan's limit of 200 a minute can let through in 60 seconds, for more than $50. An equal one after them scores above 95. Without Redis, it has to cost more than $10 for that. */
+const wholeMinute = (costCents = 20) => scored(400, 0.02, { costCents })
 async function books() {
   return (await pg.query(`SELECT b.balance_cents AS buyer, d.balance_cents AS developer, i.* FROM consumer_tool_balances b, developers d,
     (SELECT count(*)::int AS calls, (count(*) FILTER (WHERE is_flagged))::int AS flagged FROM invocations) i`)).rows[0]
@@ -175,20 +189,65 @@ describe('the fraud check on the SDK path', () => {
   }, 60_000)
 
   it('charges and flags the calls of a burst, and refuses the key check for the next minute', async () => {
-    const { statuses, last } = await calls(110, 0.5)
-    expect(statuses).toEqual({ 200: 110 })
+    const { statuses, last } = await calls(450, 0.1, 20)
+    expect(statuses).toEqual({ 200: 450 })
     expect(last).toMatchObject({ success: true, isFlagged: true, rateLimited: true })
-    expect(await books()).toEqual({ buyer: 10000 - 110 * 5, developer: 110 * 5, calls: 110, flagged: 60 })
+    expect(await books()).toEqual({ buyer: 10000 - 450 * 20, developer: 450 * 20, calls: 450, flagged: 200 })
 
     const refused = await checkKey()
     expect([refused.status, (await refused.json()).code]).toEqual([429, 'FRAUD_DETECTED'])
     await expectKeyChecks([61, 200])
+  }, 20_000)
+
+  it('lets a buyer use the whole plan, also on a server that is busy with other buyers', async () => {
+    // An hour with 200 calls a minute of this buyer and 2,000 of others
+    let highest = 0
+    for (let i = 0; i < 60 * 200; i++) {
+      highest = Math.max(highest, await scored(1, 0.3))
+      for (let other = 1; other <= 10; other++) await scored(1, 0, { consumerId: `other-${other}` })
+    }
+    expect(highest).toBe(65) // the same price within 2 seconds, and more than $50 in the hour
+    expect((await calls(5, 0.3)).statuses).toEqual({ 200: 5 })
+    expect([(await checkKey()).status, emails()]).toEqual([200, 0])
+  }, 20_000)
+
+  it('lets through the most calls that the sliding window of the plan allows in a minute', async () => {
+    expect(await scored(394, 0.15, { costCents: 20 })).toBe(80)
+    expect((await calls(5, 0.15, 20)).statuses).toEqual({ 200: 5 })
+    expect([(await checkKey()).status, emails()]).toEqual([200, 0])
   })
+
+  it('does not take a buyer who is over the plan for a fraudster', async () => {
+    // An hour with 300 calls a minute, on a plan of 200
+    expect(await scored(60 * 300, 0.2)).toBe(80) // elevated, the same price within 2 seconds, and more than $50
+    expect((await charge()).status).toBe(200)
+    expect([(await checkKey()).status, emails()]).toEqual([200, 0])
+  }, 20_000)
+
+  it('does not count calls to a tool on a larger plan', async () => {
+    await scored(2000, 0.01, { tier: 'enterprise', costCents: 1 })
+    expect((await charge()).status).toBe(200)
+    expect(await books()).toMatchObject({ calls: 1, flagged: 0 })
+  })
+
+  it('keeps only the latest refusals of a buyer who is refused again and again', async () => {
+    const refusals = () => (holder.entries.get(`fraud:refused:${BUYER}`)!.value as Map<number, number>).size
+    const ended = Date.now() - 1
+    for (let window = 0; window < 20; window++) {
+      await wholeMinute()
+      await calls(3, 0.1, 20)
+      await expectKeyChecks([59, 429])
+    }
+    expect(refusals()).toBeLessThanOrEqual(2 * 3)
+    expect(Math.min(...(holder.entries.get(`fraud:refused:${BUYER}`)!.value as Map<number, number>).keys())).toBeGreaterThan(ended)
+    await expectKeyChecks([2, 200])
+  }, 20_000)
+
   it.each([
     ['calls that the buyer cannot pay', { costCents: 9_000_000 }, 402, 0],
     ['one call that is sent again and again', { idempotencyKey: 'the-same-call-0001' }, 200, 1],
   ])('does not count %s against the buyer', async (_name, extra, status, charged) => {
-    for (let i = 0; i < 110; i++) expect((await charge(extra)).status).toBe(status)
+    for (let i = 0; i < 450; i++) expect((await charge(extra)).status).toBe(status)
     expect((await charge()).status).toBe(200)
     expect(await books()).toEqual({ buyer: 10000 - (charged + 1) * 5, developer: (charged + 1) * 5, calls: charged + 1, flagged: 0 })
     expect([(await checkKey()).status, emails()]).toEqual([200, 0])
@@ -208,27 +267,28 @@ describe('the fraud check on the SDK path', () => {
   })
 
   it('sends the buyer one warning a day', async () => {
-    await calls(110, 0.5)
-    vi.setSystemTime(start + 3 * 3600_000)
-    await calls(110, 0.5)
-    expect(emails()).toBe(1)
-    vi.setSystemTime(start + 25 * 3600_000)
-    await calls(110, 0.5)
+    for (const [hours, warnings] of [[0, 1], [3, 1], [25, 2]]) {
+      vi.setSystemTime(start + hours * 3600_000)
+      await wholeMinute()
+      await calls(5, 0.1, 20)
+      expect(emails()).toBe(warnings)
+    }
     expect(emails()).toBe(2)
   }, 20_000)
 
   it('sends the warning also if the answer to its claim is lost', async () => {
-    await calls(100, 0.5)
+    await wholeMinute()
     const before = emails()
     holder.sendsTwice = true
-    await calls(5, 0.5)
+    await calls(5, 0.1, 20)
     expect([before, emails()]).toEqual([0, 1])
   }, 20_000)
 
   it.each([['fails first and then works', true], ['works first and then fails', false]])('sends the buyer one warning a day if its store %s', async (_name, failsFirst) => {
     for (const isStoreDown of [failsFirst, !failsFirst]) {
       holder.isStoreDown = isStoreDown
-      await calls(110, 0.5)
+      await wholeMinute(1100)
+      await calls(3, 0.1, 1100)
       expect(emails()).toBe(1)
       vi.setSystemTime(Date.now() + 3600_000)
     }
@@ -255,7 +315,7 @@ describe('the fraud check on the SDK path', () => {
     await cutOff(theCall)
     await vi.waitFor(() => expect(emails()).toBe(1))
     vi.mocked(sendNotificationEmail).mockClear()
-    const counted = holder.entries.get(`fraud:rate:${BUYER}`)?.value
+    const counted = holder.entries.get(`fraud:rate:${BUYER}:200`)?.value
     const charged = { buyer: 10000 - 50 * 5 - 5000, developer: 50 * 5 + 5000, calls: 51 }
     expect([await books(), await openChecks()]).toEqual([{ ...charged, flagged: 0 }, [{ n: 1 }]])
     await twoMinutesPass()
@@ -263,7 +323,7 @@ describe('the fraud check on the SDK path', () => {
     expect((await charge(theCall)).status).toBe(200)
     for (let i = 0; i < 2; i++) expect((await runJob()).status).toBe(200)
     expect([await books(), await openChecks(), emails()]).toEqual([{ ...charged, flagged: 1 }, [{ n: 0 }], 1])
-    expect([holder.entries.get(`fraud:rate:${BUYER}`)?.value, (await checkKey()).status]).toEqual([counted, 200])
+    expect([holder.entries.get(`fraud:rate:${BUYER}:200`)?.value, (await checkKey()).status]).toEqual([counted, 200])
   })
 
   it('does not flag an ordinary call whose check was cut off, and leaves one alone that may still be at work', async () => {
@@ -276,9 +336,9 @@ describe('the fraud check on the SDK path', () => {
   })
 
   const open = '{"fraudCheck":{"keyLastUsedAt":null}}'
-  const add = (count: number, { notes = '{}', metadata = '', cost = 5, test = false, buyer = BUYER, ago = '72 hours 1 second' }) =>
+  const add = (count: number, { notes = '{}', metadata = '', cost = 5, test = false, buyer = BUYER, tool = TOOL, ago = '72 hours 1 second' }) =>
     pg.exec(`INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, is_test, metadata, created_at)
-      SELECT id, '${TOOL}', '${buyer}', '${KEY_ID}', 'search', ${cost}, ${test}, ${metadata ? `'${metadata}'` : `jsonb_build_object('settlegrid', jsonb_build_object('id', id) || '${notes}')`}, now() - interval '${ago}' FROM (SELECT gen_random_uuid() AS id FROM generate_series(1, ${count})) AS made`)
+      SELECT id, '${tool}', '${buyer}', '${KEY_ID}', 'search', ${cost}, ${test}, ${metadata ? `'${metadata}'` : `jsonb_build_object('settlegrid', jsonb_build_object('id', id) || '${notes}')`}, now() - interval '${ago}' FROM (SELECT gen_random_uuid() AS id FROM generate_series(1, ${count})) AS made`)
 
   it('gets to every open check, however old, also past a batch of them that fails and one that gets no answer', async () => {
     await add(101, { cost: 7, ago: '40 days', notes: open })
@@ -326,6 +386,25 @@ describe('the fraud check on the SDK path', () => {
     expect([...holder.entries.keys()].filter((key) => !key.startsWith('fraud:warned:'))).toEqual([]) // counted nothing
   })
 
+  const at = (tier: string, isFounder = false) => `INSERT INTO developers (id, tier, is_founding_member) VALUES ('${id(8)}', '${tier}', ${isFounder}); INSERT INTO tools (id, developer_id) VALUES ('${id(9)}', '${id(8)}')`
+  it.each([
+    ['239 calls to a tool on the same plan', 239, '1 second', at('free'), 0, 0],
+    ['240 calls to a tool on the same plan', 240, '1 second', at('free'), 1, 0],
+    ['240 calls to a tool on another plan with the same limit', 240, '1 second', at('standard'), 1, 0],
+    ['240 calls to a tool on a larger plan', 240, '1 second', at('builder'), 0, 0],
+    ['240 calls to a tool of a founding member', 240, '1 second', at('free', true), 0, 0],
+    ['24,399 calls in the hour', 24_399, '50 minutes', at('free'), 1, 0],
+    ['24,400 calls in the hour', 24_400, '50 minutes', at('free'), 1, 1],
+    ['24,400 calls in the hour on a larger plan', 24_400, '50 minutes', at('builder'), 1, 0],
+  ])('a late check counts calls by the limit of the plan: %s', async (_name, count, before, other, flagged, warnings) => {
+    await pg.exec(`UPDATE api_keys SET created_at = now() - interval '73 hours'; ${other}`)
+    await add(count, { cost: 1, tool: id(9), ago: `72 hours ${before}` })
+    await add(1, { cost: 2000, ago: '72 hours', notes: open })
+    await runJob()
+    expect([await openChecks(), (await pg.query(`SELECT count(*)::int AS flagged FROM invocations WHERE is_flagged`)).rows]).toEqual([[{ n: 0 }], [{ flagged }]])
+    await vi.waitFor(() => expect(emails()).toBe(warnings))
+  })
+
   it('ignores such notes in calls from before the release, when a caller could store any metadata', async () => {
     const notes = { fraudCheck: { keyLastUsedAt: null }, refusedUntil: Date.now() + 3600_000 }
     await pg.exec(`UPDATE api_keys SET created_at = now() - interval '73 hours'`)
@@ -349,7 +428,7 @@ describe('the fraud check on the SDK path', () => {
   })
 
   it('tells the caller that the key checks are refused also while the result cannot be stored, and again for a repeat', async () => {
-    await calls(100, 0.5) // the next one scores above 95
+    await wholeMinute()
     holder.stuckResults = 2
     for (let i = 0; i < 2; i++) expect(await (await charge(theCall)).json()).toMatchObject({ success: true, rateLimited: true })
     expect(await openChecks()).toEqual([{ n: 1 }])
@@ -358,24 +437,25 @@ describe('the fraud check on the SDK path', () => {
 
   it('tells the caller to check the key again if neither Redis nor the database stores the refusal in time', async () => {
     holder.isStoreDown = true
-    await calls(100, 0.5)
+    await wholeMinute(1100)
     holder.stuckResults = 1
-    expect(await (await inTime(charge()))?.json()).toMatchObject({ success: true, rateLimited: true })
+    expect(await (await inTime(charge({ costCents: 1100 })))?.json()).toMatchObject({ success: true, rateLimited: true })
   })
 
   it('refuses the key check for a minute from when the score is ready, also if that takes long and only the database stores it', async () => {
     holder.isStoreDown = true
-    await calls(100, 0.1)
+    await wholeMinute(5000)
+    await pg.exec(`UPDATE api_keys SET last_used_at = '2020-01-01'`) // a signal that doesn't pass while the store is slow
     holder.isStoreSilent = true
     const answer = charge(theCall)
-    await vi.waitFor(async () => expect(await books()).toMatchObject({ calls: 101 }))
+    await vi.waitFor(async () => expect(await books()).toMatchObject({ calls: 1 }))
     vi.setSystemTime(Date.now() + 40_000)
     expect(await (await answer).json()).toMatchObject({ rateLimited: true })
     await expectKeyChecks([59, 429], [2, 200])
   })
 
   it('ends a refusal when it was to end, also if Redis gets it later than the database, or after a newer one', async () => {
-    await calls(100, 0.1)
+    await wholeMinute()
     holder.late = []
     for (const seconds of [30, 20]) {
       await charge()
@@ -403,22 +483,22 @@ describe('the fraud check on the SDK path', () => {
   })
 
   it('tells the caller again, when a charge is repeated, that the key checks are refused', async () => {
-    await calls(105, 0.5)
+    await wholeMinute()
     const answer = async () => (await charge(theCall)).json()
     const first = await answer()
     expect(first).toMatchObject({ isFlagged: true, rateLimited: true })
     const before = await books()
-    expect([await answer(), await books(), holder.entries.get(`fraud:rate:${BUYER}`)?.value]).toEqual([first, before, 106])
+    expect([await answer(), await books(), holder.entries.get(`fraud:rate:${BUYER}:200`)?.value]).toEqual([first, before, 401])
     vi.setSystemTime(Date.now() + 61_000)
     expect(await answer()).not.toHaveProperty('rateLimited')
   })
 
   it.each(['isStoreDown', 'isStoreSilent'] as const)('charges a burst and refuses the key check for a minute also with %s, and when the store works again', async (outage) => {
     holder.isStoreDown = true
-    await calls(100, 0.5)
+    await wholeMinute(1100)
     Object.assign(holder, { isStoreDown: false, [outage]: true })
-    for (let i = 0; i < 2; i++) expect(await (await inTime(charge()))?.json()).toMatchObject({ success: true, isFlagged: true, rateLimited: true })
-    expect(await books()).toMatchObject({ buyer: 10000 - 102 * 5, developer: 102 * 5, calls: 102 })
+    for (let i = 0; i < 2; i++) expect(await (await inTime(charge({ costCents: 1100 })))?.json()).toMatchObject({ success: true, isFlagged: true, rateLimited: true })
+    expect(await books()).toMatchObject({ buyer: 10000 - 2 * 1100, developer: 2 * 1100, calls: 2 })
     expect((await inTime(checkKey()))?.status).toBe(429)
     Object.assign(holder, { isStoreDown: false, isStoreSilent: false })
     await expectKeyChecks([0, 429], [61, 200])
@@ -435,11 +515,12 @@ describe('the fraud check on the SDK path', () => {
       return path === 'validate-key' ? checkKey() : path === 'meter' ? meter(new NextRequest(url, init as never)) : new Response('{}')
     })
     const tool = vi.fn(async () => 'result')
-    const wrap = () => settlegrid.init({ toolSlug: 'my-tool', pricing: { defaultCostCents: 5 } }).wrap(tool)
+    const wrap = () => settlegrid.init({ toolSlug: 'my-tool', pricing: { defaultCostCents: 1100 } }).wrap(tool)
     const saved = wrap()
     const call = () => (isReused ? saved : wrap())({}, { headers: { 'x-api-key': KEY } })
     expect(await call()).toBe('result')
-    await calls(110, 0.5)
+    await wholeMinute(1100)
+    await calls(3, 0.1, 1100)
     if (isReused) expect(await call()).toBe('result')
     const before = await books()
     await expect(call()).rejects.toBeInstanceOf(RateLimitedError)
