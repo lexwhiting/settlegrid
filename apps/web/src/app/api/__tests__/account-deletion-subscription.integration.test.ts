@@ -30,9 +30,11 @@ const H = vi.hoisted(() => {
   })
   const retrieve = vi.fn(async (id: string, _params?: object, _options?: { timeout?: number }) => ({ ...get(id), items: { data: [{ id: 'si_1' }] } }))
   // Stripe's search finds ended ones too, but not one that is only just there.
-  const search = vi.fn(async ({ query }: { query: string }, _options?: { timeout?: number }) => ({
-    data: [...subs.values()].filter((s) => query === `metadata['developerId']:'${s.developer}'` && !s.id.includes('new')),
-  }))
+  const search = vi.fn(async ({ query, limit, page }: { query: string; limit: number; page?: string }, _options?: { timeout?: number }) => {
+    const all = [...subs.values()].filter((s) => query === `metadata['developerId']:'${s.developer}'` && !s.id.includes('new'))
+    const [from, to] = [Number(page ?? 0), Number(page ?? 0) + limit]
+    return { data: all.slice(from, to), has_more: to < all.length, next_page: to < all.length ? String(to) : null }
+  })
   const cancel = vi.fn(async (id: string, _params?: object, _options?: { timeout?: number }) => {
     const sub = get(id)
     if (sub.status === 'canceled') throw missing()
@@ -227,9 +229,7 @@ describe('account deletion ends the plan subscription', () => {
     await seed({ stripeSubscriptionId: null })
     addSub('sub_unknown', 'past_due')
     addSub('sub_expired', 'incomplete_expired')
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
-
     expect(status('sub_unknown')).toBe('canceled')
     expect(H.cancel.mock.calls.map(([id]) => id)).toEqual(['sub_unknown'])
     await expectWiped()
@@ -249,15 +249,13 @@ describe('account deletion ends the plan subscription', () => {
     addSub('sub_other', 'past_due')
     H.subs.set('sub_stranger', { id: 'sub_stranger', customer: 'cus_2', status: 'active' })
     await arrange()
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
-
     expect(['sub_1', 'sub_other', 'sub_stranger'].map(status)).toEqual(['canceled', 'canceled', 'active'])
     await expectWiped()
   })
 
   it.each([
-    ['that the stored subscription belongs to', 'cus_1', () => H.search.mockResolvedValue({ data: [] })],
+    ['that the stored subscription belongs to', 'cus_1', () => H.search.mockResolvedValue({ data: [], has_more: false, next_page: null })],
     ['that only a search finds', 'cus_2', () => {}],
   ])('looks under both customers, the stored one and the one %s', async (_case, customer, arrange) => {
     await seed({ stripeCustomerId: 'cus_2' })
@@ -265,10 +263,21 @@ describe('account deletion ends the plan subscription', () => {
     addSub('sub_a')
     addSub('sub_b', 'active', 'cus_2')
     arrange()
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
-
     expect([...H.subs.values()].map((sub) => sub.status)).toEqual(['canceled', 'canceled', 'canceled'])
+  })
+
+  it.each([
+    ['every page', () => {}, 200],
+    ['a later page fails', () => H.search.mockImplementation((params) => (params.page ? Promise.reject(new Error('Stripe is down')) : SEARCH(params))), 500],
+    ['Stripe does not say where the next page is', () => H.search.mockImplementation(async (params) => ({ ...(await SEARCH(params)), next_page: null })), 500],
+  ])('a search with more than one page of ended ones, and a running one of another customer on the last: %s', async (_case, arrange, answer) => {
+    await seed()
+    for (let i = 1; i <= 200; i++) addSub(`sub_${i}`, 'canceled')
+    addSub('sub_last', 'active', 'cus_3')
+    arrange()
+    expect((await deleteDeveloper(deleteRequest())).status).toBe(answer)
+    expect([status('sub_last'), H.deleteLogin.mock.calls.length, (await developer()).stripeCustomerId]).toEqual(answer === 200 ? ['canceled', 1, null] : ['active', 0, 'cus_1'])
   })
 
   it.each([
@@ -281,18 +290,14 @@ describe('account deletion ends the plan subscription', () => {
   ])('completes when the subscription is %s', async (_case, arrange) => {
     await seed()
     arrange()
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
-
     expect(H.list).toHaveBeenCalled()
     await expectWiped()
   })
 
   it('does not call Stripe for an account without Stripe ids', async () => {
     await seed({ stripeCustomerId: null, stripeSubscriptionId: null })
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
-
     expect(H.getStripeClient).not.toHaveBeenCalled()
     await expectWiped()
   })
@@ -306,9 +311,7 @@ describe('when a step fails', () => {
     await seed()
     addSub('sub_1')
     breakStripe()
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
-
     expect(await deletionStatuses()).toEqual(['failed'])
     expect(await developer()).toMatchObject({
       email: 'person@example.com', supabaseUserId: LOGIN,
@@ -318,7 +321,6 @@ describe('when a step fails', () => {
     expect(H.deleteLogin).not.toHaveBeenCalled()
 
     expect((await runCron()).status).toBe(200)
-
     expect(await deletionStatuses()).toEqual(['completed'])
     expect(status('sub_1')).toBe('canceled')
     await expectWiped()
@@ -328,7 +330,6 @@ describe('when a step fails', () => {
     await seed()
     addSub('sub_1')
     H.deleteLogin.mockRejectedValueOnce(new Error('login service is down'))
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
     expect(status('sub_1')).toBe('canceled')
     expect(await deletionStatuses()).toEqual(['failed'])
@@ -367,9 +368,7 @@ describe('when Stripe is slow', () => {
     H.search.mockImplementation(slowly(listMs, SEARCH))
     const running = () => [...H.subs.values()].filter((s) => s.status !== 'canceled')
     const start = Date.now()
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
-
     expect(Date.now() - start).toBeLessThanOrEqual(25_000)
     expect(running()).toHaveLength(12 - cancelled)
     expect(status('sub_1')).toBe('canceled')
@@ -420,7 +419,6 @@ describe('other requests at the same time', () => {
       })
 
       expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
-
       expect(status('sub_new')).toBe('canceled')
       await expectWiped()
     })
@@ -455,7 +453,6 @@ describe('other requests at the same time', () => {
       addSub('sub_new')
       arrange()
     })
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
     expect(await developer()).toMatchObject({ email: 'person@example.com', stripeCustomerId: 'cus_1' })
     H.list.mockImplementation(LIST)
@@ -476,9 +473,7 @@ describe('other requests at the same time', () => {
       await runCron() // finishes the whole deletion while the request waits for Stripe
       return CANCEL(id)
     })
-
     expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
-
     expect(H.cancel).toHaveBeenCalledTimes(2)
     expect(await deletionStatuses()).toEqual(['completed', 'completed'])
     await expectWiped()
@@ -515,7 +510,6 @@ describe('late Stripe events', () => {
 
     await deleteDeveloper(deleteRequest())
     expect((await updated('evt_late')).status).toBe(200)
-
     await expectWiped()
   })
 
@@ -528,7 +522,6 @@ describe('late Stripe events', () => {
     expect((await checkoutCompleted('evt_checkout', 'sub_late')).status).toBe(500)
     expect(status('sub_late')).toBe('active')
     expect((await checkoutCompleted('evt_checkout', 'sub_late')).status).toBe(200)
-
     expect(status('sub_late')).toBe('canceled')
     await expectWiped()
   })

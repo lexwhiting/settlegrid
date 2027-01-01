@@ -70,6 +70,19 @@ function stripeCalls(budgetMs: number) {
   }
 }
 
+/** Every subscription with our developer id, page by page. Throws if Stripe doesn't give them all in time. */
+async function findOurs(developerId: string, run: ReturnType<typeof stripeCalls>): Promise<Stripe.Subscription[]> {
+  const found: Stripe.Subscription[] = []
+  let page: string | null | undefined
+  do {
+    const answer = await run((options) => getStripeClient().subscriptions.search({ query: `metadata['developerId']:'${developerId}'`, limit: 100, page: page ?? undefined }, options))
+    if (!answer || (answer.has_more && !answer.next_page)) throw new Error('Stripe did not give every subscription of this account')
+    found.push(...answer.data)
+    page = answer.has_more ? answer.next_page : null
+  } while (page)
+  return found
+}
+
 type Account = { developerId?: string; customerId?: string | null; subscriptionId?: string | null }
 
 /**
@@ -85,9 +98,9 @@ async function findRunning({ developerId, customerId, subscriptionId }: Account,
   const stripe = getStripeClient()
   const [stored, ours] = await Promise.all([
     subscriptionId ? run((options) => stripe.subscriptions.retrieve(subscriptionId, {}, options)) : null,
-    developerId ? run((options) => stripe.subscriptions.search({ query: `metadata['developerId']:'${developerId}'`, limit: 100 }, options)) : null,
+    developerId ? findOurs(developerId, run) : [],
   ])
-  const owners = [stored, ...(ours?.data ?? [])].map((s) => (typeof s?.customer === 'string' ? s.customer : s?.customer?.id))
+  const owners = [stored, ...ours].map((s) => (typeof s?.customer === 'string' ? s.customer : s?.customer?.id))
   const customers = [...new Set([customerId, ...owners])].filter((id) => typeof id === 'string')
   const pages = await Promise.all(
     customers.flatMap((customer) =>
