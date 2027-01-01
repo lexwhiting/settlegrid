@@ -3,6 +3,7 @@ import { and, eq, sql } from 'drizzle-orm'
 import { db } from './db'
 import { invocations } from './db/schema'
 import { getRedis, tryRedis as tryRedisForLong } from './redis'
+import { REFUSED_MS } from './key-checks'
 import { logger } from './logger'
 import { getTierLimits } from './rate-limit'
 import { accountLockedEmail, sendEmail } from './email'
@@ -335,7 +336,7 @@ export async function detectFraud(params: {
 }
 
 // ── What follows from a high score ──────────────────────────────────────────
-export const REFUSED_SECONDS = 60
+export const REFUSED_SECONDS = REFUSED_MS / 1000
 const WARNED_SECONDS = 24 * 60 * 60
 
 /** Refuses the buyer's key checks until then. Redis may do this late, again or after a newer one: each deadline is an entry of

@@ -134,7 +134,7 @@ beforeEach(async () => {
     INSERT INTO tools (id, developer_id, slug) VALUES ('${TOOL}', '${DEV}', 'my-tool');
     INSERT INTO consumers (id) VALUES ('${BUYER}');
     INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 1000);
-    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
+    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}', now());
   `)
   vi.stubEnv('SEARCH_ENDPOINT', 'https://search.example')
   vi.stubGlobal('fetch', async (input: string | URL, init: RequestInit = {}) => {

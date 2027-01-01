@@ -118,7 +118,7 @@ async function setup(credit: { tool?: number; general?: number }, opts: { cache?
     INSERT INTO consumers VALUES ('${BUYER}', ${credit.general ?? 0});
     INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents)
       VALUES ('${BUYER}', '${TOOL}', ${credit.tool ?? 0});
-    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
+    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}', now());
   `)
 }
 

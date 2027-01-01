@@ -294,7 +294,8 @@ describe('Meter — Test Mode (POST /api/sdk/meter)', () => {
       // key is NOT actually a test key in DB
       .mockResolvedValueOnce([{ isTestKey: false }])
       // apiKeys createdAt for fraud check
-      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }])
+      .mockResolvedValueOnce([]) // no refusal of key checks
     mockDb.for.mockResolvedValueOnce([{ balanceCents: 1000, limitCents: null, spentCents: 0, resetAt: null }])
     // Insert invocation
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])

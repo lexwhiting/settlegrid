@@ -1,22 +1,18 @@
-import { and, eq, notInArray, sql, type SQLWrapper } from 'drizzle-orm'
+import { and, eq, notInArray, sql } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { finishAfterReply } from './after-reply'
 import { db } from './db'
 import { apiKeys, consumers, developers, invocations, tools } from './db/schema'
 import { suspiciousActivityEmail } from './email'
 import { claimDailyWarning, detectFraud, planLimit, type FraudResult, type PastUsage, type Plan } from './fraud'
+import { isOwn, ownNotes } from './key-checks'
 import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
-
-/** The platform's own notes about a paid SDK call, in its metadata. They count only with the id of that call: a caller can
- * send any metadata, also before these notes existed, but not that id, since the server makes it when it stores the call. */
-export const ownNotes = (id: string, notes: object = {}) => ({ settlegrid: { id, ...notes } })
-const isOwn = ({ id, metadata }: Record<'id' | 'metadata', SQLWrapper>) => sql`${metadata} #>> '{settlegrid,id}' = ${id}::text`
 
 /** A call on the SDK path is checked for fraud after it is charged. The charge stores the note `fraudCheck` with the call, in the
  * same transaction, and storing the result removes it. So if the server stops in between, or the result can't be stored, the
  * call still says that its check is open, and the anomaly detection job does it. Nothing here moves money. */
-export const openFraudCheck = (id: string, keyLastUsedAt: Date | null | undefined) => ownNotes(id, { fraudCheck: { keyLastUsedAt: keyLastUsedAt ?? null } })
+export const openFraudCheck = (id: string, keyLastUsedAt: Date | null | undefined, notes = {}) => ownNotes(id, { ...notes, fraudCheck: { keyLastUsedAt: keyLastUsedAt ?? null } })
 const isOpen = and(isOwn(invocations), sql`${invocations.metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`)
 const [BATCH, WORK_MS, STEP_MS] = [100, 60_000, 2_000]
 

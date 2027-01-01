@@ -197,7 +197,7 @@ async function setup(opts: { tool?: number | null; general?: number; pricing?: u
     INSERT INTO developers (id) VALUES ('${DEV}');
     INSERT INTO tools (id, developer_id, slug) VALUES ('${TOOL}', '${DEV}', 'my-tool');
     INSERT INTO consumers VALUES ('${BUYER}', ${general}), ('${OTHER_BUYER}', 700);
-    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
+    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}', now());
     INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents, spending_limit_cents)
       SELECT '${BUYER}', '${TOOL}', ${tool}, ${limit} WHERE ${tool !== null};
     INSERT INTO referrals (referral_code, commission_pct, status) VALUES ('REF1', 20, 'active'), ('OLD', 20, 'revoked');
@@ -812,7 +812,7 @@ describe('SDK charges above a rate limit', () => {
     vi.mocked(checkRateLimit).mockResolvedValue(ALLOWED)
     expect((await checkKey()).status).toBe(200)
     for (const { buyer, apiKey } of others) {
-      await pg.exec(`INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES (gen_random_uuid(), '${buyer}', '${TOOL}', '${apiKey}')`)
+      await pg.exec(`INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES (gen_random_uuid(), '${buyer}', '${TOOL}', '${apiKey}', now())`)
       expect((await validateKey(request('/api/sdk/validate-key', { apiKey, toolSlug: 'my-tool' }))).status).toBe(200)
     }
     vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)

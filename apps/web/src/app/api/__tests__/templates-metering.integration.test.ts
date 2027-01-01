@@ -155,7 +155,7 @@ describe.each(SAMPLES)('%s', (template, tool, args) => {
       INSERT INTO tools (id, developer_id, slug) VALUES ('${TOOL}', '${DEV}', '${template.replace('settlegrid-', '')}');
       INSERT INTO consumers VALUES ('${BUYER}', 0);
       INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 10);
-      INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
+      INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}', now());
     `)
   })
 

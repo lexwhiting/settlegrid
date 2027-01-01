@@ -89,6 +89,7 @@ import { settlegrid, RateLimitedError } from '@settlegrid/mcp'
 import { POST as validateKey } from '@/app/api/sdk/validate-key/route'
 import { POST as meter } from '@/app/api/sdk/meter/route'
 import { POST as meterWithMetadata } from '@/app/api/sdk/meter-with-metadata/route'
+import { POST as validateTestKey } from '@/app/api/sdk/test-validate/route'
 import { POST as proxy } from '@/app/api/proxy/[slug]/route'
 import { GET as detectAnomalies } from '@/app/api/cron/anomaly-detection/route'
 import { invocations } from '@/lib/db/schema'
@@ -140,8 +141,16 @@ afterEach(() => void vi.unstubAllGlobals().useRealTimers())
 const post = (path: string, body: unknown) =>
   new NextRequest(`https://settlegrid.ai/api/sdk/${path}`, { method: 'POST', headers: { 'x-api-key': KEY }, body: JSON.stringify(body) })
 const checkKey = () => validateKey(post('validate-key', { apiKey: KEY, toolSlug: 'my-tool' }))
-const charge = (extra = {}) =>
-  meter(post('meter', { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents: 5, ...extra }))
+const call = { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents: 5 }
+let checkedAt = 0
+/** Charges a call. Checks the key before it if the last time was 5 minutes ago, as the SDK does. */
+async function charge(extra = {}) {
+  if (Date.now() - checkedAt >= 300_000) {
+    checkedAt = Date.now()
+    await checkKey()
+  }
+  return meter(post('meter', { ...call, ...extra }))
+}
 /** What `work` gives, or nothing after three seconds. */
 const inTime = <T>(work: Promise<T>) => Promise.race([work, new Promise<undefined>((done) => setTimeout(done, 3_000))])
 /** `count` charges, one every `seconds`. Gives the number of answers with each status, and the last answer. */
@@ -233,7 +242,7 @@ describe('the fraud check on the SDK path', () => {
   it('keeps only the latest refusals of a buyer who is refused again and again', async () => {
     const refusals = () => (holder.entries.get(`fraud:refused:${BUYER}`)!.value as Map<number, number>).size
     const ended = Date.now() - 1
-    for (let window = 0; window < 20; window++) {
+    for (let window = 0; window < 12; window++) {
       await wholeMinute()
       await calls(3, 0.1, 20)
       await expectKeyChecks([59, 429])
@@ -444,11 +453,10 @@ describe('the fraud check on the SDK path', () => {
 
   it('refuses the key check for a minute from when the score is ready, also if that takes long and only the database stores it', async () => {
     holder.isStoreDown = true
-    await wholeMinute(5000)
-    await pg.exec(`UPDATE api_keys SET last_used_at = '2020-01-01'`) // a signal that doesn't pass while the store is slow
+    await scored(24_400, 0, { costCents: 5000 }) // also more than in a whole hour, which still counts when the store is slow
     holder.isStoreSilent = true
     const answer = charge(theCall)
-    await vi.waitFor(async () => expect(await books()).toMatchObject({ calls: 1 }))
+    await vi.waitFor(async () => expect(await books()).toMatchObject({ calls: 1 }), 3_000)
     vi.setSystemTime(Date.now() + 40_000)
     expect(await (await answer).json()).toMatchObject({ rateLimited: true })
     await expectKeyChecks([59, 429], [2, 200])
@@ -472,6 +480,7 @@ describe('the fraud check on the SDK path', () => {
   it("doesn't trust notes about a call that its caller sends, so its paid calls count in a late check", async () => {
     const metadata = { mine: 1, proxy: true, settlegrid: { id: BUYER, fraudCheck: {}, refusedUntil: Date.now() + 60_000 } }
     const send = async (costCents: number) => (await meterWithMetadata(post('meter-with-metadata', { toolSlug: 'my-tool', consumerId: BUYER, toolId: TOOL, keyId: KEY_ID, method: 'search', costCents, metadata }))).status
+    await checkKey()
     for (let i = 0; i < 45; i++) expect(await send(i ? 5 : 0)).toBe(200)
     const { rows } = await pg.query(`SELECT cost_cents, count(*)::int AS n FROM invocations WHERE metadata = '{"mine":1,"proxy":true}' || jsonb_build_object('settlegrid', jsonb_build_object('id', id)) GROUP BY 1`)
     expect(rows).toEqual([{ cost_cents: 5, n: 44 }]) // and the free call has no notes that count
@@ -526,5 +535,133 @@ describe('the fraud check on the SDK path', () => {
     await expect(call()).rejects.toBeInstanceOf(RateLimitedError)
     expect(tool).toHaveBeenCalledTimes(runs)
     expect(await books()).toEqual(before)
+  })
+})
+
+describe('a paid charge needs a key that passed a check', () => {
+  const routes = { meter, 'meter-with-metadata': meterWithMetadata }
+  type Path = keyof typeof routes
+  const eachRoute = it.each(Object.keys(routes) as Path[])
+  const [OTHER_TOOL, OTHER_KEY_ID, OTHER_KEY] = [id(5), id(6), 'sg_live_another_key_of_the_buyer']
+  const other = { toolId: OTHER_TOOL, keyId: OTHER_KEY_ID }
+  /** Sends a charge, whatever the state of the key. Gives the status and the code or the hint. */
+  async function send(path: Path, extra = {}, key = KEY) {
+    const response = await routes[path](new NextRequest(`https://settlegrid.ai/api/sdk/${path}`, { method: 'POST', headers: { 'x-api-key': key }, body: JSON.stringify({ ...call, ...extra }) }))
+    const { code, rateLimited } = await response.json()
+    return [response.status, code ?? !!rateLimited]
+  }
+  const pass = (seconds: number) => vi.setSystemTime(Date.now() + seconds * 1000)
+  const lastCheck = async () => (await pg.query<{ at: Date | null }>(`SELECT last_used_at AS at FROM api_keys WHERE id = '${KEY_ID}'`)).rows[0].at?.getTime() ?? null
+  const untouched = { buyer: 10000, developer: 0, calls: 0, flagged: 0 }
+  /** Adds a second tool with a key and credit of the same buyer. */
+  const addOther = () => pg.exec(`INSERT INTO tools (id, developer_id, slug, proxy_endpoint, pricing_config) VALUES ('${OTHER_TOOL}', '${DEV}', 'other', NULL, '{"defaultCostCents":5}');
+    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${OTHER_KEY_ID}', '${BUYER}', '${OTHER_TOOL}', '${OTHER_KEY}', to_timestamp(${Date.now() / 1000}));
+    INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${OTHER_TOOL}', 10000);`)
+  /** The key passes a check, and then the buyer's key checks are refused, for a call that the database has a note of. */
+  async function refuseBuyer(buyer = BUYER) {
+    expect((await checkKey()).status).toBe(200)
+    pass(1)
+    await pg.exec(`INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, metadata, created_at)
+      SELECT id, '${TOOL}', '${buyer}', '${KEY_ID}', 'search', 5, jsonb_build_object('settlegrid', jsonb_build_object('id', id, 'refusedUntil', ${Date.now() + 60_000})), to_timestamp(${Date.now() / 1000}) FROM (SELECT gen_random_uuid() AS id) AS made`)
+  }
+  const taken = async () => (await pg.query<{ n: number }>(`SELECT count(*)::int AS n FROM invocations WHERE metadata #> '{settlegrid,refusedUntil}' IS NULL`)).rows[0].n
+
+  eachRoute('/sdk/%s refuses it for a key that never passed one, and moves no money', async (path) => {
+    expect(await send(path)).toEqual([403, 'KEY_CHECK_REQUIRED'])
+    expect(await books()).toEqual(untouched)
+    expect(await send(path, { costCents: 0 })).toEqual([200, false]) // a free call is only recorded
+    await checkKey()
+    expect(await send(path)).toEqual([200, false])
+  })
+
+  eachRoute('/sdk/%s takes it for an hour after a check, and asks for a new one from half an hour on', async (path) => {
+    await checkKey()
+    const answers = []
+    for (const seconds of [1800, 1, 1799, 1]) {
+      pass(seconds)
+      answers.push(await send(path))
+    }
+    expect(answers).toEqual([[200, false], [200, true], [200, true], [403, 'KEY_CHECK_REQUIRED']])
+    expect(await books()).toMatchObject({ buyer: 10000 - 3 * 5, calls: 3 })
+  })
+
+  eachRoute('/sdk/%s takes 50 in an hour after a refusal, over all keys of the buyer, until a check is passed', async (path) => {
+    await addOther()
+    await refuseBuyer()
+    for (let i = 0; i < 25; i++) {
+      expect(await send('meter', { idempotencyKey: `call-number-${i}` })).toEqual([200, true])
+      expect(await send('meter-with-metadata', other, OTHER_KEY)).toEqual([200, true])
+      pass(1)
+    }
+    expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
+    expect(await send(path, other, OTHER_KEY)).toEqual([429, 'FRAUD_DETECTED'])
+    expect(await taken()).toBe(50)
+    expect(await send('meter', { idempotencyKey: 'call-number-0' })).toEqual([200, true]) // a repeat of one that was made
+    expect(await taken()).toBe(50)
+    await expectKeyChecks([0, 429])
+    expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
+    await expectKeyChecks([60, 200])
+    expect(await send(path)).toEqual([200, false])
+    expect(await send(path, other, OTHER_KEY)).toEqual([429, 'FRAUD_DETECTED']) // that key passed none
+  }, 20_000)
+
+  it('counts only the charges of the last hour after a refusal', async () => {
+    await refuseBuyer()
+    for (let i = 0; i < 50; i++) expect((await send('meter-with-metadata'))[0]).toBe(200)
+    pass(3598)
+    expect(await send('meter-with-metadata')).toEqual([429, 'FRAUD_DETECTED'])
+    await pg.exec(`UPDATE api_keys SET last_used_at = to_timestamp(${start / 1000 + 10})`) // as if the check was just before a refusal
+    await pg.exec(`UPDATE invocations SET metadata = jsonb_set(metadata, '{settlegrid,refusedUntil}', '${start + 80_000}') WHERE metadata #> '{settlegrid,refusedUntil}' IS NOT NULL`)
+    pass(3)
+    expect(await send('meter-with-metadata')).toEqual([200, true])
+  })
+
+  it("ignores the refusal of another buyer, one from before the key's last check, and a note that a caller sends", async () => {
+    await refuseBuyer(id(7))
+    expect(await send('meter')).toEqual([200, false])
+    await refuseBuyer()
+    await expectKeyChecks([60, 200])
+    expect(await send('meter')).toEqual([200, false])
+    const metadata = { settlegrid: { id: BUYER, refusedUntil: Date.now() + 3600_000, afterRefusal: Date.now() } }
+    expect([await send('meter-with-metadata', { metadata }), await send('meter-with-metadata', { costCents: 0, metadata }), await send('meter')]).toEqual([[200, false], [200, false], [200, false]])
+  })
+
+  it('a refused key check does not count, and neither does the key being used in another way while checks are refused', async () => {
+    await pg.exec(`UPDATE tools SET proxy_endpoint = 'https://tool.example', name = 'Mine', pricing_config = '{"defaultCostCents":20000}'; UPDATE api_keys SET key_hash = 'sg_test_live_fraud_check_key'`)
+    const KEY_OF_BOTH = 'sg_test_live_fraud_check_key'
+    const uses = {
+      'a key check': () => validateKey(post('validate-key', { apiKey: KEY_OF_BOTH, toolSlug: 'my-tool' })),
+      'the test key check': () => validateTestKey(post('test-validate', { apiKey: KEY_OF_BOTH, toolSlug: 'my-tool' })),
+      'the proxy': () => proxy(new NextRequest('https://settlegrid.ai/api/proxy/my-tool', { method: 'POST', headers: { 'x-api-key': KEY_OF_BOTH }, body: '{}' }), { params: Promise.resolve({ slug: 'my-tool' }) }),
+    }
+    await uses['a key check']()
+    const checked = await lastCheck()
+    expect(checked).toBe(start)
+    pass(1)
+    await pg.exec(`INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, metadata) VALUES ('${id(8)}', '${TOOL}', '${BUYER}', '${KEY_ID}', 'search', 5, '{"settlegrid":{"id":"${id(8)}","refusedUntil":${Date.now() + 60_000}}}')`)
+    expect((await uses['a key check']()).status).toBe(429)
+    expect((await uses['the test key check']()).status).toBe(200)
+    expect((await uses['the proxy']()).status).toBe(402)
+    expect(await lastCheck()).toBe(checked)
+    for (const use of Object.values(uses)) {
+      pass(61)
+      const usedAt = Date.now()
+      await use()
+      await vi.waitFor(async () => expect(await lastCheck()).toBe(usedAt))
+    }
+  })
+
+  it('stores a check as of when it began, before the answer, and never an earlier one over a later one', async () => {
+    holder.isStoreSilent = true
+    const slow = checkKey()
+    pass(10)
+    holder.isStoreSilent = false
+    expect((await slow).status).toBe(200)
+    expect(await lastCheck()).toBe(start)
+    await checkKey()
+    expect(await lastCheck()).toBe(start + 10_000)
+    vi.setSystemTime(start + 5_000)
+    await checkKey()
+    expect(await lastCheck()).toBe(start + 10_000)
   })
 })

@@ -34,6 +34,7 @@ vi.mock('@/lib/db', () => ({
 }))
 
 vi.mock('@/lib/db/schema', () => ({
+  invocations: {},
   apiKeys: {
     id: 'id',
     consumerId: 'consumer_id',
@@ -71,6 +72,7 @@ vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   inArray: vi.fn().mockImplementation((col: unknown, vals: unknown[]) => ({ inArray: [col, vals] })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
+  sql: vi.fn(),
 }))
 
 import { POST } from '@/app/api/sdk/test-validate/route'

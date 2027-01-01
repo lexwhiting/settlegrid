@@ -10,6 +10,7 @@ import { chargeIdemKey, claimCharge, releaseCharge, CHARGE_IDEM_TTL_SECONDS } fr
 import { errorResponse, internalErrorResponse } from '@/lib/api'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { getOrCreateRequestId } from '@/lib/request-id'
+import { storeKeyUse } from '@/lib/key-checks'
 import { logger } from '@/lib/logger'
 import { isIpInAllowlist } from '@/lib/ip-validation'
 import { detectFraud, isIpBlocked, trackFailedAuth } from '@/lib/fraud'
@@ -274,12 +275,7 @@ async function authenticateProxyRequest(
     }
   }
 
-  // Update lastUsedAt in the background
-  db.update(apiKeys)
-    .set({ lastUsedAt: new Date() })
-    .where(eq(apiKeys.id, row.keyId))
-    .then(() => {})
-    .catch(() => {})
+  storeKeyUse(row.keyId, row.consumerId)
 
   return {
     ok: true,

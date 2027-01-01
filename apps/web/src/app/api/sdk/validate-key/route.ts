@@ -8,6 +8,7 @@ import { parseBody, successResponse, errorResponse, internalErrorResponse } from
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
 import { isIpInAllowlist } from '@/lib/ip-validation'
 import { areKeyChecksRefused, isIpBlocked, trackFailedAuth } from '@/lib/fraud'
+import { storeKeyCheck } from '@/lib/key-checks'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { spendablePerCallCents } from '../general-credit'
 import { leftInPeriodCents } from '../spending-limit'
@@ -24,6 +25,7 @@ const validateKeySchema = z.object({
 
 export const POST = withCors(async function POST(request: NextRequest) {
   try {
+    const began = new Date()
     const ip = getClientIp(request.headers)
 
     // Check if IP is blocked due to excessive failed auth attempts
@@ -118,15 +120,11 @@ export const POST = withCors(async function POST(request: NextRequest) {
       return errorResponse('Too many requests for your plan tier.', 429, 'RATE_LIMIT_EXCEEDED')
     }
 
+    // Before the reply: /sdk/meter takes charges only from a key that passed a check.
+    await storeKeyCheck(row.keyId, began)
+
     // For test keys, return unlimited virtual balance
     if (row.isTestKey) {
-      // Update lastUsedAt in the background (non-blocking)
-      db.update(apiKeys)
-        .set({ lastUsedAt: new Date() })
-        .where(eq(apiKeys.id, row.keyId))
-        .then(() => {})
-        .catch(() => {})
-
       return successResponse({
         valid: true,
         consumerId: row.consumerId,
@@ -167,13 +165,6 @@ export const POST = withCors(async function POST(request: NextRequest) {
       }),
       leftInPeriodCents(balance),
     )
-
-    // Update lastUsedAt in the background (non-blocking)
-    db.update(apiKeys)
-      .set({ lastUsedAt: new Date() })
-      .where(eq(apiKeys.id, row.keyId))
-      .then(() => {})
-      .catch(() => {})
 
     return successResponse({
       valid: true,

@@ -7,7 +7,7 @@ import { tools, developers, consumerToolBalances, invocations, apiKeys } from '@
 import { successResponse, errorResponse, internalErrorResponse, parseBody } from '@/lib/api'
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { finishAfterReply } from '@/lib/after-reply'
-import { ownNotes } from '@/lib/fraud-check'
+import { admitCharge, notAdmitted, ownNotes } from '@/lib/key-checks'
 import { logger } from '@/lib/logger'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
@@ -57,6 +57,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
         consumerId: apiKeys.consumerId,
         toolId: apiKeys.toolId,
         status: apiKeys.status,
+        lastUsedAt: apiKeys.lastUsedAt,
       })
       .from(apiKeys)
       .where(inArray(apiKeys.keyHash, apiKeyHashCandidates(rawKey, 'live')))
@@ -156,6 +157,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
       if (costCents > leftInPeriodCents(held)) return 'BUDGET_EXCEEDED' as const
       if (!held || held.balanceCents < costCents) return 'INSUFFICIENT_CREDITS' as const
 
+      const admission = await admitCharge(tx, consumerId, keyRow.lastUsedAt)
+      if (admission.refused) return admission.refused
       const id = randomUUID()
       const [invocation] = await tx
         .insert(invocations)
@@ -169,7 +172,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
           latencyMs: body.latencyMs ?? null,
           status: 'success',
           isTest: false,
-          metadata: { ...body.metadata, ...ownNotes(id) },
+          metadata: { ...body.metadata, ...ownNotes(id, admission.notes) },
         })
         .returning({ id: invocations.id })
 
@@ -199,9 +202,10 @@ export const POST = withCors(async function POST(request: NextRequest) {
         })
         .where(eq(developers.id, toolDev.developerId))
 
-      return { invocationId: invocation.id, remainingBalanceCents }
+      return { invocationId: invocation.id, remainingBalanceCents, checkAgain: admission.checkAgain }
     })
     if (typeof charge === 'string') logger.warn('sdk.charge_refused', { toolId, consumerId, costCents, code: charge })
+    if (charge === 'KEY_CHECK_REQUIRED' || charge === 'FRAUD_DETECTED') return notAdmitted(charge)
     if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
     if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
     // The money has moved: whatever Redis does now must not hold up the reply, or the caller could send the charge again.
@@ -212,6 +216,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
       remainingBalanceCents: charge.remainingBalanceCents,
       costCents,
       invocationId: charge.invocationId,
+      ...(charge.checkAgain ? { rateLimited: true } : {}), // see /sdk/meter
     })
   } catch (error) {
     return internalErrorResponse(error)
