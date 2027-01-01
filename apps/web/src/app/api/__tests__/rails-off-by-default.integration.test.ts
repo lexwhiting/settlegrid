@@ -66,6 +66,7 @@ import { POST as verify } from '@/app/api/ap2/verify/route'
 import { POST as settle } from '@/app/api/ap2/settle/route'
 import { logger } from '@/lib/logger'
 import { provisionCredentials } from '@/lib/settlement/ap2/credentials'
+import { recordSettlementOnce } from '@/lib/settlement/ledger'
 
 const DEV = '10000000-0000-4000-8000-000000000001'
 const TOOL = '20000000-0000-4000-8000-000000000001'
@@ -247,6 +248,41 @@ describe('when the AP2 switch is on', () => {
     }
     for (let i = 0; i < 2; i++) expect(await settled(mine)).toEqual({ http: 200, is: 'settled', operationId: entry[0].operation_id })
     expect(await ledger()).toEqual(entry)
+  })
+
+  it.each([
+    ['costs more now', `UPDATE tools SET pricing_config = '{"defaultCostCents":300}'`],
+    ['costs more than the credential is for', `UPDATE tools SET pricing_config = '{"defaultCostCents":900}'`],
+    ['costs less now', `UPDATE tools SET pricing_config = '{"defaultCostCents":100}'`],
+    ['has no price any more', `UPDATE tools SET pricing_config = '{"defaultCostCents":0}'`],
+    ['is switched off', `UPDATE tools SET status = 'disabled'`],
+    ['is the same, and the credential has expired', ''],
+  ])('the same call asked again gets what was settled, when the tool %s', async (_case, change) => {
+    const mine = { ...ap2Call(), idempotencyKey: randomUUID() }
+    const ask = async (body: object) => { const reply = await settle(post(body)); return [reply.status, await reply.json()] }
+    const first = await ask(mine)
+    expect(first).toEqual([200, expect.objectContaining({ status: 'settled', costCents: 200 })])
+    const entry = await ledger()
+    if (change) await pg.exec(change)
+    else vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 30 * 24 * 3600_000 })
+    try {
+      expect([await ask(mine), await ask(mine)]).toEqual([first, first])
+      for (const other of [{ ...mine, method: 'second' }, { ...mine, toolSlug: 'demo-2' }, { ...mine, idempotencyKey: randomUUID() }]) expect((await ask(other))[0]).not.toBe(200)
+    } finally {
+      vi.useRealTimers()
+    }
+    expect([await ledger(), entry]).toEqual([entry, [expect.objectContaining({ amount_cents: 200 })]])
+  })
+
+  it('the ledger gives a repeated call its first amount, also at the same time and without a description', async () => {
+    const call = { invocationId: 'call-1', rail: 'ap2', protocol: 'ap2', amountCents: 200, currency: 'USD', takeBps: 0, status: 'settled', settledAt: new Date().toISOString(), accountId: DEV, metadata: { toolId: TOOL, method: 'default' }, idempotencyKey: 'key-1' } as const
+    const answers = await Promise.all([200, 300, 300].map((amountCents) => recordSettlementOnce({ ...call, amountCents })))
+    const [{ amount_cents: kept }] = await ledger() as { amount_cents: number }[]
+    expect([...answers, await recordSettlementOnce({ ...call, amountCents: 400 })]).toEqual(Array(4).fill({ amountCents: kept }))
+    for (const other of [{ idempotencyKey: 'key-2' }, { idempotencyKey: undefined }, { accountId: BUYER }, { rail: 'x402' as const }, { description: 'another' }, { metadata: { toolId: TOOL, method: 'second' } }, { metadata: { toolId: BUYER, method: 'default' } }]) {
+      expect(await recordSettlementOnce({ ...call, ...other })).toBeNull()
+    }
+    expect(await ledger()).toHaveLength(1)
   })
 
   it('a credential that the proxy refused can still be settled', async () => {

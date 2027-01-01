@@ -41,14 +41,16 @@ export async function validateAp2Payment(
   })
 }
 
+/** Made from the credential, so one that is sent again is the same transaction. */
+export const ap2TransactionId = (credential: string) => createHash('sha256').update(`ap2:${credential}`).digest('hex')
+
 /**
  * P5 — credential-string variant of {@link validateAp2Payment} for the
  * kernel facilitator verify/settle routes (`/api/ap2/{verify,settle}`),
  * which receive the VDC in `paymentContext.payment.proof` rather than in
  * request headers. Injects the same env-derived secret + enablement +
  * logger as the request-based wrapper, so both paths validate identically.
- * The transaction id is made from the credential, so one that is sent again
- * is the same transaction: settle accepts it once.
+ * Settle accepts a transaction id once.
  */
 export async function validateAp2CredentialString(
   credential: string | null,
@@ -62,7 +64,7 @@ export async function validateAp2CredentialString(
     signingSecret: enabled ? getAp2SigningSecret() : '',
     logger: appLogger,
   })
-  return result.valid ? { ...result, transactionId: createHash('sha256').update(`ap2:${credential}`).digest('hex') } : result
+  return result.valid && credential ? { ...result, transactionId: ap2TransactionId(credential) } : result
 }
 
 export function generateAp2_402Response(

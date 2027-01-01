@@ -50,9 +50,11 @@ vi.mock('@/lib/rate-limit', () => ({
 vi.mock('@/lib/env', () => ({ isAp2Enabled: mockIsAp2Enabled, isAp2SettlementEnabled: () => true })) // off by default
 vi.mock('@/lib/ap2-proxy', () => ({
   validateAp2CredentialString: mockValidate,
+  ap2TransactionId: () => 'tx-9',
 }))
 vi.mock('@/lib/settlement/ledger', () => ({
   recordSettlementOnce: mockRecordSettlement,
+  findSameSettlement: vi.fn(async () => null),
 }))
 vi.mock('drizzle-orm', () => ({
   eq: vi.fn((a: unknown, b: unknown) => ({ a, b })),
@@ -102,7 +104,7 @@ const SETTLE_ENVELOPE = {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  mockRecordSettlement.mockResolvedValue(true) // the first use of the credential
+  mockRecordSettlement.mockImplementation(async ({ amountCents }) => ({ amountCents })) // the first use of the credential
   mockCheckRateLimit.mockResolvedValue({
     success: true,
     limit: 1000,
