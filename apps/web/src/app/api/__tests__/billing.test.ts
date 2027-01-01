@@ -57,6 +57,7 @@ vi.mock('@/lib/db', () => ({
   schema: {},
 }))
 
+vi.mock('@/lib/credit-handover', () => ({ isHandoverDone: async () => true }))
 vi.mock('@/lib/db/schema', () => ({
   developers: {
     id: 'id',
