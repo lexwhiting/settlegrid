@@ -112,6 +112,7 @@ vi.mock('stripe', () => {
       checkout: { sessions: mockStripeCheckoutSessions },
       customers: mockStripeCustomers,
       webhooks: mockStripeWebhooks,
+      events: { list: async function* () {} }, // no earlier event
     })),
   }
 })
@@ -452,6 +453,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
       data: {
         object: {
           id: 'cs_no_meta',
+          payment_status: 'paid',
           payment_intent: 'pi_no_meta',
           metadata: {
             // purchaseId missing

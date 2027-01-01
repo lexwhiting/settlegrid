@@ -22,6 +22,8 @@ const H = vi.hoisted(() => ({
   /** The events that Stripe has, or whether it can't list them. */
   events: new Map<string, { id: string; type: string; data: { object: { id: string } } }>(),
   isStripeDown: false,
+  /** The checkouts that Stripe says are paid now. */
+  paid: new Set<string>(),
   sendEmail: vi.fn(async () => true),
 }))
 
@@ -68,7 +70,10 @@ vi.mock('stripe', async (original) => {
     default: class extends RealStripe {
       constructor(...args: ConstructorParameters<typeof RealStripe>) {
         super(...args)
-        Object.assign(this.checkout.sessions, { create: H.openCheckout })
+        Object.assign(this.checkout.sessions, { create: H.openCheckout, retrieve: async (id: string) => {
+          if (H.isStripeDown) throw new Error('Stripe is down')
+          return { id, payment_status: H.paid.has(id) ? 'paid' : 'unpaid' }
+        } })
         Object.assign(this.events, { list: async function* ({ type }: Stripe.EventListParams) {
           if (H.isStripeDown) throw new Error('Stripe is down')
           yield* [...H.events.values()].filter((event) => event.type === type)
@@ -141,6 +146,7 @@ async function setup() {
   H.store.clear()
   H.called = []
   H.events.clear()
+  H.paid.clear()
   H.isStripeDown = false
   H.tool = 'ok'
   H.sendEmail.mockClear()
@@ -213,8 +219,9 @@ describe('closed credit offers', () => {
 
 describe('credit packs', () => {
   /** What Stripe sends about a checkout, with a real signature. */
-  const send = (event: string, type: string, checkout: object) => {
-    const sent = { id: event, type, data: { object: { object: 'checkout.session', mode: 'payment', id: '', created: 1_760_000_000, ...checkout } } }
+  const send = (event: string, type: string, checkout: { id: string; payment_status?: string; [field: string]: unknown }) => {
+    if (checkout.payment_status === 'paid') H.paid.add(checkout.id)
+    const sent = { id: event, type, data: { object: { object: 'checkout.session', mode: 'payment', created: 1_760_000_000, ...checkout } } }
     H.events.set(event, sent)
     const body = JSON.stringify(sent)
     const signature = Stripe.webhooks.generateTestHeaderString({ payload: body, secret: WEBHOOK_SECRET })
@@ -293,6 +300,9 @@ describe('credit packs', () => {
   })
 
   const [COMPLETED, PAID_LATER] = ['checkout.session.completed', 'checkout.session.async_payment_succeeded']
+  /** The row that an earlier version leaves for an event, so long ago. */
+  const recordedEarlier = (event: string, type: string, ago: string) =>
+    pg.exec(`INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at) VALUES ('${event}', 'stripe', '${type}', now() - interval '${ago}')`)
   /** What Stripe can still send about a checkout that an earlier version credited. */
   const LATER_EVENTS: [string, [string, string, string][]][] = [
     ['the payment, and the first event again', [['evt_paid', PAID_LATER, 'paid'], ['evt_paid', PAID_LATER, 'paid'], ['evt_paid_again', PAID_LATER, 'paid'], ['evt_before', COMPLETED, 'unpaid']]],
@@ -304,7 +314,7 @@ describe('credit packs', () => {
     const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', metadata: await buy() }
     // What the earlier version left: the credit, and the event's own row. A purchase also got its payment.
     H.events.set('evt_before', { id: 'evt_before', type: COMPLETED, data: { object: checkout } })
-    await pg.exec(`INSERT INTO processed_webhook_events (event_id, source, event_type) VALUES ('evt_before', 'stripe', '${COMPLETED}')`)
+    await recordedEarlier('evt_before', COMPLETED, '1 hour')
     if ('packId' in checkout.metadata) await pg.exec(`UPDATE consumers SET global_balance_cents = global_balance_cents + 2000 WHERE id = '${BUYER}'`)
     else {
       await pg.exec(`INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 2000);
@@ -319,27 +329,89 @@ describe('credit packs', () => {
     expect(await total()).toBe(5000)
   })
 
-  it('a pack waits while Stripe cannot say whether an earlier version credited it', async () => {
-    const { price, metadata } = await open('pack_20')
-    H.isStripeDown = true
-    expect((await paid('evt_1', 'cs_1', price, metadata)).status).toBe(500)
-    expect(await credit()).toBe(1000)
-    H.isStripeDown = false
-    for (const event of ['evt_1', 'evt_1', 'evt_2']) expect((await paid(event, 'cs_1', price, metadata)).status).toBe(200)
-    expect(await credit()).toBe(3000)
+  it('credit for one tool: the first checkout is not credited again after a second one for the same purchase', async () => {
+    const [, buy, total] = kinds[1]
+    const checkout = { amount_total: 2000, metadata: await buy() }
+    // The earlier version credited the first checkout. The second one then replaced its payment.
+    H.events.set('evt_before', { id: 'evt_before', type: COMPLETED, data: { object: { id: 'cs_1' } } })
+    await recordedEarlier('evt_before', COMPLETED, '1 hour')
+    await pg.exec(`INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 2000);
+      UPDATE purchases SET status = 'completed', stripe_payment_intent_id = 'pi_1'`)
+    await send('evt_second', COMPLETED, { ...checkout, id: 'cs_2', payment_intent: 'pi_2', payment_status: 'paid' })
+    expect([await total(), await one("SELECT (stripe_payment_intent_id = 'pi_2')::int v FROM purchases")]).toEqual([5000, 1])
+
+    const first = { ...checkout, id: 'cs_1', payment_intent: 'pi_1', payment_status: 'paid' }
+    for (const [event, type] of [['evt_x', COMPLETED], ['evt_y', PAID_LATER], ['evt_z', COMPLETED]]) expect((await send(event, type, first)).status).toBe(200)
+    await send('evt_second_again', COMPLETED, { ...checkout, id: 'cs_2', payment_intent: 'pi_2', payment_status: 'paid' })
+    expect(await total()).toBe(5000)
   })
 
-  it.each(kinds)('%s: the payment can arrive before the completed checkout, also when the database fails in between', async (_kind, buy, total) => {
+  it.each(kinds)('%s: a payment that an earlier version passed over is credited at the late completed checkout, once', async (_kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', metadata: await buy() }
+    // The earlier version recorded the event about the payment and did nothing else.
+    await recordedEarlier('evt_paid', PAID_LATER, '1 hour')
+    H.paid.add('cs_1')
+    const open = (event: string) => send(event, COMPLETED, { ...checkout, payment_status: 'unpaid' })
+    H.isStripeDown = true
+    expect([(await open('evt_open')).status, await total()]).toEqual([500, 1000])
+    H.isStripeDown = false
+    await Promise.all([open('evt_open'), open('evt_open'), open('evt_open_again')])
+    await send('evt_paid', PAID_LATER, { ...checkout, payment_status: 'paid' })
+    await send('evt_paid_again', PAID_LATER, { ...checkout, payment_status: 'paid' })
+    expect(await total()).toBe(3000)
+  })
+
+  it.each(kinds.flatMap(([kind, buy, total]) => [[kind, 'fails', buy, total], [kind, 'adds the credit', buy, total]] as const))('%s: while an earlier version is still at work, the checkout waits; that one %s', async (kind, result, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    // The earlier version has recorded its event and has not added the credit yet.
+    H.events.set('evt_before', { id: 'evt_before', type: COMPLETED, data: { object: checkout } })
+    await recordedEarlier('evt_before', COMPLETED, '5 seconds')
+    for (const [event, type] of [['evt_1', COMPLETED], ['evt_2', PAID_LATER]]) expect((await send(event, type, checkout)).status).toBe(500)
+    expect([await total(), await one('SELECT count(*)::int v FROM processed_webhook_events')]).toEqual([1000, 1])
+
+    if (result === 'fails') await pg.exec("DELETE FROM processed_webhook_events WHERE event_id = 'evt_before'")
+    else {
+      await pg.exec(`UPDATE processed_webhook_events SET processed_at = now() - interval '1 hour';
+        ${kind === 'a pack'
+          ? `UPDATE consumers SET global_balance_cents = global_balance_cents + 2000 WHERE id = '${BUYER}'`
+          : `INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 2000);
+             UPDATE purchases SET status = 'completed', stripe_payment_intent_id = 'pi_1'`}`)
+    }
+    for (const [event, type] of [['evt_1', COMPLETED], ['evt_2', PAID_LATER], ['evt_before', COMPLETED], ['evt_3', COMPLETED]]) {
+      expect((await send(event, type, checkout)).status).toBe(200)
+    }
+    expect(await total()).toBe(3000)
+  })
+
+  it('credit for one tool: an earlier version that stopped halfway left no payment, so the credit is added', async () => {
+    const [, buy, total] = kinds[1]
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    H.events.set('evt_before', { id: 'evt_before', type: COMPLETED, data: { object: checkout } })
+    await recordedEarlier('evt_before', COMPLETED, '1 hour')
+    for (const event of ['evt_1', 'evt_1', 'evt_2']) expect((await send(event, COMPLETED, checkout)).status).toBe(200)
+    expect(await total()).toBe(3000)
+  })
+
+  it.each(kinds)('%s: waits while Stripe cannot say whether an earlier version credited it', async (_kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    H.isStripeDown = true
+    expect((await send('evt_1', COMPLETED, checkout)).status).toBe(500)
+    expect(await total()).toBe(1000)
+    H.isStripeDown = false
+    for (const event of ['evt_1', 'evt_1', 'evt_2']) expect((await send(event, COMPLETED, checkout)).status).toBe(200)
+    expect(await total()).toBe(3000)
+  })
+
+  it.each(kinds)('%s: the payment can arrive before the completed checkout, also when the database fails then', async (_kind, buy, total) => {
     const checkout = { id: 'cs_1', amount_total: 2000, metadata: await buy() }
-    const paidLater = () => send('evt_paid', 'checkout.session.async_payment_succeeded', { ...checkout, payment_status: 'paid' })
-    const complete = () => send('evt_open', 'checkout.session.completed', { ...checkout, payment_status: 'unpaid' })
+    const paidLater = () => send('evt_paid', PAID_LATER, { ...checkout, payment_status: 'paid' })
+    const complete = () => send('evt_open', COMPLETED, { ...checkout, payment_status: 'unpaid' })
     await pg.exec(`
       CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
-      CREATE OR REPLACE TRIGGER refuse BEFORE INSERT ON processed_webhook_events FOR EACH ROW WHEN (NEW.event_id LIKE 'half:%') EXECUTE FUNCTION refuse();
+      CREATE OR REPLACE TRIGGER refuse BEFORE INSERT ON processed_webhook_events FOR EACH ROW WHEN (NEW.event_id LIKE 'credited:%') EXECUTE FUNCTION refuse();
     `)
     expect((await paidLater()).status).toBe(500)
     await pg.exec('DROP FUNCTION refuse CASCADE')
-    await paidLater()
     expect(await total()).toBe(1000)
     await Promise.all([complete(), complete(), paidLater()])
     expect(await total()).toBe(3000)

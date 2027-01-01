@@ -327,6 +327,7 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
         data: {
           object: {
             id: 'cs_bad',
+            payment_status: 'paid',
             mode: 'payment',
             amount_total: 9000,
             metadata: {
@@ -356,6 +357,7 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
         data: {
           object: {
             id: 'cs_nometa',
+            payment_status: 'paid',
             mode: 'payment',
             metadata: {}, // no purchaseId/consumerId/toolId/amountCents
           },
