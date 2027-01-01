@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { NextRequest } from 'next/server'
 import { z } from 'zod'
 import { eq, and, sql, inArray } from 'drizzle-orm'
@@ -6,6 +7,7 @@ import { tools, developers, consumerToolBalances, invocations, apiKeys } from '@
 import { successResponse, errorResponse, internalErrorResponse, parseBody } from '@/lib/api'
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { finishAfterReply } from '@/lib/after-reply'
+import { ownNotes } from '@/lib/fraud-check'
 import { logger } from '@/lib/logger'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
@@ -154,9 +156,11 @@ export const POST = withCors(async function POST(request: NextRequest) {
       if (costCents > leftInPeriodCents(held)) return 'BUDGET_EXCEEDED' as const
       if (!held || held.balanceCents < costCents) return 'INSUFFICIENT_CREDITS' as const
 
+      const id = randomUUID()
       const [invocation] = await tx
         .insert(invocations)
         .values({
+          id,
           toolId,
           consumerId,
           apiKeyId: body.keyId,
@@ -165,7 +169,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
           latencyMs: body.latencyMs ?? null,
           status: 'success',
           isTest: false,
-          metadata: body.metadata ?? null,
+          metadata: { ...body.metadata, ...ownNotes(id) },
         })
         .returning({ id: invocations.id })
 
