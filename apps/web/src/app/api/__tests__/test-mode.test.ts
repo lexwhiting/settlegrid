@@ -15,7 +15,7 @@ const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockHashApiKey, mo
     innerJoin: vi.fn(),
     transaction: vi.fn(),
     onConflictDoNothing: vi.fn(),
-    onConflictDoUpdate: vi.fn(),
+    execute: vi.fn(),
     for: vi.fn(),
     then: vi.fn(),
     catch: vi.fn(),

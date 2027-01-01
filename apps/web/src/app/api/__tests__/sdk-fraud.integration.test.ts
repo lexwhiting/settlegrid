@@ -12,10 +12,15 @@ const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isSt
 
 vi.mock('@/lib/db', () => ({
   get db() {
-    const stuck = { set: () => ({ where: () => new Promise(() => {}) }) }
-    return new Proxy(holder.db as ReturnType<typeof drizzle>, {
-      get: (db, name) => (name === 'update' ? (table: typeof invocations) => (table === invocations && holder.stuckResults-- > 0 ? stuck : db.update(table)) : Reflect.get(db, name, db)),
+    // A result that gets no answer. Its transaction is given up, since pglite has one connection.
+    const stuck = new Error('no answer')
+    const never = (err: unknown) => (err === stuck ? new Promise<never>(() => {}) : Promise.reject(err))
+    const over = <T extends Pick<ReturnType<typeof drizzle>, 'update'>>(to: T, noAnswer: () => Promise<never>): T => new Proxy(to, {
+      get: (_to, name) => (name === 'update' ? (table: typeof invocations) => (table === invocations && holder.stuckResults-- > 0 ? { set: () => ({ where: noAnswer }) } : to.update(table)) : Reflect.get(to, name, to)),
     })
+    const db = holder.db as ReturnType<typeof drizzle>
+    const transaction: typeof db.transaction = (run, config) => db.transaction((tx) => run(over(tx, () => Promise.reject(stuck))), config).catch(never)
+    return over(Object.assign(Object.create(db), { transaction }) as typeof db, () => new Promise<never>(() => {}))
   },
 }))
 vi.mock('@/lib/redis', () => {
@@ -649,6 +654,56 @@ describe('a paid charge needs a key that passed a check', () => {
     await detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
     expect(await books()).toMatchObject({ flagged: 1 })
     expect([await send('meter'), (await checkKey()).status]).toEqual([[200, false], 200])
+  })
+
+  describe('if one of two records that belong together cannot be stored', () => {
+    /** The database refuses such a write, as if the connection were lost, until this is undone. */
+    const refuse = (table: string, which = 'true') => pg.exec(`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
+      CREATE TRIGGER refuse BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW WHEN (${which}) EXECUTE FUNCTION refuse()`)
+    const undo = () => pg.exec('DROP FUNCTION IF EXISTS refuse CASCADE')
+    afterEach(undo)
+    const rows = async (what: string) => (await pg.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${what}`)).rows[0].n
+    const records = async () => [await rows(`invocations WHERE metadata #> '{settlegrid,fraudCheck}' IS NOT NULL`), await rows(`invocations WHERE metadata #> '{settlegrid,refusedUntil}' IS NOT NULL OR is_flagged`), await rows(`processed_webhook_events WHERE event_id = 'key-checks-refused:${BUYER}'`)]
+
+    it.each([
+      ['the refusal', 'processed_webhook_events', `NEW.event_id LIKE 'key-checks-refused:%'`, 0],
+      ['the result of the fraud check', 'invocations', `NEW.metadata #> '{settlegrid,fraudCheck}' IS NULL`, 0],
+      ['the result, nor a note about the refusal', 'invocations', `NEW.metadata #> '{settlegrid,fraudCheck}' IS NULL OR NEW.metadata #> '{settlegrid,fraudCheck,until}' IS NOT NULL`, 400],
+    ])('%s: neither is, the check stays open, and the scheduled job stores both, as of then', async (_what, table, which, earlier) => {
+      await checkKey()
+      pass(1)
+      // With a note of the refusal, the job needs no earlier calls for it. Without one, it has to find that the call is suspicious.
+      await pg.exec(`INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, metadata)
+        SELECT id, '${TOOL}', '${BUYER}', '${KEY_ID}', 'search', 1100, jsonb_build_object('settlegrid', jsonb_build_object('id', id)) FROM (SELECT gen_random_uuid() AS id FROM generate_series(1, ${earlier})) AS made`)
+      await wholeMinute(1100)
+      await refuse(table, which)
+      expect(await send('meter', { costCents: 1100, idempotencyKey: 'the-call-that-is-refused' })).toEqual([200, true])
+      await vi.waitFor(() => expect(vi.mocked(logger.error).mock.calls.some(([, what]) => (what as { what?: string })?.what === 'sdk.close_fraud_check')).toBe(true))
+      expect(await records()).toEqual([1, 0, 0])
+      await undo()
+      pass(150)
+      await detectAnomalies(new NextRequest('https://settlegrid.ai/api/cron/anomaly-detection'))
+      expect(await records()).toEqual([0, 1, 1])
+      // No key check has been passed since the call
+      for (let i = 0; i < 50; i++) expect(await send('meter-with-metadata')).toEqual([200, true])
+      for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
+      await expectKeyChecks([61, 200])
+      expect(await send('meter')).toEqual([200, false])
+    })
+
+    it.each([
+      ['the time of the check', 'processed_webhook_events'],
+      ['the time of the use', 'api_keys'],
+    ])('%s: the key check fails, neither is, and no charge is taken', async (_what, table) => {
+      await refuse(table)
+      expect((await checkKey()).status).toBe(500)
+      expect([await lastUse(), await lastCheck()]).toEqual([undefined, undefined])
+      await undo()
+      for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([403, 'KEY_CHECK_REQUIRED'])
+      expect(await books()).toEqual(untouched)
+      await checkKey()
+      expect([await lastUse(), await lastCheck(), await send('meter')]).toEqual([start, start, [200, false]])
+    })
   })
 
   it('a repeat of a charge, sent since its answer was lost, is told to check the key again too, and moves no money', async () => {

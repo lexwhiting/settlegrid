@@ -9,9 +9,9 @@ import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
 import { invalidateBalanceCache, syncBudgetToRedis } from '@/lib/metering'
 import { tryRedis } from '@/lib/redis'
-import { areKeyChecksRefused, detectFraud, REFUSED_SECONDS, refuseKeyChecks } from '@/lib/fraud'
+import { areKeyChecksRefused, detectFraud, refuseKeyChecks } from '@/lib/fraud'
 import { closeFraudCheck, openFraudCheck } from '@/lib/fraud-check'
-import { admitCharge, notAdmitted, type NotAdmitted } from '@/lib/key-checks'
+import { admitCharge, notAdmitted, refusedUntil, type NotAdmitted } from '@/lib/key-checks'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { finishAfterReply, waitASecond } from '@/lib/after-reply'
@@ -348,15 +348,15 @@ export const POST = withCors(async function POST(request: NextRequest) {
       if (fraudResult.flagged) charge.isFlagged = true
       const call = { id: charge.id, consumerId, toolId, developerId: toolDev.developerId, costCents }
       // Above 95, the buyer's next key checks are refused, before the tool runs: for a minute from now, wherever that is stored.
-      const refusedUntil = fraudResult.riskScore > 95 ? Date.now() + REFUSED_SECONDS * 1000 : undefined
-      const closing = closeFraudCheck(call, fraudResult, refusedUntil)
+      const until = refusedUntil(fraudResult.riskScore, Date.now())
+      const closing = closeFraudCheck(call, fraudResult, until)
       finishAfterReply('sdk.close_fraud_check', closing)
-      if (refusedUntil) {
+      if (until) {
         logger.warn('fraud.key_checks_refused', { ...call, ip, riskScore: fraudResult.riskScore, reasons: fraudResult.reasons })
         // The caller checks its key next. By then the refusal is in Redis or stored with the call.
-        await Promise.any([refuseKeyChecks(consumerId, refusedUntil), closing])
+        await Promise.any([refuseKeyChecks(consumerId, until), closing])
       }
-      return !!refusedUntil
+      return !!until
     }
     // A repeat is told of a refusal too, without raising the score. With no result in time, the caller has to check the key again.
     const scoring = waitASecond('sdk.fraud_check', charge.isRepeat ? areKeyChecksRefused(consumerId) : scoreCall(), true)

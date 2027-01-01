@@ -1,7 +1,7 @@
-import { and, eq, inArray, sql, type SQLWrapper } from 'drizzle-orm'
+import { and, eq, inArray, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
 import { errorResponse } from './api'
 import { db } from './db'
-import { apiKeys, consumers, invocations, processedWebhookEvents } from './db/schema'
+import { consumers, invocations, processedWebhookEvents } from './db/schema'
 
 /**
  * A paid call on the SDK path is charged after the tool has run, and the key is checked before it. So a charge is taken only
@@ -13,6 +13,8 @@ const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 /** A refusal lasts this long from when it was decided. */
 export const REFUSED_MS = MINUTE
+/** Until when the buyer's key checks are refused for a call with this score, if they are. */
+export const refusedUntil = (riskScore: number, decidedAt: number) => (riskScore > 95 ? decidedAt + REFUSED_MS : undefined)
 const CHARGES_AFTER_REFUSAL = 50
 
 /** The platform's own notes about a paid SDK call, in its metadata. They count only with the id of that call: a caller can
@@ -24,11 +26,6 @@ export const isOwn = ({ id, metadata }: Record<'id' | 'metadata', SQLWrapper>) =
 const passedId = (keyId: string) => `key-check:${keyId}`
 const refusedId = (consumerId: string) => `key-checks-refused:${consumerId}`
 const SOURCE = { source: 'settlegrid', eventType: 'sdk.key_check' }
-
-/** Stores the time under that id. A later one that is stored already stays. */
-const storeTime = (eventId: string, at: Date) =>
-  db.insert(processedWebhookEvents).values({ eventId, ...SOURCE, processedAt: at })
-    .onConflictDoUpdate({ target: processedWebhookEvents.eventId, set: { processedAt: sql`greatest(${processedWebhookEvents.processedAt}, excluded.processed_at)` } })
 
 type Tx = Pick<typeof db, 'select'>
 export type NotAdmitted = 'KEY_CHECK_REQUIRED' | 'FRAUD_DETECTED'
@@ -60,24 +57,33 @@ export const notAdmitted = (code: NotAdmitted) =>
     ? errorResponse('Request blocked due to suspicious activity.', 429, code)
     : errorResponse('Check the API key before the call: it has not passed a check in the last hour.', 403, code)
 
+const LATER_STAYS = sql`(event_id) DO UPDATE SET processed_at = greatest(processed_webhook_events.processed_at, excluded.processed_at)`
+const time = (at: Date) => sql`${at.toISOString()}::timestamptz`
+
+/** Stores until when the buyer's key checks are refused. Runs in the transaction that stores the result of the fraud check. */
+export const storeRefusal = (to: Pick<typeof db, 'execute'>, consumerId: string, until: number) =>
+  to.execute(sql`INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at)
+    VALUES (${refusedId(consumerId)}, ${SOURCE.source}, ${SOURCE.eventType}, ${time(new Date(until))}) ON CONFLICT ${LATER_STAYS}`)
+
+/** Stores when the key was used, and the time of its last check. It is one statement: if one of them can't be stored, neither is.
+ * So a new time of use, which counts for a key without a time of its last check, never stands alone. */
+const storeUse = (keyId: string, usedAt: Date, checkedAt: SQL, ifStored: SQL) =>
+  db.execute(sql`
+    WITH checked AS (
+      INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at)
+      SELECT ${passedId(keyId)}, ${SOURCE.source}, ${SOURCE.eventType}, ${checkedAt} FROM api_keys WHERE id = ${keyId} ON CONFLICT ${ifStored})
+    UPDATE api_keys SET last_used_at = ${time(usedAt)} WHERE id = ${keyId}`)
+
 /** Stores that the key passed a check, as of when it began: a refusal since then comes after it. */
 export async function storeKeyCheck(keyId: string, began: Date): Promise<void> {
-  await Promise.all([storeTime(passedId(keyId), began), db.update(apiKeys).set({ lastUsedAt: began }).where(eq(apiKeys.id, keyId))])
+  await storeUse(keyId, began, time(began), LATER_STAYS)
 }
-
-/** Stores until when the buyer's key checks are refused. */
-export const storeRefusal = (consumerId: string, until: number) => storeTime(refusedId(consumerId), new Date(until))
 
 /** Stores, after the reply, that the key was used in another way. That is not a check: a key without a time of its last check
  * first gets one, of its last use until now, or of long ago. */
 export async function storeKeyUse(keyId: string): Promise<void> {
   try {
-    await db.execute(sql`
-      WITH checked AS (
-        INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at)
-        SELECT ${passedId(keyId)}, ${SOURCE.source}, ${SOURCE.eventType}, coalesce(last_used_at, 'epoch') FROM api_keys WHERE id = ${keyId}
-        ON CONFLICT DO NOTHING)
-      UPDATE api_keys SET last_used_at = ${new Date().toISOString()}::timestamptz WHERE id = ${keyId}`)
+    await storeUse(keyId, new Date(), sql`coalesce(last_used_at, 'epoch')`, sql`DO NOTHING`)
   } catch {
     // As before: it is only shown, and the next use stores it.
   }

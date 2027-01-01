@@ -1,11 +1,11 @@
-import { and, eq, notInArray, sql } from 'drizzle-orm'
+import { and, eq, notInArray, sql, type SQL } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { finishAfterReply } from './after-reply'
 import { db } from './db'
 import { apiKeys, consumers, developers, invocations, tools } from './db/schema'
 import { suspiciousActivityEmail } from './email'
 import { claimDailyWarning, detectFraud, planLimit, type FraudResult, type PastUsage, type Plan } from './fraud'
-import { isOwn, ownNotes, storeRefusal } from './key-checks'
+import { isOwn, ownNotes, refusedUntil, storeRefusal } from './key-checks'
 import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
 
@@ -18,17 +18,27 @@ const [BATCH, WORK_MS, STEP_MS] = [100, 60_000, 2_000]
 
 type Call = Record<'id' | 'consumerId' | 'toolId' | 'developerId', string> & { costCents: number }
 
-/** Stores the result of a call's check, and warns the buyer if the score is above 80. With `refusedUntil`, key checks are refused until then. */
-export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, refusedUntil?: number): Promise<void> {
+/** Stores the result of a call's check, and warns the buyer if the score is above 80. With `until`, key checks are refused until then.
+ * That is stored in the same transaction. If it can't be, the check stays open, with a note of `until` if that can be stored: a
+ * later check can score the call lower, since it doesn't know everything that this one does. */
+export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, until?: number): Promise<void> {
   if (riskScore > 80) {
     logger.warn('fraud.flagged', { ...call, riskScore, reasons })
     finishAfterReply('sdk.fraud_warning', warnBuyer(call, riskScore, reasons))
   }
-  const result = db
-    .update(invocations)
-    .set({ metadata: sql`jsonb_set(${invocations.metadata}, '{settlegrid}', (${invocations.metadata} -> 'settlegrid') - 'fraudCheck' || ${JSON.stringify({ refusedUntil })}::jsonb)`, ...(flagged ? { isFlagged: true } : {}) })
-    .where(and(eq(invocations.id, call.id), isOpen))
-  await Promise.all([result, refusedUntil && storeRefusal(call.consumerId, refusedUntil)])
+  const change = (to: Pick<typeof db, 'update'>, metadata: SQL, isFlagged = false) =>
+    to.update(invocations).set({ metadata, ...(isFlagged ? { isFlagged } : {}) }).where(and(eq(invocations.id, call.id), isOpen))
+  const result = sql`jsonb_set(${invocations.metadata}, '{settlegrid}', (${invocations.metadata} -> 'settlegrid') - 'fraudCheck' || ${JSON.stringify({ refusedUntil: until })}::jsonb)`
+  if (!until) return void (await change(db, result, flagged))
+  try {
+    await db.transaction(async (tx) => {
+      await change(tx, result, true)
+      await storeRefusal(tx, call.consumerId, until)
+    })
+  } catch (err) {
+    await change(db, sql`jsonb_set(${invocations.metadata}, '{settlegrid,fraudCheck,until}', ${String(until)}::jsonb)`)
+    throw err
+  }
 }
 
 /** Once a day per buyer. Critical, so it doesn't depend on the buyer's email preferences. */
@@ -53,13 +63,15 @@ export async function doOpenFraudChecks(): Promise<number> {
   let done = 0
   while (performance.now() < stopAt) {
     const calls = await inTime(openChecks(failed), stopAt - performance.now())
-    for (const { createdAt, keyCreatedAt, keyLastUsedAt, tier, isFoundingMember, ...call } of calls) {
+    for (const { createdAt, keyCreatedAt, keyLastUsedAt, until, tier, isFoundingMember, ...call } of calls) {
       if (performance.now() > stopAt) return done
       try {
         const plan = { tier, isFoundingMember }
         const past = { ...(await inTime(usageUpTo(call.id, plan))), at: createdAt }
         const check = detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, plan, past })
-        await inTime(check.then((result) => closeFraudCheck(call, result)))
+        // A refusal that was decided then, or is now, as of the call. It is over, so it only counts for charges with a key that
+        // has passed no check since.
+        await inTime(check.then((result) => closeFraudCheck(call, result, until ?? refusedUntil(result.riskScore, createdAt.getTime()))))
         done++
       } catch (err) {
         failed.push(call.id)
@@ -79,6 +91,7 @@ const openChecks = (failed: string[]) =>
       ...{ costCents: invocations.costCents, createdAt: invocations.createdAt, keyCreatedAt: apiKeys.createdAt },
       ...{ tier: developers.tier, isFoundingMember: developers.isFoundingMember },
       keyLastUsedAt: sql<string | null>`${invocations.metadata} #>> '{settlegrid,fraudCheck,keyLastUsedAt}'`,
+      until: sql<number | null>`(${invocations.metadata} #>> '{settlegrid,fraudCheck,until}')::float8`,
     })
     .from(invocations)
     .innerJoin(tools, eq(tools.id, invocations.toolId))
