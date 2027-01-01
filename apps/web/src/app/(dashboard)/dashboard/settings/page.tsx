@@ -765,7 +765,7 @@ export default function SettingsPage() {
         return
       }
       setMfaFactorId(data.factorId)
-      setMfaQrCode(data.qrCode)
+      setMfaQrCode(data.qrPicture)
       setMfaSecret(data.secret)
     } catch {
       toast('Network error', 'error')

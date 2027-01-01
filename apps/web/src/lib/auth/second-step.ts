@@ -14,6 +14,15 @@ export function secondStepUrl(redirect: string): string {
   return `${SECOND_STEP_PATH}?redirect=${encodeURIComponent(redirect)}`
 }
 
+/**
+ * Set-ups made with the earlier settings page have this name. That page got its QR picture in another way, so they are replaced and
+ * not carried over. They count as no set-up at all: sign-in never asked for them, and the settings page offers to set up again,
+ * which removes them.
+ */
+const EARLIER_NAME = 'SettleGrid'
+export const FACTOR_NAME = 'SettleGrid authenticator'
+export const isEarlierSetUp = (factor: { friendly_name?: string } | null | undefined) => factor?.friendly_name === EARLIER_NAME
+
 interface SessionReader {
   auth: { getSession(): Promise<{ data: { session: { access_token: string } | null } }> }
 }
@@ -42,7 +51,7 @@ export async function needsSecondStep(
 ): Promise<boolean> {
   const { factors } = user
   if (factors === undefined || factors === null) return false
-  if (Array.isArray(factors) && !factors.some((f) => f?.status === 'verified')) return false
+  if (Array.isArray(factors) && !factors.some((f) => f?.status === 'verified' && !isEarlierSetUp(f))) return false
 
   try {
     const { data } = await supabase.auth.getSession()
@@ -56,7 +65,7 @@ export async function needsSecondStep(
 /** The authenticator apps this account can give a code from. */
 export function verifiedTotpIds(user: Pick<User, 'factors'>): string[] {
   return (user.factors ?? [])
-    .filter((f) => f.status === 'verified' && f.factor_type === 'totp')
+    .filter((f) => f.status === 'verified' && f.factor_type === 'totp' && !isEarlierSetUp(f))
     .map((f) => f.id)
 }
 
@@ -72,6 +81,7 @@ export async function giveSecondStepCode(
   code: string,
 ): Promise<SecondStepResult> {
   let message = 'We couldn’t check your code. Please try again.'
+  let isLimited = false
   for (const factorId of factorIds) {
     try {
       const { data, error } = await supabase.auth.mfa.challengeAndVerify({ factorId, code })
@@ -82,11 +92,12 @@ export async function giveSecondStepCode(
           usedPassword: Array.isArray(amr) && amr.some((m) => m?.method === 'password'),
         }
       }
-      if (error.status === 429) message = 'Too many attempts. Please wait a few minutes and try again.'
+      // The code may belong to that authenticator, so a wrong code for another one doesn't change this message.
+      if (error.status === 429) isLimited = true
       else if (error.code === 'mfa_verification_failed') message = 'That code is wrong or has expired. Please try again.'
     } catch {
       // Try the next authenticator; the message above covers it.
     }
   }
-  return { ok: false, message }
+  return { ok: false, message: isLimited ? 'Too many attempts. Please wait a few minutes and try again.' : message }
 }

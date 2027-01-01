@@ -47,7 +47,7 @@ vi.mock('@/lib/env', async (original) => ({
 
 import middleware from '@/middleware'
 import { requireDeveloper, requireConsumer } from '@/lib/middleware/auth'
-import { giveSecondStepCode, needsSecondStep } from '@/lib/auth/second-step'
+import { giveSecondStepCode, needsSecondStep, verifiedTotpIds } from '@/lib/auth/second-step'
 import * as mfa from '@/app/api/auth/mfa/route'
 import { GET as consumerMe } from '@/app/api/auth/consumer/me/route'
 import { GET as consumerSchedules } from '@/app/api/consumer/schedules/route'
@@ -60,6 +60,8 @@ const USER_ID = '11111111-1111-4111-8111-111111111111'
 const EMAIL = 'dev@example.com'
 const VERIFIED = { id: 'factor-1', factor_type: 'totp', status: 'verified' }
 const UNVERIFIED = { id: 'factor-2', factor_type: 'totp', status: 'unverified' }
+/** Made with the earlier settings page, which gave every set-up this name. */
+const EARLIER = { id: '22222222-2222-4222-8222-222222222222', factor_type: 'totp', friendly_name: 'SettleGrid', status: 'verified' }
 const QR = 'data:image/svg+xml;utf-8,<svg xmlns="http://www.w3.org/2000/svg"/>'
 
 const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
@@ -69,6 +71,8 @@ const token = (aal: string | undefined, sub = USER_ID, amr = [{ method: 'passwor
 /** What Supabase Auth answers in the current test, by "METHOD /path". */
 let auth: Record<string, { status?: number; body: unknown } | (() => { status?: number; body: unknown })>
 let calls: string[]
+/** The last body that each of these got. */
+let sent: Record<string, Record<string, unknown>>
 
 const userWith = (factors?: unknown) => ({
   id: USER_ID, aud: 'authenticated', email: EMAIL, email_confirmed_at: '2026-01-02T00:00:00Z',
@@ -114,10 +118,12 @@ afterAll(async () => {
 })
 beforeEach(() => {
   calls = []
+  sent = {}
   auth = {}
   vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
     const key = `${init?.method ?? 'GET'} ${String(input).replace(`${SUPABASE}/auth/v1`, '').split('?')[0]}`
     calls.push(key)
+    if (typeof init?.body === 'string') sent[key] = JSON.parse(init.body)
     const entry = auth[key]
     if (!entry) throw new TypeError(`fetch failed: ${key}`)
     const { status = 200, body } = typeof entry === 'function' ? entry() : entry
@@ -147,7 +153,7 @@ describe.each([['requireDeveloper', requireDeveloper], ['requireConsumer', requi
     auth['GET /user'] = { body: userWith([VERIFIED]) }
     await expect(requireUser(request('/api/x', cookieFor(session(token('aal1'), []))))).rejects.toThrow(/two-factor code/)
   })
-  it.each([['no factors', undefined], ['an empty list', []], ['only an unfinished set-up', [UNVERIFIED]]])('changes nothing for an account with %s', async (_label, factors) => {
+  it.each([['no factors', undefined], ['an empty list', []], ['only an unfinished set-up', [UNVERIFIED]], ['only a set-up of the earlier page', [EARLIER]]])('changes nothing for an account with %s', async (_label, factors) => {
     expect((await requireUser(request('/api/x', signedIn('aal1', factors)))).email).toBe(EMAIL)
     expect(calls).toEqual(['GET /user'])
   })
@@ -196,7 +202,43 @@ describe('/api/auth/mfa set-up', () => {
     const cookie = signedIn('aal1')
     auth['POST /factors'] = { body: { id: 'factor-1', type: 'totp', totp: { qr_code: QR.split('utf-8,')[1], secret: 'S', uri: 'otpauth://totp/x' } } }
     const res = await mfa.POST(request('/api/auth/mfa', cookie, { method: 'POST' }))
-    expect(await res.json()).toEqual({ factorId: 'factor-1', qrCode: QR, secret: 'S' })
+    expect(await res.json()).toEqual({ factorId: 'factor-1', qrPicture: QR, secret: 'S' })
+  })
+  const picture = { body: { id: 'factor-1', type: 'totp', totp: { qr_code: '<svg/>', secret: 'S', uri: 'otpauth://totp/x' } } }
+  const enroll = (cookie: string) => mfa.POST(request('/api/auth/mfa', cookie, { method: 'POST' }))
+  const REMOVE = `DELETE /admin/users/${USER_ID}/factors/${EARLIER.id}`
+
+  it('takes the place of a set-up of the earlier page, which counts as none', async () => {
+    const cookie = signedIn('aal1', [EARLIER])
+    const status = await (await mfa.GET(request('/api/auth/mfa', cookie))).json()
+    expect(status).toMatchObject({ enrolled: false, factors: [] })
+
+    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service')
+    // As Supabase does: nobody can add a set-up without the code while there is a verified one.
+    let isRemoved = false
+    auth[REMOVE] = () => { isRemoved = true; return { body: EARLIER } }
+    auth['POST /factors'] = () => (isRemoved ? picture : { status: 403, body: { error_code: 'insufficient_aal', msg: 'x' } })
+    expect((await enroll(cookie)).status).toBe(200)
+    expect(sent['POST /factors'].friendly_name).not.toBe(EARLIER.friendly_name)
+  })
+  it('leaves a set-up of this page alone, and stops if the earlier one cannot be removed', async () => {
+    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service')
+    auth['POST /factors'] = picture
+    expect((await enroll(signedIn('aal2', [{ ...VERIFIED, friendly_name: 'SettleGrid authenticator' }]))).status).toBe(200)
+    expect(calls.filter((c) => c.includes('/admin/'))).toEqual([])
+    auth[REMOVE] = { status: 500, body: { msg: 'x' } }
+    calls = []
+    expect((await enroll(signedIn('aal1', [EARLIER]))).status).toBe(500)
+    expect(calls).not.toContain('POST /factors')
+  })
+  it('does not switch on a set-up that the earlier page began', async () => {
+    const begun = { ...EARLIER, status: 'unverified' }
+    const res = await mfa.PUT(request('/api/auth/mfa', signedIn('aal1', [begun]), { method: 'PUT', body: { factorId: begun.id, code: '123456' } }))
+    expect([res.status, calls.some((c) => c.includes('/challenge'))]).toEqual([409, false])
+  })
+  it('a set-up of this page is asked for, also next to one of the earlier page', async () => {
+    await expect(requireDeveloper(request('/api/x', signedIn('aal1', [EARLIER, VERIFIED])))).rejects.toThrow(/two-factor code/)
+    expect(verifiedTotpIds(userWith([EARLIER, VERIFIED]) as never)).toEqual([VERIFIED.id])
   })
   it('hands the browser the session that Supabase issues for the first code', async () => {
     const cookie = signedIn('aal1', [UNVERIFIED])
@@ -282,5 +324,12 @@ describe('giveSecondStepCode', () => {
     expect(await give(['a'])).toEqual({ ok: false, message: expect.stringContaining('wrong or has expired') })
     auth['POST /factors/a/verify'] = { status: 429, body: { error_code: 'over_request_rate_limit', msg: 'x' } }
     expect(await give(['a'])).toEqual({ ok: false, message: expect.stringContaining('Too many attempts') })
+  })
+  it.each([[['a', 'b']], [['b', 'a']]])('keeps "too many attempts" when another authenticator says that the code is wrong (%s)', async (order) => {
+    auth['POST /factors/a/verify'] = { status: 429, body: { error_code: 'over_request_rate_limit', msg: 'x' } }
+    auth['POST /factors/b/verify'] = wrongCode
+    expect(await give(order)).toEqual({ ok: false, message: expect.stringContaining('Too many attempts') })
+    auth['POST /factors/b/verify'] = { body: session(token('aal2'), [VERIFIED]) }
+    expect(await give(order)).toEqual({ ok: true, usedPassword: true })
   })
 })

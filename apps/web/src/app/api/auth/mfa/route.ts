@@ -5,6 +5,8 @@ import { requireDeveloper } from '@/lib/middleware/auth'
 import { successResponse, errorResponse, internalErrorResponse, parseBody } from '@/lib/api'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
+import { FACTOR_NAME, isEarlierSetUp } from '@/lib/auth/second-step'
+import { deleteSupabaseFactor } from '@/lib/supabase/admin'
 
 export const maxDuration = 30
 
@@ -39,7 +41,7 @@ export async function GET(request: NextRequest) {
 
     // List enrolled factors to get factor details
     const { data: factorsData } = await supabase.auth.mfa.listFactors()
-    const totpFactors = factorsData?.totp ?? []
+    const totpFactors = (factorsData?.totp ?? []).filter((f) => !isEarlierSetUp(f))
 
     return successResponse({
       enrolled: totpFactors.length > 0,
@@ -81,9 +83,12 @@ export async function POST(request: NextRequest) {
     }
 
     const supabase = createSupabaseFromRequest(request)
+    const { data: { user } } = await supabase.auth.getUser()
+    for (const earlier of user?.factors?.filter(isEarlierSetUp) ?? []) await deleteSupabaseFactor(user!.id, earlier.id)
+
     const { data, error } = await supabase.auth.mfa.enroll({
       factorType: 'totp',
-      friendlyName: 'SettleGrid',
+      friendlyName: FACTOR_NAME,
     })
 
     if (error) {
@@ -92,8 +97,9 @@ export async function POST(request: NextRequest) {
 
     return successResponse({
       factorId: data.id,
-      // An SVG image as a data: URL, drawn by Supabase
-      qrCode: data.totp.qr_code,
+      // An SVG image as a data: URL, drawn by Supabase. Not named qrCode: an earlier settings page that is still
+      // open does something else with that name.
+      qrPicture: data.totp.qr_code,
       secret: data.totp.secret,
     })
   } catch (error) {
@@ -140,6 +146,13 @@ export async function PUT(request: NextRequest) {
     // would be asked for a code again right after switching two-factor on.
     const sessionCookies = NextResponse.next().cookies
     const supabase = createSupabaseFromRequest(request, sessionCookies)
+
+    // An earlier settings page that is still open may ask to switch on its own set-up.
+    const { data: { user } } = await supabase.auth.getUser()
+    const factor = user?.factors?.find((f) => f.id === body.factorId)
+    if (!factor || isEarlierSetUp(factor)) {
+      return errorResponse('Please reload this page and start the two-factor set-up again.', 409, 'MFA_SETUP_EXPIRED')
+    }
 
     // Create a challenge for the factor
     const { data: challengeData, error: challengeError } = await supabase.auth.mfa.challenge({
