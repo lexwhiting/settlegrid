@@ -62,6 +62,9 @@ function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: Codemod
   for (const name of [...imported, ...(uses('CallStorage') ? ['CallStorage'] : []), 'sg', ...helpers.map((helper) => helper.name)]) {
     if (usesName(j, original, name)) throw new Error(`the file already uses the name "${name}"`)
   }
+  const scope = original.find(j.Program).paths()[0].scope // The helpers use these built-ins: the file's own would take their place.
+  const own = ['Array', 'Error', 'Math', 'Number', 'Object', 'Promise', 'String', 'Symbol', 'console', 'globalThis', 'queueMicrotask'].find((name) => uses(name) && scope?.declares(name))
+  if (own) throw new Error(`the file has its own "${own}"`)
   const load = ([from, ...names]: string[]) => (commonJs ? `const { ${names.join(', ')} } = require('${from}')` : `import { ${names.join(', ')} } from '${from}'`)
   const parse = (statements: string) => j(statements).get().node.program.body
   const added = [...parse(imports.map(load).join('\n')), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]

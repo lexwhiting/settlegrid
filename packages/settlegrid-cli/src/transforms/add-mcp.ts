@@ -8,11 +8,10 @@ import type { Codemod } from './runner.js'
  * `(extra)`. The key comes from `extra` only: `args` is what the caller entered for the tool. The MCP SDK puts an
  * `AbortSignal` in every `extra`, and no JSON that a caller sends can be one. */
 const HELPER_BODY = `    // Only the server's own argument has a signal. Another last argument can be what the caller entered for the tool.
-    const { _meta: metadata, requestInfo, signal } = args.slice(-1).find((last) => last?.signal instanceof AbortSignal) ?? {}
-    const header = requestInfo?.headers['x-api-key']
-    const apiKey = metadata?.['settlegrid-api-key'] ?? metadata?.['x-api-key'] ?? header
+    const { _meta: metadata, requestInfo, signal } = args.slice(-1).find((last) => last?.signal instanceof globalThis.AbortSignal) ?? {}
+    const apiKey = String(metadata?.['settlegrid-api-key'] || metadata?.['x-api-key'] || [requestInfo?.headers['x-api-key']].flat()[0] || '') // the one key that is checked and charged
     const outer = running.getStore()
-    if (signal && outer?.signal === signal && outer.isRunning && outer.apiKey === (apiKey ?? outer.apiKey)) return handler(...args)
+    if (signal && outer?.signal === signal && outer.isRunning && (!apiKey || outer.apiKey === apiKey)) return handler(...args)
     const call = { apiKey, signal, isRunning: true }
     const failed = new Error('the tool reported an error')
     let result/*: any*/
@@ -22,7 +21,7 @@ const HELPER_BODY = `    // Only the server's own argument has a signal. Another
         // Don't charge for a failed call, or one the client gave up on.
         if (result?.isError || signal?.aborted) throw failed
         return result
-      }, options)({}, { metadata, headers: { 'x-api-key': header } })
+      }, options)({}, { metadata: { ...metadata, 'settlegrid-api-key': apiKey } })
     } catch (error) {
       if (error === failed) return result
       throw error

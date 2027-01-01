@@ -249,15 +249,17 @@ process.exit()
     const failing = "const failed = await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })\nconsole.log(failed.isError, failed.content[0].text)\nprocess.exit()"
     expect(await bill(SERVER, calls.replace('process.exit()', failing))).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true echo fail']) // an error isn't charged
   }, 30_000)
+  it('Server in a file with its own `AbortSignal`: bills as usual', async () => expect(await bill(`${SERVER}class AbortSignal {}\n`, calls)).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused']), 30_000)
   it('Server in a .cts file with type imports: stays CommonJS', async () => {
     const source = SERVER.replace(/import (.*) from (.*)/g, 'const $1 = require($2)').replace('export default', 'module.exports =').replace('(request)', '(request: CallToolRequest)').replaceAll('arguments.', 'arguments!.')
-    const output = bill(`import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js'\n${source}`, calls.replace('./server.js', './server.cjs'), { file: 'server.cts', isTyped: true })
-    expect(await output).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused'])
+    expect(await bill(`import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js'\n${source}`, calls.replace('./server.js', './server.cjs'), { file: 'server.cts', isTyped: true })).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused'])
   }, 30_000)
   const keyOfItsOwn = "{ ...extra, _meta: { 'settlegrid-api-key': 'good-2' } }"
   it.each([
     ['the x-api-key header', () => ({ source: SERVER }), {}, ['metered call-tool 1']],
     ['the key in _meta, if the header has another', () => ({ source: SERVER }), { _meta: { 'settlegrid-api-key': 'good-2' } }, ['metered call-tool 1 to buyer-good-2 good-2']],
+    ['the header, if the key in _meta is empty', () => ({ source: SERVER }), { _meta: { 'settlegrid-api-key': '' } }, ['metered call-tool 1']],
+    ['both keys, if _meta has an empty one and the header of the second call another', () => ({ source: forward("{ ...extra, requestInfo: { headers: { 'x-api-key': ['good-2'] } } }"), others: { 'tools.ts': TOOLS } }), { _meta: { 'settlegrid-api-key': '' } }, ['metered echo 1 to buyer-good-2 good-2', 'metered call-tool 1']],
     ['the header, if the arguments of a tool have a key in them', () => ({ source: TOOLS }), { arguments: { text: 'hi', params: { _meta: { 'settlegrid-api-key': 'good-2' } } } }, ['metered echo 1']],
     ['the key of each call, if one runs another with a key of its own', () => ({ source: forward(keyOfItsOwn), others: { 'tools.ts': TOOLS } }), {}, ['metered echo 1 to buyer-good-2 good-2', 'metered call-tool 1']],
   ])('Server over HTTP: charges %s', async (_what, files, meta, charges) => {
@@ -295,6 +297,10 @@ app.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => ru
   it.each([
     ['the same call', 'extra', once],
     ['a call without the key', '{ signal: extra.signal }', once],
+    ['a call with an empty key', "{ ...extra, _meta: { 'settlegrid-api-key': '', 'x-api-key': '' } }", once],
+    ['a call with the same key in a list', "{ ...extra, _meta: { 'settlegrid-api-key': ['good'] } }", once],
+    ['a call with a key that is an object', "{ ...extra, _meta: { 'settlegrid-api-key': {} } }", ['refused', ...once.slice(2)]],
+    ['a call with a key of its own after an empty one', "{ ...extra, _meta: { 'settlegrid-api-key': '', 'x-api-key': 'good-2' } }", ['metered echo 1 to buyer-good-2 good-2', ...once]],
     ['a call with a key of its own', keyOfItsOwn, ['metered echo 1 to buyer-good-2 good-2', ...once]],
     ['another HTTP request without a key', '{ requestInfo: { headers: {} } }', ['refused', ...once.slice(2)]],
   ])('bills each caller once when a handler passes %s to a tool in another file', async (_what, extra, expected) => {
@@ -333,10 +339,7 @@ function register() {
     const load = "import fs from 'node:fs'\nfs.writeFileSync('config.cjs', 'module.exports = {}')\nconst { default: server } = await import('./server.cjs')"
     expect(await bill(source, calls.replace("import server from './server.js'", load), { file: 'server.cjs' })).toEqual(['echo', 'metered echo 1', 'ran', 'refused', 'refused', 'refused'])
   }, 30_000)
-  it('charges for a result that the MCP SDK rejects after the handler is done', async () => {
-    const source = `${APP}app.registerTool('add', { outputSchema: { sum: z.number() } }, async () => ({ content: [], structuredContent: { sum: 'three' } } as any))`
-    expect(await bill(source, calls)).toEqual(['add', 'metered add 1', 'refused', 'refused', 'refused', 'refused'])
-  }, 30_000)
+  it('charges for a result that the MCP SDK rejects after the handler is done', async () => expect(await bill(`${APP}app.registerTool('add', { outputSchema: { sum: z.number() } }, async () => ({ content: [], structuredContent: { sum: 'three' } } as any))`, calls)).toEqual(['add', 'metered add 1', 'refused', 'refused', 'refused', 'refused']), 30_000)
   it('registers and bills a tool under one name, which is read once, after the method and before the other arguments', async () => {
     const source = `${APP}let reads = 0
 const definition = { get name() { app.tool = () => { throw new Error('replaced') }; return 'read-' + ++reads } }; let current = 'first'; const config = () => { current = 'second'; return {} }

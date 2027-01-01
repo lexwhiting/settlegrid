@@ -477,10 +477,7 @@ app.listen(3000)
     expect(wrap).toHaveBeenCalledWith(expect.any(Function), { method: 'get:/things' })
   })
 
-  it('add-rest: converts a .ts file with a `<type>value` cast', () => {
-    const before = "import express from 'express'\nconst port = <string>process.env.PORT\nconst app = express()\napp.get('/things', handler)\n"
-    expect(addRestTransform(before, { filename: 'app.ts', toolSlug: 'x' })).toContain("app.get('/things', billed(handler, {")
-  })
+  it('add-rest: converts a .ts file with a `<type>value` cast', () => expect(addRestTransform("import express from 'express'\nconst port = <string>process.env.PORT\nconst app = express()\napp.get('/things', handler)\n", { filename: 'app.ts', toolSlug: 'x' })).toContain("app.get('/things', billed(handler, {"))
   const MCP = "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'; import { CallToolRequestSchema as Call, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'; "
   const mcp = (source: string) => {
     const reports: string[] = []
@@ -535,14 +532,14 @@ app.listen(3000)
     expect(runInNewContext('run()', { run }, { timeout: 20_000 })).toEqual([true, true]) // this timeout also stops a loop
   })
   it('add-rest: reports the right line in a file that starts with `#!`', () => {
-    const reports: string[] = []
-    const before = "#!/usr/bin/env node\nexport default (app) => app.get('/things', handler)\n"
+    const [reports, before]: [string[], string] = [[], "#!/usr/bin/env node\nexport default (app) => app.get('/things', handler)\n"]
     expect(addRestTransform(before, { filename: 'app.js', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })).toBe(before)
     expect(reports.join()).toContain('get /things (line 2)')
   })
   it('stops instead of declaring a name the file already uses', () => {
     const before = "import { Hono } from 'hono'\nconst sg = 1\nnew Hono().get('/things', handler)\n"
     expect(() => addRestTransform(before, { filename: 'app.js', toolSlug: 'x' })).toThrow('already uses the name "sg"')
+    for (const own of ["import { Error } from './errors.js'", 'class Error {}', 'const { Error } = errors', 'function Error() {}']) expect(() => addRestTransform(before.replace('const sg = 1', own), { filename: 'app.js', toolSlug: 'x' })).toThrow('has its own "Error"')
   })
 
   it('add-langchain: AST idempotency ignores comments mentioning "sg.wrap("', () => {
