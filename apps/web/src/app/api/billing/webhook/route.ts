@@ -554,20 +554,13 @@ export async function POST(request: NextRequest) {
             .where(and(eq(developers.id, developerId), developerIsStaying(developerId)))
             .returning({ id: developers.id })
 
-          if (updated.length > 0) {
-            logger.info('stripe.webhook.subscription_updated', {
-              developerId,
-              plan: normalizedTier,
-              subscriptionId: subscription.id,
-              status: subscription.status,
-            })
-          } else {
-            logger.warn('stripe.webhook.subscription_updated_no_live_developer', {
-              developerId,
-              subscriptionId: subscription.id,
-              status: subscription.status,
-            })
-          }
+          logger.info('stripe.webhook.subscription_updated', {
+            developerId,
+            plan: normalizedTier,
+            subscriptionId: subscription.id,
+            status: subscription.status,
+            isLiveDeveloper: updated.length > 0,
+          })
         } else {
           logger.info('stripe.webhook.subscription_updated_no_action', {
             subscriptionId: subscription.id,

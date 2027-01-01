@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server'
 import { z } from 'zod'
-import { and, eq } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import { db } from '@/lib/db'
 import { developers, webhookEndpoints } from '@/lib/db/schema'
 import { requireDeveloper } from '@/lib/middleware/auth'
@@ -13,7 +13,7 @@ import { sendNotificationEmail } from '@/lib/notifications'
 import { getTierConfig } from '@/lib/tier-config'
 import type Stripe from 'stripe'
 import { getStripeClient } from '@/lib/rails'
-import { developerIsStaying, isLeaving } from '@/lib/account-subscriptions'
+import { changePlanIfStaying, isLeaving } from '@/lib/account-subscriptions'
 import { withAutomaticTaxOnSubscription } from '@/lib/stripe-tax'
 
 export const maxDuration = 30
@@ -115,7 +115,6 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const oldPriceId = subscription.items.data[0]?.price.id
     const subscriptionItemId = subscription.items.data[0]?.id
     if (!subscriptionItemId) {
       return errorResponse(
@@ -151,37 +150,27 @@ export async function POST(request: NextRequest) {
         plan: body.plan,
       },
     }
-    await stripe.subscriptions.update(
-      developer.stripeSubscriptionId,
-      withAutomaticTaxOnSubscription(updateParams),
-    )
-
-    // Update the developer tier in the database immediately.
-    // The webhook (customer.subscription.updated) will also fire and confirm this,
-    // but we update eagerly so the UI reflects the change instantly.
+    const { stripeSubscriptionId } = developer
     const newTierConfig = getTierConfig(body.plan)
-    const updated = await db
-      .update(developers)
-      .set({
-        tier: body.plan,
-        // Keep within the range the settings API accepts (0 = forever, or 30-365)
-        logRetentionDays: Math.min(365, Math.max(30, newTierConfig.logRetentionDays)),
-        // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
-        updatedAt: new Date(),
-      })
-      .where(and(eq(developers.id, auth.id), developerIsStaying(auth.id)))
-      .returning({ id: developers.id })
+    const isChanged = await changePlanIfStaying(auth.id, async (tx) => {
+      // One attempt of at most 8 seconds: a deletion of the account waits for it.
+      await stripe.subscriptions.update(stripeSubscriptionId, withAutomaticTaxOnSubscription(updateParams), { timeout: 8_000, maxNetworkRetries: 0 })
 
-    // The deletion of the account was asked for while this request waited for Stripe.
-    // It ends the subscription. Until then, that has the old plan again, like the row.
-    if (updated.length === 0) {
-      await stripe.subscriptions
-        .update(developer.stripeSubscriptionId, withAutomaticTaxOnSubscription({
-          ...updateParams, items: [{ id: subscriptionItemId, price: oldPriceId }], metadata: subscription.metadata,
-        }))
-        .catch((err) => logger.warn('billing.change_plan.not_put_back', { developerId: auth.id, subscriptionId: subscription.id, reason: String(err) }))
-      return errorResponse(ACCOUNT_CLOSING, 409, 'ACCOUNT_CLOSING')
-    }
+      // Update the developer tier in the database immediately.
+      // The webhook (customer.subscription.updated) will also fire and confirm this,
+      // but we update eagerly so the UI reflects the change instantly.
+      await tx
+        .update(developers)
+        .set({
+          tier: body.plan,
+          // Keep within the range the settings API accepts (0 = forever, or 30-365)
+          logRetentionDays: Math.min(365, Math.max(30, newTierConfig.logRetentionDays)),
+          // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
+          updatedAt: new Date(),
+        })
+        .where(eq(developers.id, auth.id))
+    })
+    if (!isChanged) return errorResponse(ACCOUNT_CLOSING, 409, 'ACCOUNT_CLOSING')
 
     // ── Downgrade: disable excess webhook endpoints ────────────────────
     if (!isUpgrade) {

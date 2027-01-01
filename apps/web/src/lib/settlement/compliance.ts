@@ -21,7 +21,7 @@ import { logger } from '@/lib/logger'
 import { deleteSupabaseAuthUser } from '@/lib/supabase/admin'
 import { isSystemPrincipal } from '@/lib/system-principal'
 import { isLedgerPayerAnonymizeEnabled } from '@/lib/env'
-import { assertNoSubscriptions, cancelSubscriptions, deletedDeveloperEmail, notedSubscriptions } from '@/lib/account-subscriptions'
+import { afterPlanChange, assertNoSubscriptions, cancelSubscriptions, deletedDeveloperEmail, lockAccount, notedSubscriptions } from '@/lib/account-subscriptions'
 
 // ---- Types ------------------------------------------------------------------
 
@@ -505,8 +505,7 @@ export async function processDataExport(
  *   PLAN SUBSCRIPTION: before (a), the developer's Stripe subscriptions are
  *   cancelled. A Stripe error there lands 'failed' before (a) to (c) have run:
  *   on a first run the person can still sign in and ask again, the Stripe ids are
- *   still on the row, and the cron retries as well. A retry after a later failure
- *   finds the subscription ended and moves on.
+ *   still on the row, and the cron retries as well.
  * - 'processing': guarded (throws) — another run is, or appears to be, in
  *   flight. A run that crashed mid-flight may have ALREADY deleted the Supabase
  *   auth user (the auth-delete is pre-txn + idempotent, so this is safe to
@@ -564,6 +563,7 @@ export async function processDataDeletion(
         stripeCustomerId: developers.stripeCustomerId,
         stripeSubscriptionId: developers.stripeSubscriptionId,
         noted: notedSubscriptions(developerId),
+        planChange: afterPlanChange(developerId),
       })
       .from(developers)
       .where(eq(developers.id, developerId))
@@ -699,15 +699,9 @@ export async function processDataDeletion(
     const consumerMatched = ids.length > 0
 
     // ── End the plan subscription first ──────────────────────────────────────
-    // This comes before the login removal, the deactivation and the wipe. If
-    // Stripe fails, the throw lands in the catch below → 'failed', with the
+    // If Stripe fails, the throw lands in the catch below → 'failed', with the
     // login untouched and the Stripe ids still stored for the retry.
-    await cancelSubscriptions({
-      developerId,
-      customerId: dev.stripeCustomerId,
-      subscriptionId: dev.stripeSubscriptionId,
-      noted: dev.noted,
-    })
+    await cancelSubscriptions({ developerId, customerId: dev.stripeCustomerId, subscriptionId: dev.stripeSubscriptionId, noted: dev.noted })
 
     // ── Delete the Supabase AUTH user(s) BEFORE the DB transaction ───────────
     // The auth-delete is an external network call that CANNOT be inside the DB
@@ -797,12 +791,7 @@ export async function processDataDeletion(
       // on its way, or Stripe may fail then. So ask Stripe again: if anything is
       // left, fail here, and the retry cancels it. The lock makes an event that
       // comes now, and other changes of the row, wait until this transaction is over.
-      const [current] = await tx
-        .select({ customerId: developers.stripeCustomerId, subscriptionId: developers.stripeSubscriptionId, noted: notedSubscriptions(developerId) })
-        .from(developers)
-        .where(eq(developers.id, developerId))
-        .for('update')
-      await assertNoSubscriptions({ developerId, ...current })
+      await assertNoSubscriptions({ developerId, ...(await lockAccount(tx, developerId)) })
 
       // ── 1. Anonymize developer profile ─────────────────────────────
       await tx

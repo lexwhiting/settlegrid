@@ -780,9 +780,9 @@ describe('processDataDeletion', () => {
       }),
       // V-N3 SLICE 5: the in-txn consumer re-select is GONE — the consumer `ids`
       // now flow from the ONE pre-txn capture (select call #3) and are reused
-      // in-txn via inArray. The one tx.select() reads and locks the developer row.
+      // in-txn via inArray. The two tx.select() lock the developer row and read it.
       select: () => ({
-        from: () => ({ where: () => ({ for: async () => [{ stripeSubscriptionId: null }] }) }),
+        from: () => ({ where: () => Object.assign(Promise.resolve([{ subscriptionId: null }]), { for: async () => [] }) }),
       }),
     }
     mockDbTransaction.mockImplementation(async (cb: (tx: unknown) => Promise<void>) => {
