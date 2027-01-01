@@ -52,12 +52,12 @@ const ROUTE_OR_SETTING = new Set(['all', 'delete', 'get', 'head', 'patch', 'post
 /** `a.name` or `a?.name`. */
 const isMember = (node: { type: string }) => /^(Optional)?MemberExpression$/.test(node.type)
 
-/** What `call` calls, without a cast: `app.get` in `(app.get as any)('/x', handler)`. */
-function calleeOf(call: Path): Path {
-  let callee = call.get('callee') as Path
-  while (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(callee.node.type)) callee = callee.get('expression') as Path
-  return callee
+/** `path`, an expression, without a cast: `app` in `(app as any)`. */
+function bare(path: Path): Path {
+  return /^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(path.node.type) ? bare(path.get('expression') as Path) : path
 }
+/** What `call` calls: `app.get` in `(app.get as any)('/x', handler)`. */
+const calleeOf = (call: Path) => bare(call.get('callee') as Path)
 
 /** The one status that all of `statuses` agree on. */
 function agreed(statuses: RouterStatus[]): RouterStatus {
@@ -311,7 +311,40 @@ function functionOf(path: Path, depth = 0): FunctionNode | false | undefined {
   return value && functionOf(value, depth + 1)
 }
 
-const toolAnswers = new WeakMap<Binding, boolean | undefined>() // what `toolOf` has found for a variable
+/** A variable, or what a CommonJS file exports, with the values it is given: `undefined` for one that the file doesn't show. */
+type Variable = Binding | { values: Array<Path | undefined> }
+const toolAnswers = new WeakMap<Variable, boolean | undefined>() // what `toolOf` has found for a variable
+const exported = new WeakMap<object, Variable>() // for each file, what it exports
+
+/** Whether `path` is the name `name`, and the file has no variable of that name. */
+const isGlobal = ({ node, scope }: Path, name: string) => node.type === 'Identifier' && node.name === name && !scope.getBinding(name)
+/** `module.exports` or `exports`. They start as the same object, so they count as one variable. */
+const isExports = (path: Path) => isGlobal(path, 'exports') || (isMember(path.node) && keyName(path.node) === 'exports' && isGlobal(bare(path.get('object') as Path), 'module'))
+
+/** What gets the value when `path` is written to: `path` itself, or the pattern around it, as in `[path] = list`. */
+function targetOf(path: Path): Path | undefined {
+  let at = path
+  while (/^(\w+Pattern|ObjectProperty|RestElement|TS\w+|ParenthesizedExpression)$/.test(at.parent.type)) at = at.parentPath as Path
+  return at.key === 'left' && /^(Assignment|For)/.test(at.parent.type) ? at : undefined
+}
+
+function exportsOf(path: Path): Variable {
+  const file = path.scope.getProgramParent().path as Path
+  const values: Array<Path | undefined> = []
+  if (!exported.has(file.node)) {
+    exported.set(file.node, { values })
+    file.traverse({
+      'Identifier|MemberExpression'(at: Path) {
+        const target = isExports(at) && targetOf(at)
+        if (target) values.push(target.parent.type === 'AssignmentExpression' && !/Pattern$/.test(target.node.type) ? (target.parentPath!.get('right') as Path) : undefined)
+        // `module` itself can be passed on, and get its `exports` there.
+        const { parent, key } = at
+        if (isGlobal(at, 'module') && at.isReferencedIdentifier() && !/^(Unary|Binary)/.test(parent.type) && !(key === 'object' && keyName(parent))) values.push(undefined)
+      },
+    } as never)
+  }
+  return exported.get(file.node)!
+}
 
 /** Whether `path`, an expression, is a tool: `server.registerTool(…)`, or a variable that gets one. `undefined` if the file doesn't show it. */
 function toolOf(path: Path): boolean | undefined {
@@ -322,24 +355,30 @@ function toolOf(path: Path): boolean | undefined {
 }
 
 /** The same, but for a variable of the file the variable itself. */
-function toolOrVariable(path: Path): Binding | boolean | undefined {
+function toolOrVariable(cast: Path): Variable | boolean | undefined {
+  const path = bare(cast)
   const { node, scope } = path
-  if (/^(TS.*(Expression|Assertion)|ParenthesizedExpression)$/.test(node.type)) return toolOrVariable(path.get('expression') as Path)
   const binding = node.type === 'Identifier' ? scope.getBinding(node.name) : undefined
   if (binding) return binding
-  if (/^(New|Object|This)Expression$|Function|Literal$/.test(node.type) || node.name === 'exports' || node.object?.name === 'module') return false
-  const called = /CallExpression$/.test(node.type) ? calleeOf(path).node : undefined
-  return (called && isMember(called) && /^(t|registerT)ool$/.test(keyName(called) ?? '')) || undefined
+  if (isExports(path)) return exportsOf(path)
+  if (node.type === 'AssignmentExpression') return toolOrVariable(path.get('right') as Path)
+  if (/^(New|Object|This)Expression$|Function|Literal$/.test(node.type)) return false
+  const called = /CallExpression$/.test(node.type) ? calleeOf(path) : undefined
+  if (called && isMember(called.node) && /^(t|registerT)ool$/.test(keyName(called.node) ?? '')) return true
+  return called && createdBy(called) !== undefined ? false : undefined
 }
 
 /** Answers for `start` and all variables its value can come from. Each is read once per file, and passes its answer on once. */
-function findTools(start: Binding): void {
-  const users = new Map<Binding, Binding[]>([[start, []]]) // for each variable, those that are set from it
-  const known = new Map<boolean | undefined, Binding[]>([[undefined, []], [true, []], [false, []]])
+function findTools(start: Variable): void {
+  const users = new Map<Variable, Variable[]>([[start, []]]) // for each variable, those that are set from it
+  const known = new Map<boolean | undefined, Variable[]>([[undefined, []], [true, []], [false, []]])
   for (const [binding] of users) {
-    for (const write of [binding.path, ...binding.constantViolations] as Path[]) {
+    const values = 'values' in binding ? binding.values : ([binding.path, ...binding.constantViolations] as Path[]).map((write) => {
       const [name, value] = (write.isAssignmentExpression() ? ['left', 'right'] : ['id', 'init']).map((key) => write.get(key) as Path | undefined)
-      const found = name?.node?.type === 'Identifier' && value?.node ? toolOrVariable(value) : undefined
+      return name?.node?.type === 'Identifier' && value?.node ? value : undefined
+    })
+    for (const value of values) {
+      const found = value && toolOrVariable(value)
       if (typeof found !== 'object') known.get(found)!.push(binding)
       else if (toolAnswers.has(found)) known.get(toolAnswers.get(found))!.push(binding)
       else if (users.get(found)?.push(binding) === undefined) users.set(found, [binding])
@@ -359,10 +398,8 @@ export function findNewHandlers(file: unknown, hasTools: boolean): Array<{ loc?:
   const found: Path['node'][] = []
   traverse(file as never, {
     'MemberExpression|OptionalMemberExpression'(path: Path) {
-      let at = path
-      while (/^(\w+Pattern|ObjectProperty|RestElement|TS\w+|ParenthesizedExpression)$/.test(at.parent.type)) at = at.parentPath as Path
       // `added[key] = run` can be a new handler too.
-      if (at.key !== 'left' || !/^(Assignment|For)/.test(at.parent.type) || !/^(callback|handler)$/.test(keyName(path.node) ?? 'handler')) return
+      if (!targetOf(path) || !/^(callback|handler)$/.test(keyName(path.node) ?? 'handler')) return
       if (toolOf(path.get('object') as Path) ?? (hasTools && keyName(path.node))) found.push(path.node)
     },
   } as never)

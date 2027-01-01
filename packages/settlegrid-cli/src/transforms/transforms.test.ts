@@ -522,6 +522,18 @@ app.listen(3000)
       expect([billed.length, reports.join()]).toEqual([1, expect.stringMatching(/not converted: ((update|assign|set)\(\)|a new handler) \(line 4\)$/)])
     }
   })
+  it.each(['module.exports = ADD', 'exports = module.exports = ADD', "module['exports'] = ADD", '(module as any).exports = ADD', 'const added = ADD; module.exports = added', 'let added; module.exports = added = ADD', 'on && (module.exports = ADD)', 'const add = () => { module.exports = ADD }',
+    '[module.exports] = [ADD]', 'const m = module; m.exports = ADD', 'Object.assign(module, { exports: ADD })', 'module[key] = ADD', 'module.exports = setUp(ADD)'])('add-mcp: lists a new handler for a tool that is billed and exported: %s', (add) => {
+    for (const change of ['module.exports.handler = run', 'exports.callback = run', 'module.exports[key] = run', 'Object.assign(module.exports, { handler: run })', "Reflect.set(exports, 'handler', run)", 'const alias = module.exports; alias.handler = run', 'module.exports.update(changes)']) {
+      const { billed, reports } = mcp(`${add.replace('ADD', "new McpServer(info).registerTool('x', {}, run)")}\n${change}`)
+      // If the file doesn't show what is exported, a change that doesn't name the handler isn't listed, as with any other object.
+      const isListed = !/^(\[|const m|Object|module\[key)|setUp/.test(add) || !/\[key|update/.test(change)
+      expect([add, change, billed.length, reports.join()]).toEqual([add, change, 1, isListed ? expect.stringMatching(/not converted: ((update|assign|set)\(\)|a new handler) \(line 4\)$/) : ''])
+    }
+  })
+  it.each(['', 'module.exports = {}', 'module.exports = { added }', 'const app = express(); module.exports = app', 'module.exports = new Server()', 'exports.added = added; if (require.main === module) main()', "if (typeof module !== 'undefined') module.exports = {}", 'other.exports = added', 'const f = (module) => { module.exports = added }'])('add-mcp: leaves a handler that the file exports alone: %s', (source) => {
+    expect(mcp(`import express from 'express'; const added = new McpServer(info).registerTool('x', {}, run); ${source}; exports.handler = module.exports.handler = run; Object.assign(module.exports, { handler: run })`).reports).toEqual([])
+  })
   it('add-mcp: leaves other calls alone', () => expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); hash.update({ ...data }); view.handler = run; s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x'); program.tool('x', 'text'); expect(server.registerTool).toHaveBeenCalled()")).toEqual({ billed: [], reports: [] }))
   it.each([
     ['one from itself', 'let a = {}; ' + 'a = a; '.repeat(2000)], ['two from each other', 'let a = {}, b = a; ' + 'a = b; b = a; '.repeat(1000)],
