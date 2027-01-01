@@ -753,6 +753,7 @@ async function handleProxy(
       keyCreatedAt: auth.keyCreatedAt ?? undefined,
       keyLastUsedAt: auth.keyLastUsedAt,
       method: `proxy:${request.method}`,
+      isProxy: true,
     })
 
     if (fraudResult.flagged) {
