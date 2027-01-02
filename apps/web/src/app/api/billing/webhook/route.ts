@@ -108,8 +108,9 @@ const MAX_EARLIER = 100
  * deleted the record, but not if they were stopped in between, so a record proves nothing. Only records
  * since the checkout was opened can be about it: none for a checkout that is newer than this version.
  * Stripe is asked what each one is about. If Stripe has no answer for one, or there are too many, it may be.
+ * `eventId`: the record that certainly is about this checkout.
  */
-async function mayBeCreditedEarlier(stripe: Stripe, session: Stripe.Checkout.Session): Promise<boolean> {
+async function askAboutEarlier(stripe: Stripe, session: Stripe.Checkout.Session): Promise<{ mayBeCredited: boolean; eventId?: string }> {
   const records = await db
     .select({ eventId: processedWebhookEvents.eventId })
     .from(processedWebhookEvents)
@@ -119,29 +120,48 @@ async function mayBeCreditedEarlier(stripe: Stripe, session: Stripe.Checkout.Ses
       gte(processedWebhookEvents.processedAt, new Date(session.created * 1000 - 5 * 60_000)), // the clocks can differ
     ))
     .limit(MAX_EARLIER + 1)
-  if (records.length > MAX_EARLIER) return true
+  if (records.length > MAX_EARLIER) return { mayBeCredited: true }
+  let mayBeCredited = false
   for (let i = 0; i < records.length; i += 10) {
     const isAboutIt = await Promise.all(records.slice(i, i + 10).map(async ({ eventId }) => {
       const event = await stripe.events.retrieve(eventId).catch((err: { code?: string }) => {
         if (err.code === 'resource_missing') return null // Stripe keeps events for 30 days
         throw err
       })
-      return !event || (event.data.object as Stripe.Checkout.Session).id === session.id
+      if (!event) mayBeCredited = true
+      return event && (event.data.object as Stripe.Checkout.Session).id === session.id ? eventId : undefined
     }))
-    if (isAboutIt.includes(true)) return true
+    const eventId = isAboutIt.find(Boolean)
+    if (eventId) return { mayBeCredited: true, eventId }
   }
-  return false
+  return { mayBeCredited }
 }
 
+const COMPLETED = 'checkout.session.completed'
 /**
- * For a paid checkout that may have its credit from an earlier version. It is not credited, and not
- * recorded as credited either: a person looks at it. If the credit is missing, they delete the earlier
- * version's record of the event and have Stripe send the event again.
+ * An earlier version, if it came back, adds the credit at the checkout's `completed` event, unless that is recorded. So credit is
+ * added together with the record of that event. If the event about the payment comes first, this fails, and Stripe sends it again.
  */
-async function setAside(tx: Transaction, sessionId: string, eventType: string, details: object): Promise<void> {
+async function recordCompleted(tx: Transaction, sessionId: string, event: Stripe.Event, earlierEventId?: string): Promise<void> {
+  if (event.type === COMPLETED) return // `isFirstCredit` has recorded it
+  const [seen] = await tx.select({ eventId: processedWebhookEvents.eventType }).from(processedWebhookEvents)
+    .where(eq(processedWebhookEvents.eventId, `completed:${sessionId}`)).limit(1)
+  const eventId = seen?.eventId ?? earlierEventId
+  if (!eventId) throw new Error('The completed event of this paid checkout has not come yet.')
+  await tx.insert(processedWebhookEvents).values({ eventId, source: CHECKOUT_RECORD, eventType: COMPLETED }).onConflictDoNothing()
+}
+
+const REASONS = {
+  /** If the credit is missing, a person deletes the earlier version's record of the event and has Stripe send the event again. */
+  review: 'A paid checkout may or may not have its credit from an earlier version. Check the balance.',
+  /** The buyer or the purchase isn't in the database, so there is no balance to add it to. */
+  uncredited: 'A paid checkout could not be credited: its buyer or its purchase does not exist. Refund it, or restore the row and have Stripe send the event again.',
+}
+/** For a paid checkout that is not credited now. It isn't recorded as credited either, but under the reason: a person looks at it. */
+async function setAside(tx: Transaction, reason: keyof typeof REASONS, sessionId: string, eventType: string, details: object): Promise<void> {
   await tx.delete(processedWebhookEvents).where(eq(processedWebhookEvents.eventId, `credited:${sessionId}`))
-  await tx.insert(processedWebhookEvents).values({ eventId: `review:${sessionId}`, source: CHECKOUT_RECORD, eventType }).onConflictDoNothing()
-  logger.error('stripe.webhook.checkout_needs_review', { sessionId, ...details, message: 'A paid checkout may or may not have its credit from an earlier version. Check the balance.' })
+  await tx.insert(processedWebhookEvents).values({ eventId: `${reason}:${sessionId}`, source: CHECKOUT_RECORD, eventType }).onConflictDoNothing()
+  logger.error('stripe.webhook.checkout_needs_review', { sessionId, reason, ...details, message: REASONS[reason] })
 }
 
 export async function POST(request: NextRequest) {
@@ -296,6 +316,10 @@ export async function POST(request: NextRequest) {
         // this version, which alone adds credit at it. So Stripe is asked how the checkout is now.
         const now = session.payment_status === 'paid' ? session : await stripe.checkout.sessions.retrieve(session.id)
         if (now.payment_status !== 'paid') {
+          // The event about the payment needs to know that this one has come: see `recordCompleted`.
+          if (event.type === COMPLETED) {
+            await db.insert(processedWebhookEvents).values({ eventId: `completed:${session.id}`, source: CHECKOUT_RECORD, eventType: event.id }).onConflictDoNothing()
+          }
           logger.info('stripe.webhook.checkout_not_paid', { sessionId: session.id, eventType: event.type, paymentStatus: now.payment_status })
           break
         }
@@ -346,16 +370,20 @@ export async function POST(request: NextRequest) {
             // the credit + its log, delete the dedup marker on failure, and
             // re-throw so Stripe's retry re-credits (exactly once).
             try {
-              const mayBeCredited = await mayBeCreditedEarlier(stripe, session)
+              const earlier = await askAboutEarlier(stripe, session)
               await db.transaction(async (tx) => {
                 if (!(await isFirstCredit(tx, session.id, event))) return
-                if (mayBeCredited) return setAside(tx, session.id, event.type, { packId, consumerId: cpConsumerId })
-                await tx
+                const about = { packId, consumerId: cpConsumerId }
+                if (earlier.mayBeCredited) return setAside(tx, 'review', session.id, event.type, about)
+                const credited = await tx
                   .update(consumers)
                   .set({
                     globalBalanceCents: sql`${consumers.globalBalanceCents} + ${creditAmountCents}`,
                   })
                   .where(eq(consumers.id, cpConsumerId))
+                  .returning({ id: consumers.id })
+                if (credited.length === 0) return setAside(tx, 'uncredited', session.id, event.type, about)
+                await recordCompleted(tx, session.id, event)
 
                 logger.info('stripe.webhook.credit_pack_completed', {
                   consumerId: cpConsumerId,
@@ -410,7 +438,7 @@ export async function POST(request: NextRequest) {
         // of deleting-the-marker-after-commit → double-credit (DC-06).
         let credited = false
         try {
-          const mayBeCredited = await mayBeCreditedEarlier(stripe, session)
+          const { mayBeCredited, eventId: earlierEventId } = await askAboutEarlier(stripe, session)
           await db.transaction(async (tx) => {
             if (!(await isFirstCredit(tx, session.id, event))) return
             // Update purchase status to completed. An earlier version wrote this, with the payment, in
@@ -434,13 +462,13 @@ export async function POST(request: NextRequest) {
               .returning({ id: purchases.id })
             if (updated.length === 0) {
               const hasPayment = and(eq(purchases.id, purchaseId), eq(purchases.stripePaymentIntentId, paymentIntentId ?? ''))
-              if (mayBeCredited && (await tx.select({ id: purchases.id }).from(purchases).where(hasPayment)).length === 0) {
-                return setAside(tx, session.id, event.type, { purchaseId, consumerId })
+              if ((await tx.select({ id: purchases.id }).from(purchases).where(hasPayment)).length === 0) {
+                return setAside(tx, mayBeCredited ? 'review' : 'uncredited', session.id, event.type, { purchaseId, consumerId })
               }
               logger.warn('stripe.webhook.purchase_already_credited', { purchaseId, sessionId: session.id })
               return
             }
-            credited = true
+            await recordCompleted(tx, session.id, event, earlierEventId)
 
             // Upsert consumer tool balance: add credits
             const [existingBalance] = await tx
@@ -456,12 +484,14 @@ export async function POST(request: NextRequest) {
 
             if (existingBalance) {
               // Increment existing balance
-              await tx
+              const added = await tx
                 .update(consumerToolBalances)
                 .set({
                   balanceCents: sql`${consumerToolBalances.balanceCents} + ${amountCents}`,
                 })
                 .where(eq(consumerToolBalances.id, existingBalance.id))
+                .returning({ id: consumerToolBalances.id })
+              if (added.length === 0) throw new Error('The balance was removed meanwhile.')
             } else {
               // Create new balance record
               await tx
@@ -472,6 +502,7 @@ export async function POST(request: NextRequest) {
                   balanceCents: amountCents,
                 })
             }
+            credited = true
 
             logger.info('stripe.webhook.checkout_completed', {
               purchaseId,

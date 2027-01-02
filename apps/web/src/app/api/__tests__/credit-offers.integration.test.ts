@@ -1,15 +1,14 @@
 /**
  * Credit offers are closed, credit packs are sold and credited at face value, and a failing
- * tool's request stays with that tool. Real routes, queries and Stripe signature check on
- * pglite, with a test-only SQL fixture. Sign-in, Stripe's checkout API, Redis, email and the
+ * tool's request stays with that tool. Real routes, queries and Stripe signature check on a
+ * PostgreSQL server of its own, with a test-only SQL fixture. Sign-in, Stripe's checkout API, Redis, email and the
  * tools' servers are stand-ins.
  */
 import { randomUUID } from 'node:crypto'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { PGlite } from '@electric-sql/pglite'
 import { is } from 'drizzle-orm'
-import { drizzle } from 'drizzle-orm/pglite'
+import { drizzle } from 'drizzle-orm/postgres-js'
 import { getTableConfig, PgTable } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
 import Stripe from 'stripe'
@@ -87,17 +86,24 @@ import { POST as buyPack } from '@/app/api/consumer/credit-packs/route'
 import { POST as stripeWebhook } from '@/app/api/billing/webhook/route'
 import { GET as retention } from '@/app/api/cron/data-retention/route'
 import * as schema from '@/lib/db/schema'
+import { logger } from '@/lib/logger'
+import { startPostgres } from '@/test-utils/real-postgres'
 
 const id = (group: number, n: number) => `${group}0000000-0000-4000-8000-00000000000${n}`
 const [DEV, OTHER_DEV, TOOL, OTHER_TOOL, BUYER, INVITER, KEY_ID, PURCHASE] = [id(1, 1), id(1, 2), id(2, 1), id(2, 2), id(3, 1), id(3, 2), id(4, 1), id(5, 1)]
 const WEBHOOK_SECRET = `whsec_${randomUUID()}`
-const pg = new PGlite()
+let server: Awaited<ReturnType<typeof startPostgres>>
+const pg = {
+  exec: (text: string) => server.client.unsafe(text),
+  query: async <T>(text: string) => { const rows = await server.client.unsafe(text); return { rows: [...rows] as T[], affectedRows: rows.count } },
+}
 
 beforeAll(async () => {
   vi.stubEnv('STRIPE_WEBHOOK_SECRET', WEBHOOK_SECRET)
   vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fake')
   vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://settlegrid.ai')
-  H.db = drizzle(pg)
+  server = await startPostgres()
+  H.db = drizzle(server.client)
   // The tables that only the clean-up job reads, from the schema
   const others = Object.values(schema).filter((t) => is(t, PgTable)).map((t) => getTableConfig(t)).filter(({ name }) => /^(webhook_(endpoints|deliveries)|audit_logs|tool_health_checks|conversion_events|compliance_exports)$/.test(name))
   await pg.exec(others.map(({ name, columns }) => `CREATE TABLE ${name} (${columns.map((c) => `"${c.name}" ${c.getSQLType()}`)});`).join(''))
@@ -115,7 +121,7 @@ beforeAll(async () => {
     CREATE TABLE consumer_tool_balances (${row}, consumer_id uuid, tool_id uuid, balance_cents int DEFAULT 0,
       current_period_spend_cents int DEFAULT 0, spending_limit_cents int, spending_limit_period text,
       period_reset_at timestamptz, auto_refill boolean DEFAULT false, auto_refill_amount_cents int DEFAULT 2000,
-      auto_refill_threshold_cents int DEFAULT 500, alert_at_pct int);
+      auto_refill_threshold_cents int DEFAULT 500, alert_at_pct int, UNIQUE (consumer_id, tool_id));
     CREATE TABLE api_keys (${row}, consumer_id uuid, tool_id uuid, key_hash text, status text DEFAULT 'active',
       is_test_key boolean DEFAULT false, ip_allowlist jsonb, last_used_at timestamptz);
     CREATE TABLE invocations (${row}, tool_id uuid, consumer_id uuid, api_key_id uuid, method text, cost_cents int,
@@ -128,13 +134,13 @@ beforeAll(async () => {
   `)
 }, 60_000)
 
-afterAll(() => (vi.unstubAllEnvs(), pg.close()))
+afterAll(() => (vi.unstubAllEnvs(), server?.stop()))
 
 /** A 200-cent tool, another developer's tool in the same category, and a buyer with 1,000 cents of general credit. */
 async function setup() {
   for (const kept of [H.store, H.events, H.paid]) kept.clear()
   for (const mock of [H.sendEmail, H.openCheckout]) mock.mockClear()
-  Object.assign(H, { called: [], askedAbout: [], isStripeDown: false, tool: 'ok' })
+  Object.assign(H, { called: [], askedAbout: [], isStripeDown: false, tool: 'ok', beforeEvents: async () => {} })
   await pg.exec(`
     TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations, purchases, processed_webhook_events;
     INSERT INTO developers (id, slug, email, stripe_connect_id) VALUES
@@ -417,21 +423,104 @@ describe('credit packs', () => {
     expect([(await send('evt_1', COMPLETED, checkout)).status, await total()]).toEqual([200, 3000])
   })
 
-  it.each(kinds)('%s: an attempt that fails while another one adds the credit leaves the record of the event', async (kind, buy, total) => {
+  /** Stops every transaction at the given change, until the returned function is called. */
+  async function holdAt(change: string) {
+    const holder = await server.client.reserve()
+    await holder`SELECT pg_advisory_lock(1)`
+    await pg.exec(`CREATE OR REPLACE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN COALESCE(NEW, OLD); END $$;
+      CREATE TRIGGER hold BEFORE ${change} FOR EACH ROW EXECUTE FUNCTION hold();`)
+    return async () => { await holder`SELECT pg_advisory_unlock(1)`; holder.release(); await pg.exec('DROP FUNCTION hold CASCADE') }
+  }
+  /** Connections that the database makes wait: at the hold, or for another transaction to end. */
+  const waiting = (where: 'hold' | 'transaction') => one(`SELECT count(*)::int v FROM pg_locks WHERE NOT granted AND locktype = '${where === 'hold' ? 'advisory' : 'transactionid'}'`)
+
+  it.each(kinds.flatMap(([kind, buy, total]) => ['the failed one is taking its record back', 'the other one is adding the credit'].map((when) => [kind, when, buy, total] as const)))('%s: of two attempts at the same time one fails and one adds the credit, and the record of the event stays: %s', async (kind, when, buy, total) => {
     const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
     await recordedEarlier('evt_old', COMPLETED, '1 hour')
     H.events.set('evt_old', { id: 'evt_old', type: COMPLETED, data: { object: { id: 'cs_other' } } })
-    H.beforeEvents = async () => { H.beforeEvents = async () => {}; throw new Error('Stripe is down') }
-    // The other attempt comes right before the record would be deleted on its own. In a transaction of ours, it has to wait for that.
-    const db = H.db as ReturnType<typeof drizzle>
-    const remove = db.delete.bind(db)
-    const other = vi.fn(() => send('evt_1', COMPLETED, checkout))
-    const alone = vi.spyOn(db, 'delete').mockImplementation((table) => ({ where: async (which: never) => { await other(); await remove(table).where(which) } }) as never)
-    const failed = await send('evt_1', COMPLETED, checkout)
-    alone.mockRestore()
-    if (other.mock.calls.length === 0) await other()
-    expect([failed.status, await total(), await rows('evt_1')]).toEqual([500, 3000, 1])
+    const isFailedFirst = when.startsWith('the failed')
+    const letGo = await holdAt(isFailedFirst ? 'DELETE ON processed_webhook_events' : kind === 'a pack' ? 'UPDATE ON consumers' : 'INSERT ON consumer_tool_balances')
+    let other!: ReturnType<typeof send>
+    const startOther = async () => {
+      other = send('evt_1', COMPLETED, checkout)
+      // It has to wait for the failed one. If it did not, it would be done here, and its record would be deleted after that.
+      if (isFailedFirst) await Promise.race([other, vi.waitFor(async () => expect(await waiting('transaction')).toBe(1), { timeout: 5000 })])
+      else await vi.waitFor(async () => expect(await waiting('hold')).toBe(1), { timeout: 5000 })
+    }
+    H.beforeEvents = async () => {
+      H.beforeEvents = async () => {}
+      if (!isFailedFirst) await startOther()
+      throw new Error('Stripe is down')
+    }
+    const failed = send('evt_1', COMPLETED, checkout)
+    if (isFailedFirst) {
+      await vi.waitFor(async () => expect(await waiting('hold')).toBe(1), { timeout: 5000 })
+      await startOther()
+    } else await Promise.race([failed, vi.waitFor(async () => expect(await waiting('transaction')).toBe(1), { timeout: 5000 })])
+    await letGo()
+    expect([(await failed).status, (await other).status, await total(), await rows('evt_1'), await rows('credited:cs_1')]).toEqual([500, 200, 3000, 1, 1])
     await earlierVersion(kind, 'evt_1')
+    expect(await total()).toBe(3000)
+  })
+
+  it.each(kinds.flatMap(([kind, buy, total]) => [
+    ['the payment is reported first', [[PAID_LATER, 'paid', 500, 1000], [COMPLETED, 'paid', 200, 3000], [PAID_LATER, 'paid', 200, 3000]]],
+    ['the payment is reported first, and the other event still says unpaid', [[PAID_LATER, 'paid', 500, 1000], [COMPLETED, 'unpaid', 200, 3000], [PAID_LATER, 'paid', 200, 3000]]],
+    ['the payment is reported last', [[COMPLETED, 'unpaid', 200, 1000], [PAID_LATER, 'paid', 200, 3000], [COMPLETED, 'unpaid', 200, 3000]]],
+  ].map(([order, events]) => [kind, order, buy, total, events as [string, string, number, number][]] as const)))('%s: an earlier version that comes back at any point adds no second credit: %s', async (kind, _order, buy, total, events) => {
+    const metadata = await buy()
+    for (let point = 0; point <= events.length; point++) {
+      await setup()
+      if (kind !== 'a pack') await buy()
+      const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', metadata }
+      const sendOne = async ([type, payment_status]: typeof events[number]) => (await send(type === COMPLETED ? 'evt_done' : 'evt_paid', type, { ...checkout, payment_status })).status
+      for (const event of events.slice(0, point)) expect([await sendOne(event), await total()]).toEqual([event[2], event[3]])
+      // The earlier version gets the `completed` event, maybe again, and adds credit if it is not recorded. The next release follows.
+      const isSeen = events.slice(0, point).some(([type]) => type === COMPLETED)
+      const before = await total()
+      H.events.set('evt_done', { id: 'evt_done', type: COMPLETED, data: { object: checkout } })
+      await earlierVersion(kind, 'evt_done')
+      expect(await total()).toBe(isSeen ? before : 3000)
+      await pg.exec("UPDATE processed_webhook_events SET processed_at = processed_at - interval '20 minutes' WHERE event_id <> 'checkout-credit:handover'")
+      for (const event of events) expect(await sendOne(event)).toBe(200)
+      expect([point, await total()]).toEqual([point, 3000])
+    }
+  })
+
+  it.each(kinds)('%s: credit that is added at the payment records the completed event again, if a failed attempt had taken that back', async (kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', metadata: await buy() }
+    await send('evt_done', COMPLETED, { ...checkout, payment_status: 'unpaid' })
+    await pg.exec("DELETE FROM processed_webhook_events WHERE event_id = 'evt_done'")
+    expect([(await send('evt_paid', PAID_LATER, { ...checkout, payment_status: 'paid' })).status, await total()]).toEqual([200, 3000])
+    await earlierVersion(kind, 'evt_done')
+    expect(await total()).toBe(3000)
+  })
+
+  it.each([
+    ['a pack: the buyer', 0, `DELETE FROM consumers WHERE id = '${BUYER}'`, `INSERT INTO consumers (id, global_balance_cents) VALUES ('${BUYER}', 1000)`],
+    ['credit for one tool: the purchase', 1, 'DELETE FROM purchases', `INSERT INTO purchases (id, consumer_id, tool_id, amount_cents) VALUES ('${PURCHASE}', '${BUYER}', '${TOOL}', 2000)`],
+  ])('%s does not exist: the checkout is never recorded as credited, and is credited once after a person has restored the row', async (_what, kind, remove, restore) => {
+    const [, buy, total] = kinds[kind]
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    await pg.exec(`UPDATE consumers SET email = 'no-credit@example.com' WHERE id = '${BUYER}'; ${remove}`)
+    for (const event of ['evt_1', 'evt_1', 'evt_2']) expect((await send(event, COMPLETED, checkout)).status).toBe(200)
+    expect([await rows('credited:%'), await rows('uncredited:cs_1'), await one('SELECT count(*)::int v FROM consumer_tool_balances')]).toEqual([0, 1, 0])
+    expect(logger.error).toHaveBeenCalledWith('stripe.webhook.checkout_needs_review', expect.objectContaining({ sessionId: 'cs_1', reason: 'uncredited' }))
+    expect(H.sendEmail).not.toHaveBeenCalledWith(expect.objectContaining({ to: 'no-credit@example.com' }))
+    await pg.exec(restore)
+    for (const event of ['evt_1', 'evt_1', 'evt_2']) expect((await send(event, COMPLETED, checkout)).status).toBe(200)
+    expect([await total(), await rows('credited:cs_1')]).toEqual([3000, 1])
+  })
+
+  it('credit for one tool: a balance that is removed at the same moment leaves no record of credit, and the next attempt adds it', async () => {
+    const [, buy, total] = kinds[1]
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    await pg.exec(`INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 0);
+      CREATE OR REPLACE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+      CREATE TRIGGER hold BEFORE UPDATE ON consumer_tool_balances FOR EACH ROW EXECUTE FUNCTION hold();`)
+    expect([(await send('evt_1', COMPLETED, checkout)).status, await total(), await rows('credited:%')]).toEqual([500, 1000, 0])
+    await pg.exec('DROP TRIGGER hold ON consumer_tool_balances')
+    for (const event of ['evt_1', 'evt_2']) expect((await send(event, COMPLETED, checkout)).status).toBe(200)
     expect(await total()).toBe(3000)
   })
 
