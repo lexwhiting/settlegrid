@@ -108,9 +108,8 @@ const MAX_EARLIER = 100
  * deleted the record, but not if they were stopped in between, so a record proves nothing. Only records
  * since the checkout was opened can be about it: none for a checkout that is newer than this version.
  * Stripe is asked what each one is about. If Stripe has no answer for one, or there are too many, it may be.
- * `eventId`: the record that certainly is about this checkout.
  */
-async function askAboutEarlier(stripe: Stripe, session: Stripe.Checkout.Session): Promise<{ mayBeCredited: boolean; eventId?: string }> {
+async function askAboutEarlier(stripe: Stripe, session: Stripe.Checkout.Session): Promise<boolean> {
   const records = await db
     .select({ eventId: processedWebhookEvents.eventId })
     .from(processedWebhookEvents)
@@ -120,30 +119,29 @@ async function askAboutEarlier(stripe: Stripe, session: Stripe.Checkout.Session)
       gte(processedWebhookEvents.processedAt, new Date(session.created * 1000 - 5 * 60_000)), // the clocks can differ
     ))
     .limit(MAX_EARLIER + 1)
-  if (records.length > MAX_EARLIER) return { mayBeCredited: true }
+  if (records.length > MAX_EARLIER) return true
   let mayBeCredited = false
   for (let i = 0; i < records.length; i += 10) {
-    const isAboutIt = await Promise.all(records.slice(i, i + 10).map(async ({ eventId }) => {
+    const isAboutIt: boolean[] = await Promise.all(records.slice(i, i + 10).map(async ({ eventId }) => {
       const event = await stripe.events.retrieve(eventId).catch((err: { code?: string }) => {
         if (err.code === 'resource_missing') return null // Stripe keeps events for 30 days
         throw err
       })
       if (!event) mayBeCredited = true
-      return event && (event.data.object as Stripe.Checkout.Session).id === session.id ? eventId : undefined
+      return !!event && (event.data.object as Stripe.Checkout.Session).id === session.id
     }))
-    const eventId = isAboutIt.find(Boolean)
-    if (eventId) return { mayBeCredited: true, eventId }
+    if (isAboutIt.includes(true)) return true
   }
-  return { mayBeCredited }
+  return mayBeCredited
 }
 
 const COMPLETED = 'checkout.session.completed'
 /** The ids of every `completed` event that Stripe made about this checkout, whether or not it has reached us. A checkout can be completed for a day. */
-async function completedEvents(stripe: Stripe, session: Stripe.Checkout.Session, event: Stripe.Event, earlierEventId?: string): Promise<string[]> {
-  const ids = new Set([event.type === COMPLETED ? event.id : undefined, earlierEventId])
+async function completedEvents(stripe: Stripe, session: Stripe.Checkout.Session, event: Stripe.Event): Promise<string[]> {
+  const ids = new Set(event.type === COMPLETED ? [event.id] : [])
   const created = { gte: session.created - 60, lte: session.created + 2 * 86_400 }
   for await (const { id, data } of stripe.events.list({ type: COMPLETED, created, limit: 100 })) if ((data.object as Stripe.Checkout.Session).id === session.id) ids.add(id)
-  return [...ids].filter((id) => id !== undefined)
+  return [...ids]
 }
 /**
  * An earlier version, if it came back, adds the credit at a `completed` event, unless that event is recorded. So whatever is decided about
@@ -370,13 +368,13 @@ export async function POST(request: NextRequest) {
             // the credit + its log, delete the dedup marker on failure, and
             // re-throw so Stripe's retry re-credits (exactly once).
             try {
-              const earlier = await askAboutEarlier(stripe, session)
-              const completed = await completedEvents(stripe, session, event, earlier.eventId)
+              const mayBeCredited = await askAboutEarlier(stripe, session)
+              const completed = await completedEvents(stripe, session, event)
               await db.transaction(async (tx) => {
                 if (!(await isFirstCredit(tx, session.id, event))) return
                 await recordCompleted(tx, completed)
                 const about = { packId, consumerId: cpConsumerId }
-                if (earlier.mayBeCredited) return setAside(tx, 'review', session.id, event.type, about)
+                if (mayBeCredited) return setAside(tx, 'review', session.id, event.type, about)
                 const credited = await tx
                   .update(consumers)
                   .set({
@@ -440,8 +438,8 @@ export async function POST(request: NextRequest) {
         // of deleting-the-marker-after-commit → double-credit (DC-06).
         let credited = false
         try {
-          const { mayBeCredited, eventId: earlierEventId } = await askAboutEarlier(stripe, session)
-          const completed = await completedEvents(stripe, session, event, earlierEventId)
+          const mayBeCredited = await askAboutEarlier(stripe, session)
+          const completed = await completedEvents(stripe, session, event)
           await db.transaction(async (tx) => {
             if (!(await isFirstCredit(tx, session.id, event))) return
             await recordCompleted(tx, completed)
