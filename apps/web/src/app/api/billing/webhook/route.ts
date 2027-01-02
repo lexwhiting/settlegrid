@@ -161,7 +161,8 @@ const REASONS = {
 }
 /** For a paid checkout that is not credited now. It isn't recorded as credited either, but under the reason: a person looks at it. */
 async function setAside(tx: Transaction, reason: keyof typeof REASONS, sessionId: string, eventType: string, details: object): Promise<void> {
-  await tx.delete(processedWebhookEvents).where(eq(processedWebhookEvents.eventId, `credited:${sessionId}`))
+  const credited = `credited:${sessionId}`
+  await tx.delete(processedWebhookEvents).where(eq(processedWebhookEvents.eventId, credited))
   await tx.insert(processedWebhookEvents).values({ eventId: `${reason}:${sessionId}`, source: CHECKOUT_RECORD, eventType }).onConflictDoNothing()
   logger.error('stripe.webhook.checkout_needs_review', { sessionId, reason, ...details, message: REASONS[reason] })
 }
