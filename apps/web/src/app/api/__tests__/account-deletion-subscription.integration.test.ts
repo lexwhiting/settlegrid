@@ -68,7 +68,7 @@ const H = vi.hoisted(() => {
     if (keys.has(idempotencyKey)) return keys.get(idempotencyKey)!
     if (payment.refunded === payment.paid) throw Object.assign(new Error('Charge has already been refunded'), { code: 'charge_already_refunded', statusCode: 400 })
     payment.refunded = payment.paid
-    keys.set(idempotencyKey, { id: `re_${id}` })
+    keys.set(idempotencyKey, { id: `re_${id}`, status: 'succeeded' })
     return keys.get(idempotencyKey)!
   })
   const invoice = vi.fn(async (id: string) => ({ id, payment_intent: `pi_${id}`, status: payments.has(`pi_${id}`) ? 'paid' : 'open', amount_paid: payments.get(`pi_${id}`)?.paid ?? 0 }))
@@ -108,7 +108,7 @@ import { startPostgres } from '@/test-utils/real-postgres'
 const DEV = '00000000-0000-0000-0000-0000000000a1'
 const [CONSUMER, TOOL, LOGIN] = ['00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000c1', 'login-1']
 
-const [LIST, UPDATE, CANCEL, RETRIEVE, SEARCH, OPEN, EXPIRE, REFUND] = [H.list.getMockImplementation()!, H.update.getMockImplementation()!, H.cancel.getMockImplementation()!, H.retrieve.getMockImplementation()!, H.search.getMockImplementation()!, H.open.getMockImplementation()!, H.expire.getMockImplementation()!, H.refund.getMockImplementation()!]
+const [LIST, UPDATE, CANCEL, RETRIEVE, SEARCH, OPEN, EXPIRE, REFUND, CHECKOUT] = [H.list.getMockImplementation()!, H.update.getMockImplementation()!, H.cancel.getMockImplementation()!, H.retrieve.getMockImplementation()!, H.search.getMockImplementation()!, H.open.getMockImplementation()!, H.expire.getMockImplementation()!, H.refund.getMockImplementation()!, H.checkout.getMockImplementation()!]
 
 let server: Awaited<ReturnType<typeof startPostgres>>
 let db: ReturnType<typeof drizzle>
@@ -841,6 +841,63 @@ describe('an open checkout', () => {
       await db.insert(schema.processedWebhookEvents).values({ eventId: `evt_paid_${id}`, eventType: 'invoice.paid' })
       expect([(await paid()).status, paidAndRefunded(id)]).toEqual([200, [PRICE, PRICE]])
     })
+  })
+
+  describe('whose refund', () => {
+    const late = async (status: string) => {
+      const id = await start()
+      H.open.mockResolvedValue({ data: [], has_more: false })
+      await deleteDeveloper(deleteRequest())
+      H.refund.mockImplementationOnce(async (...args) => Object.assign(await REFUND(...args), { status }))
+      const send = pay(id)
+      for (let i = 0; i < 2; i++) expect((await send()).status).toBe(200)
+      expect([paidAndRefunded(id), H.keys.size]).toEqual([[PRICE, PRICE], 1])
+      return { refundId: `re_pi_in_${id}`, invoiceId: `in_${id}`, status }
+    }
+    it('is still on its way when Stripe answers, and fails later: a person is told, and no second one is made', async () => {
+      const { refundId, ...asked } = await late('pending')
+      expect(logger.warn).toHaveBeenCalledWith('billing.account_deletion.late_checkout_refunded', { refundId, ...asked })
+      expect(logger.error).not.toHaveBeenCalled()
+      const calls = H.refund.mock.calls.length
+      expect((await sendEvent('evt_failed', 'refund.failed', { id: refundId, payment_intent: 'pi_1', failure_reason: 'lost_or_stolen_card' })).status).toBe(200)
+      expect(logger.error).toHaveBeenCalledWith('stripe.webhook.refund_failed', { refundId, paymentIntentId: 'pi_1', reason: 'lost_or_stolen_card' })
+      expect(H.refund.mock.calls.length).toBe(calls)
+    })
+    it.each(['failed', 'canceled', 'requires_action'])('is %s in the answer: a person is told, and it is not logged as refunded', async (status) => {
+      const refund = await late(status)
+      expect(logger.error).toHaveBeenCalledWith('billing.account_deletion.refund_by_hand', refund)
+      expect(logger.warn).not.toHaveBeenCalledWith('billing.account_deletion.late_checkout_refunded', expect.anything())
+    })
+  })
+
+  it('that Stripe makes only after we stopped waiting, and after the deletion: nobody gets its address, and if it were paid, it is cancelled and refunded', async () => {
+    H.checkout.mockRejectedValueOnce(Object.assign(new Error('Request timed out'), { type: 'StripeConnectionError' }))
+    const res = await subscribe(new NextRequest(url, { method: 'POST', body: JSON.stringify({ plan: 'scale' }) }))
+    expect([res.status, 'checkoutUrl' in (await res.json())]).toEqual([500, false])
+    expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
+    await expectWiped()
+    const { id } = await CHECKOUT({ customer: 'cus_1', mode: 'subscription', metadata: { developerId: DEV, plan: 'scale' } })
+    expect([(await pay(id)()).status, status(`sub_new_${id}`), paidAndRefunded(id)]).toEqual([200, 'canceled', [PRICE, PRICE]])
+    await expectWiped()
+  })
+
+  it('that took money is given back however long ago the notes about it were made: the clean-up job leaves them', async () => {
+    const id = await start()
+    H.open.mockResolvedValue({ data: [], has_more: false })
+    await deleteDeveloper(deleteRequest())
+    await pay(id, { isPaid: false })()
+    await db.update(schema.complianceExports).set({ createdAt: new Date(Date.now() - 800 * 86400_000), completedAt: new Date(Date.now() - 800 * 86400_000) })
+    await runCron()
+    await db.update(schema.processedWebhookEvents).set({ processedAt: new Date(Date.now() - 800 * 86400_000) })
+    const notes = () => db.select().from(schema.processedWebhookEvents).orderBy(schema.processedWebhookEvents.eventId)
+    const before = await notes()
+    expect(before.map((n) => n.eventType)).toEqual(expect.arrayContaining(['plan.customer', 'plan.deletion_asked', 'plan.refund_due']))
+    await runCron()
+    expect([await deletionStatuses(), await notes()]).toEqual([[], before])
+    H.payments.set(`pi_in_${id}`, { paid: PRICE, refunded: 0 })
+    expect([(await sendEvent('evt_paid', 'invoice.paid', { id: `in_${id}` })).status, paidAndRefunded(id)]).toEqual([200, [PRICE, PRICE]])
+    const other = await CHECKOUT({ customer: 'cus_1', mode: 'subscription', metadata: { developerId: DEV, plan: 'scale' } })
+    expect([(await pay(other.id)()).status, paidAndRefunded(other.id)]).toEqual([200, [PRICE, PRICE]])
   })
 
   it('whose payment belongs to an account that stays is never given back', async () => {

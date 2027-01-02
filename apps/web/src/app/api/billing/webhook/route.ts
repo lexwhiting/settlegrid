@@ -573,6 +573,13 @@ export async function POST(request: NextRequest) {
         break
       }
 
+      case 'refund.failed': {
+        // The bank gave the money back to Stripe. It can't be sent again in the same way, so a person has to do it.
+        const { id: refundId, payment_intent: payment, failure_reason: reason } = event.data.object
+        logger.error('stripe.webhook.refund_failed', { refundId, paymentIntentId: typeof payment === 'string' ? payment : payment?.id, reason })
+        break
+      }
+
       case 'customer.subscription.deleted': {
         const subscription = event.data.object as Stripe.Subscription
         const developerId = subscription.metadata?.developerId

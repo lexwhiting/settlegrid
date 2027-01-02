@@ -365,9 +365,12 @@ export async function refundDue(invoiceId: string): Promise<void> {
   const payment = typeof invoice?.payment_intent === 'string' ? invoice.payment_intent : invoice?.payment_intent?.id
   if (!payment) return logger.error('billing.account_deletion.refund_by_hand', { invoiceId })
   try {
-    await run((options) => getStripeClient().refunds.create({ payment_intent: payment, reason: 'requested_by_customer' }, { ...options, idempotencyKey: `late-plan-invoice:${invoiceId}` }))
+    const refund = await run((options) => getStripeClient().refunds.create({ payment_intent: payment, reason: 'requested_by_customer' }, { ...options, idempotencyKey: `late-plan-invoice:${invoiceId}` }))
+    const [refundId, status] = [refund?.id, refund?.status]
+    // Stripe has sent the money, or is about to: `pending`. If that fails later, it sends `refund.failed`.
+    if (status === 'succeeded' || status === 'pending') return logger.warn('billing.account_deletion.late_checkout_refunded', { invoiceId, refundId, status })
+    logger.error('billing.account_deletion.refund_by_hand', { invoiceId, refundId, status })
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code !== 'charge_already_refunded') throw err
   }
-  logger.warn('billing.account_deletion.late_checkout_refunded', { invoiceId })
 }
