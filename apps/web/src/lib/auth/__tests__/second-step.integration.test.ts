@@ -74,6 +74,7 @@ const token = (aal: string | undefined, sub = USER_ID, amr: unknown = [...(aal =
 /** What Supabase Auth answers in the current test, by "METHOD /path". */
 let auth: Record<string, { status?: number; body: unknown } | (() => { status?: number; body: unknown })>
 let calls: string[]
+let bearer: string | undefined
 /** The last body that each of these got. */
 let sent: Record<string, Record<string, unknown>>
 
@@ -124,7 +125,9 @@ beforeEach(() => {
   sent = {}
   auth = {}
   vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
-    const key = `${init?.method ?? 'GET'} ${String(input).replace(`${SUPABASE}/auth/v1`, '').split('?')[0]}`
+    const path = String(input).replace(`${SUPABASE}/auth/v1`, '')
+    const key = `${init?.method ?? 'GET'} ${path.startsWith('/logout') ? path : path.split('?')[0]}`
+    bearer = new Headers(init?.headers).get('authorization')?.replace('Bearer ', '')
     calls.push(key)
     if (typeof init?.body === 'string') sent[key] = JSON.parse(init.body)
     const entry = auth[key]
@@ -245,6 +248,65 @@ describe('/api/auth/mfa set-up', () => {
     }
     expect(answers.map((r) => r.status)).toEqual(Array(6).fill(401))
     expect(new Set(calls)).toEqual(new Set(['GET /user']))
+  })
+  describe('removing one of two set-ups', () => {
+    const SECOND = { ...VERIFIED, id: 'factor-9', created_at: '2026-03-01T00:00:00Z' }
+    /** An account with two set-ups and two sessions that gave a code. What Supabase does to them is as in its source. */
+    const account = () => {
+      const [here, there] = ['here', 'there'].map((name) => `${token('aal2')}${name}`)
+      const [alive, factors] = [new Set([here, there]), [VERIFIED, SECOND]]
+      const failing = new Set<string>()
+      const answer = (key: string, run: () => { status?: number; body: unknown }) => {
+        auth[key] = () => (failing.has(key) ? { status: 500, body: { error_code: 'unexpected_failure', msg: 'down' } } : alive.has(bearer ?? '') ? run() : { status: 403, body: { error_code: 'session_not_found', msg: 'gone' } })
+      }
+      answer('GET /user', () => ({ body: userWith([...factors]) }))
+      answer('POST /logout?scope=others', () => { alive.forEach((t) => t !== bearer && alive.delete(t)); return { body: {} } })
+      answer('POST /logout?scope=global', () => { alive.clear(); return { body: {} } })
+      answer(`DELETE /factors/${SECOND.id}`, () => {
+        if (!factors.includes(SECOND)) return { status: 404, body: { error_code: 'mfa_factor_not_found', msg: 'Factor not found' } }
+        factors.pop()
+        return { body: { id: SECOND.id } }
+      })
+      const isSignedIn = async (accessToken: string) => {
+        const cookie = cookieFor(session(accessToken))
+        const answers = await Promise.all([requireDeveloper, requireConsumer].map((check) => check(request('/api/x', cookie)).then(() => true, () => false)))
+        expect(answers[0]).toBe(answers[1])
+        return answers[0]
+      }
+      const remove = () => mfa.DELETE(request('/api/auth/mfa', cookieFor(session(here)), { method: 'DELETE', body: { factorId: SECOND.id } }))
+      return { here, there, alive, factors, failing, isSignedIn, remove }
+    }
+
+    it('ends every session, so a code that was given for it opens nothing', async () => {
+      const { here, there, alive, factors, isSignedIn, remove } = account()
+      expect([await isSignedIn(here), await isSignedIn(there)]).toEqual([true, true])
+      const res = await remove()
+      expect([res.status, factors, await isSignedIn(here), await isSignedIn(there)]).toEqual([200, [VERIFIED], false, false])
+      expect(res.cookies.getAll().filter((c) => c.name.startsWith(COOKIE)).map((c) => c.value)).toEqual(expect.arrayContaining(['']))
+      expect(res.cookies.getAll().some((c) => c.value)).toBe(false)
+      // Supabase takes the code out of a session of the removed set-up, so a token that is renewed comes without it.
+      const renewed = token('aal1')
+      alive.add(renewed)
+      expect(await isSignedIn(renewed)).toBe(false)
+    })
+    it('removes nothing if the other sessions cannot be ended', async () => {
+      const { here, factors, failing, isSignedIn, remove } = account()
+      failing.add('POST /logout?scope=others')
+      expect([(await remove()).status, factors.length, calls.some((c) => c.startsWith('DELETE')), await isSignedIn(here)]).toEqual([502, 2, false, true])
+    })
+    it('can be tried again if only this session could not be ended', async () => {
+      const { here, there, factors, failing, isSignedIn, remove } = account()
+      failing.add('POST /logout?scope=global')
+      const res = await remove()
+      expect([res.status, res.cookies.getAll(), factors, await isSignedIn(there)]).toEqual([502, [], [VERIFIED], false])
+      failing.clear()
+      expect([(await remove()).status, await isSignedIn(here)]).toEqual([200, false])
+    })
+    it('ends the other sessions and keeps this one if Supabase refuses to remove it', async () => {
+      const { here, there, factors, failing, isSignedIn, remove } = account()
+      failing.add(`DELETE /factors/${SECOND.id}`)
+      expect([(await remove()).status, factors.length, await isSignedIn(here), await isSignedIn(there)]).toEqual([400, 2, true, false])
+    })
   })
   it('does not switch on a set-up that the earlier page began', async () => {
     const begun = { ...EARLIER, status: 'unverified' }

@@ -232,12 +232,19 @@ export async function DELETE(request: NextRequest) {
       }
     }
 
-    const supabase = createSupabaseFromRequest(request)
+    // A code given for this set-up no longer counts, also not next to another one. Supabase takes it out of renewed tokens, but a token
+    // that is already out keeps it. So every session ends: the others first, since nothing is removed if that fails, and then this one.
+    const sessionCookies = NextResponse.next().cookies
+    const supabase = createSupabaseFromRequest(request, sessionCookies)
+    const notSignedOut = () => errorResponse('We couldn’t sign you out everywhere. Please try again.', 502, 'MFA_SIGN_OUT_ERROR')
+    if ((await supabase.auth.signOut({ scope: 'others' })).error) return notSignedOut()
     const { error } = await supabase.auth.mfa.unenroll({ factorId })
 
-    if (error) {
+    // Gone already: it was removed by an earlier try that couldn't end this session.
+    if (error && error.code !== 'mfa_factor_not_found') {
       return errorResponse(error.message || 'Failed to unenroll MFA factor.', 400, 'MFA_UNENROLL_ERROR')
     }
+    const { error: signOutError } = await supabase.auth.signOut({ scope: 'global' })
 
     writeAuditLog({
       developerId: auth.id,
@@ -249,7 +256,10 @@ export async function DELETE(request: NextRequest) {
       userAgent: request.headers.get('user-agent') ?? undefined,
     }).catch(() => {/* fire-and-forget */})
 
-    return successResponse({ unenrolled: true, factorId })
+    if (signOutError) return notSignedOut()
+    const response = successResponse({ unenrolled: true, factorId })
+    sessionCookies.getAll().forEach((cookie) => response.cookies.set(cookie))
+    return response
   } catch (error) {
     return internalErrorResponse(error)
   }

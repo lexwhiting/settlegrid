@@ -821,12 +821,7 @@ export default function SettingsPage() {
         toast(data.error || 'Failed to disable MFA', 'error')
         return
       }
-      setMfaEnrolled(false)
-      // Factor removed → the deletion step-up reverts to the password/accept path;
-      // keep the delete-flow affordance in sync without a refetch.
-      setMfaHasVerifiedFactor(false)
-      setMfaFactorId('')
-      toast('Two-factor authentication disabled', 'success')
+      window.location.assign('/login') // every session has ended, this one too
     } catch {
       toast('Network error', 'error')
     } finally {
@@ -1713,6 +1708,7 @@ export default function SettingsPage() {
                       <Button onClick={handleDisableMfa} disabled={mfaDisabling} variant="destructive" size="sm">
                         {mfaDisabling ? 'Disabling...' : 'Disable 2FA'}
                       </Button>
+                      <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">This signs you out on every device. You can sign in again right away.</p>
                     </div>
                   )}
                 </div>
