@@ -113,6 +113,7 @@ vi.mock('stripe', () => {
       checkout: { sessions: mockStripeCheckoutSessions },
       customers: mockStripeCustomers,
       webhooks: mockStripeWebhooks,
+      events: { list: async function* () {} }, // the test's own event is the only one
     })),
   }
 })

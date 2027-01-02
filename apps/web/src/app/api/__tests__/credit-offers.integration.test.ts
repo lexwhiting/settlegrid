@@ -22,7 +22,7 @@ const H = vi.hoisted(() => ({
   signedIn: { id: '', email: '', verifiedEmail: '', emailAutoConfirmSuspected: false },
   openCheckout: vi.fn(async (_checkout: Record<string, unknown>) => ({ id: 'cs_1', url: 'https://checkout.example' })),
   /** The events that Stripe has, those it was asked about, and whether it is down. */
-  events: new Map<string, { id: string; type: string; data: { object: { id: string } } }>(),
+  events: new Map<string, { id: string; type: string; created?: number; data: { object: { id: string } } }>(),
   askedAbout: [] as string[],
   isStripeDown: false,
   /** What happens before Stripe answers a question about an event. */
@@ -63,6 +63,8 @@ vi.mock('stripe', async (original) => {
         Object.assign(this.events, { retrieve: (id: string) => {
           H.askedAbout.push(id)
           return answer(async () => (await H.beforeEvents(), H.events.get(id)) ?? Promise.reject(Object.assign(new Error(), { code: 'resource_missing' })))
+        }, list: async function* ({ type, created }: { type: string; created: { gte: number; lte: number } }) {
+          for (const event of await answer(() => [...H.events.values()])) if (event.type === type && (event.created ?? created.gte) >= created.gte && (event.created ?? 0) <= created.lte) yield event
         } })
       }
     },
@@ -208,7 +210,7 @@ describe('credit packs', () => {
   /** What Stripe sends about a checkout, with a real signature. */
   const send = (event: string, type: string, checkout: { id: string; payment_status?: string; [field: string]: unknown }) => {
     if (checkout.payment_status === 'paid') H.paid.add(checkout.id)
-    const sent = { id: event, type, data: { object: { object: 'checkout.session', mode: 'payment', created: 1_760_000_000, ...checkout } } }
+    const sent = { id: event, type, created: ((checkout.created as number) ?? 1_760_000_000) + 86_400, data: { object: { object: 'checkout.session', mode: 'payment', created: 1_760_000_000, ...checkout } } }
     H.events.set(event, sent)
     const body = JSON.stringify(sent)
     const signature = Stripe.webhooks.generateTestHeaderString({ payload: body, secret: WEBHOOK_SECRET })
@@ -474,8 +476,8 @@ describe('credit packs', () => {
   })
 
   it.each(kinds.flatMap(([kind, buy, total]) => [
-    ['the payment is reported first', [[PAID_LATER, 'paid', 500, 1000], [COMPLETED, 'paid', 200, 3000], [PAID_LATER, 'paid', 200, 3000]]],
-    ['the payment is reported first, and the other event still says unpaid', [[PAID_LATER, 'paid', 500, 1000], [COMPLETED, 'unpaid', 200, 3000], [PAID_LATER, 'paid', 200, 3000]]],
+    ['the payment is reported first', [[PAID_LATER, 'paid', 200, 3000], [COMPLETED, 'paid', 200, 3000], [PAID_LATER, 'paid', 200, 3000]]],
+    ['the payment is reported first, and the other event still says unpaid', [[PAID_LATER, 'paid', 200, 3000], [COMPLETED, 'unpaid', 200, 3000], [PAID_LATER, 'paid', 200, 3000]]],
     ['the payment is reported last', [[COMPLETED, 'unpaid', 200, 1000], [PAID_LATER, 'paid', 200, 3000], [COMPLETED, 'unpaid', 200, 3000]]],
   ].map(([order, events]) => [kind, order, buy, total, events as [string, string, number, number][]] as const)))('%s: an earlier version that comes back at any point adds no second credit: %s', async (kind, _order, buy, total, events) => {
     const metadata = await buy()
@@ -484,17 +486,44 @@ describe('credit packs', () => {
       if (kind !== 'a pack') await buy()
       const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', metadata }
       const sendOne = async ([type, payment_status]: typeof events[number]) => (await send(type === COMPLETED ? 'evt_done' : 'evt_paid', type, { ...checkout, payment_status })).status
+      H.events.set('evt_done', { id: 'evt_done', type: COMPLETED, data: { object: checkout } })
       for (const event of events.slice(0, point)) expect([await sendOne(event), await total()]).toEqual([event[2], event[3]])
       // The earlier version gets the `completed` event, maybe again, and adds credit if it is not recorded. The next release follows.
-      const isSeen = events.slice(0, point).some(([type]) => type === COMPLETED)
       const before = await total()
-      H.events.set('evt_done', { id: 'evt_done', type: COMPLETED, data: { object: checkout } })
       await earlierVersion(kind, 'evt_done')
-      expect(await total()).toBe(isSeen ? before : 3000)
+      expect(await total()).toBe(point === 0 ? 3000 : before)
       await pg.exec("UPDATE processed_webhook_events SET processed_at = processed_at - interval '20 minutes' WHERE event_id <> 'checkout-credit:handover'")
       for (const event of events) expect(await sendOne(event)).toBe(200)
       expect([point, await total()]).toEqual([point, 3000])
     }
+  })
+
+  it.each(kinds.flatMap(([kind, buy, total]) => [[COMPLETED, 'the database failed'], [COMPLETED, 'the version was new'], [COMPLETED, undefined], [PAID_LATER, 'the database failed'], [PAID_LATER, 'the version was new'], [PAID_LATER, undefined]].map(([type, why]) => [kind, why ? `was not handled since ${why}` : 'has not come yet', type!, why, buy, total] as const)))('%s: a completed event that %s adds no second credit at an earlier version, once another event (%s) has added it', async (kind, _how, type, why, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    const [failing, handover] = [`CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$;
+      CREATE TRIGGER refuse BEFORE UPDATE ON consumers FOR EACH ROW EXECUTE FUNCTION refuse(); CREATE TRIGGER refuse BEFORE INSERT ON consumer_tool_balances FOR EACH ROW EXECUTE FUNCTION refuse()`, (ago: string) => pg.exec(`UPDATE processed_webhook_events SET processed_at = now() - interval '${ago}' WHERE event_id = 'checkout-credit:handover'`)]
+    if (why === 'the database failed') {
+      await pg.exec(failing)
+      const answer = (await send('evt_a', COMPLETED, checkout)).status
+      await pg.exec('DROP FUNCTION refuse CASCADE')
+      expect(answer).toBe(500)
+    } else if (why) {
+      await handover('1 minute')
+      expect((await send('evt_a', COMPLETED, checkout)).status).toBe(503)
+      await handover('6 minutes')
+    } else H.events.set('evt_a', { id: 'evt_a', type: COMPLETED, created: 1_760_000_001, data: { object: checkout } })
+    expect([await rows('evt_a'), await total()]).toEqual([0, 1000])
+    for (const again of ['evt_b', 'evt_b', 'evt_c']) expect([(await send(again, type, checkout)).status, await total()]).toEqual([200, 3000])
+    await earlierVersion(kind, 'evt_a')
+    expect(await total()).toBe(3000)
+  })
+
+  it.each(kinds)('%s: a payment waits while Stripe shows no completed event of the checkout, and its answer decides', async (_kind, buy, total) => {
+    const checkout = { id: 'cs_1', amount_total: 2000, payment_intent: 'pi_1', payment_status: 'paid', metadata: await buy() }
+    H.events.set('evt_other', { id: 'evt_other', type: COMPLETED, data: { object: { id: 'cs_other' } } })
+    expect([(await send('evt_paid', PAID_LATER, checkout)).status, await total(), await rows('evt_%')]).toEqual([500, 1000, 0])
+    await send('evt_done', COMPLETED, checkout)
+    expect([(await send('evt_paid', PAID_LATER, checkout)).status, await total(), await rows('evt_other')]).toEqual([200, 3000, 0])
   })
 
   it.each(kinds)('%s: credit that is added at the payment records the completed event again, if a failed attempt had taken that back', async (kind, buy, total) => {

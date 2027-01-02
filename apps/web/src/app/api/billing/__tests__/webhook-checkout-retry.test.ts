@@ -236,6 +236,7 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
     mockGetStripeWebhookSecret.mockReturnValue('whsec_test_secret')
     mockGetStripeClient.mockReturnValue({
       webhooks: { constructEvent: mockConstructEvent },
+      events: { list: async function* () {} }, // the test's own event is the only one
     })
   })
 
