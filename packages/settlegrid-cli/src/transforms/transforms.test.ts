@@ -534,6 +534,15 @@ app.listen(3000)
   it.each(['', 'module.exports = {}', 'module.exports = { added }', 'const app = express(); module.exports = app', 'module.exports = new Server()', 'exports.added = added; if (require.main === module) main()', "if (typeof module !== 'undefined') module.exports = {}", 'other.exports = added', 'const f = (module) => { module.exports = added }'])('add-mcp: leaves a handler that the file exports alone: %s', (source) => {
     expect(mcp(`import express from 'express'; const added = new McpServer(info).registerTool('x', {}, run); ${source}; exports.handler = module.exports.handler = run; Object.assign(module.exports, { handler: run })`).reports).toEqual([])
   })
+  const RENAMED = 'these give a tool another name, but its calls stay billed under the name it was registered with: update() (line 4)'
+  it.each(["added.update({ name: 'new' })", "added.update({ title: 'X', 'name': NEW })", 'added.update({ name })', '(added as any)!.update({ name: on ? a : b })', "const alias = added; alias.update({ name: 'new' })", "const rename = (tool) => tool.update({ name: 'new' })", "all.added.update({ name: 'new' })"])('add-mcp: lists a new name for a tool that is billed under its first one: %s', (change) => {
+    expect(mcp(`const added = new McpServer(info).registerTool('old', {}, run);\n${change}; added.update({ title: 'X' }); ({}).update({ name: 'x' })`)).toEqual({ billed: ["billed(run, { method: 'old'"], reports: [RENAMED] })
+  })
+  it('add-mcp: lists a new name and a new handler in one change, each for what it does', () => {
+    const { reports } = mcp("const added = new McpServer(info).registerTool('old', {}, run);\nadded.update({ name: 'new', callback: log })")
+    expect(reports).toEqual(['these look like tools but are not converted: update() (line 4)', RENAMED])
+  })
+  it('add-mcp: leaves an update with a name alone in a file without tools', () => expect(mcp("server.setRequestHandler(Call, run); db.update({ name: 'new' })").reports).toEqual([]))
   it('add-mcp: leaves other calls alone', () => expect(mcp("server.setRequestHandler(ListToolsRequestSchema, run); hash.update(data); hash.update({ ...data }); view.handler = run; s.update({ callback: 'http://x' }); this.registerTools(server); axios.tool('x'); program.tool('x', 'text'); expect(server.registerTool).toHaveBeenCalled()")).toEqual({ billed: [], reports: [] }))
   it.each([
     ['one from itself', 'let a = {}; ' + 'a = a; '.repeat(2000)], ['two from each other', 'let a = {}, b = a; ' + 'a = b; b = a; '.repeat(1000)],

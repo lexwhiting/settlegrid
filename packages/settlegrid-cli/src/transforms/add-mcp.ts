@@ -68,10 +68,10 @@ export const addMcpTransform: Codemod = (source, ctx) =>
   monetize(source, ctx, (j, root) => {
     const calls = findMethodCalls(root.get().node)
     const hasTools = [...calls.values()].some(({ router, method }) => router === 'mcp' && /^(t|registerT)ool$/.test(method ?? ''))
-    const notConverted: string[] = []
+    const [notConverted, renamed]: string[][] = [[], []]
     let [changed, hasCallHandler] = [false, false]
     const skippedLines = source.startsWith('#!') ? 1 : 0 // `monetize` parses the file without its `#!` line
-    const report = (node: { loc?: { start: { line: number } } | null }, what: string) => notConverted.push(`${what} (line ${(node.loc?.start.line ?? 0) + skippedLines})`)
+    const report = (node: { loc?: { start: { line: number } } | null }, what: string, list = notConverted) => list.push(`${what} (line ${(node.loc?.start.line ?? 0) + skippedLines})`)
     root.find(j.CallExpression).forEach((p) => {
       const { method = '', router, isTool: [isTool, isFirstTool] = [], functions = [], firstArgument } = calls.get(p.node) ?? {}
       const args = p.node.arguments
@@ -93,7 +93,9 @@ export const addMcpTransform: Codemod = (source, ctx) =>
         looksLikeTool = isFirstTool ?? (hasTools && /\b(callback|handler)\b/.test(j(p).toSource())) // `Object.assign(registered, { handler: run })`
       } else if (method === 'update') {
         const changes = first?.type === 'ObjectExpression' ? (first.properties as Property[]) : [{}] // A registered tool gets a new handler, or changes that the file doesn't spell out.
-        looksLikeTool = changes.some(({ key, computed, value }) => (key && !computed ? (key.name ?? key.value) === 'callback' && !/Literal$/.test(value?.type ?? '') : isTool === true))
+        const gives = (name: string) => ({ key, computed }: Property) => !!key && !computed && (key.name ?? key.value) === name
+        looksLikeTool = changes.some((change) => (change.key && !change.computed ? gives('callback')(change) && !/Literal$/.test(change.value?.type ?? '') : isTool === true))
+        if (changes.some(gives('name')) && (isTool ?? hasTools)) report(p.node, 'update()', renamed) // The new name would have to reach `billed()` too.
       }
       const canBill = name && isHandler && !args.some((argument) => argument.type === 'SpreadElement')
       const billedAs = canBill && (name === 'call-tool' ? name : toolName(j, p))
@@ -108,6 +110,7 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     })
     for (const node of findNewHandlers(root.get().node, hasTools)) report(node, 'a new handler') // It is named `callback` before version 1.24 of the MCP SDK.
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
+    if (renamed.length > 0) ctx.onSkip?.(`these give a tool another name, but its calls stay billed under the name it was registered with: ${renamed.join(', ')}`)
     const comment = 'Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.'
     return changed ? [{ name: 'billed', comment, params: ['...args'], setup: helperSetup(ctx.toolSlug), body: HELPER_BODY }] : []
   })
