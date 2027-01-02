@@ -358,7 +358,7 @@ describe('converted LangChain tools', () => {
   it.each([
     ['_call', 'StructuredTool', 'schema = z.object({ text: z.string() })'],
     ['invoke', 'Tool', ''],
-  ])('%s: charges the key in configurable.settlegridKey, refuses the rest', async (method, base, schema) => {
+  ])('%s: charges the key in configurable.settlegridKey, and nothing if the tool fails or the key is refused', async (method, base, schema) => {
     const output = await convertAndRun({
       type: 'langchain-tool',
       file: 'tool.ts',
@@ -368,7 +368,10 @@ export class EchoTool extends ${base} {
   name = 'echo'
   description = 'd'
   ${schema}
-  async ${method}(input) { return 'echo ' + input.text }
+  async ${method}(input) {
+    if (input.text === 'fail') throw new Error('failed')
+    return 'echo ' + input.text
+  }
 }
 `,
     }, `
@@ -377,7 +380,9 @@ const tool = new EchoTool()
 for (const settlegridKey of ['good', undefined, 'wrong', 'no-credit']) {
   console.log(await tool.invoke({ text: 'hi' }, { configurable: { settlegridKey } }).catch(() => 'refused'))
 }
+console.log(await tool.invoke({ text: 'fail' }, { configurable: { settlegridKey: 'good' } }).catch((err) => err.message))
+console.log(await tool.withConfig({ configurable: { settlegridKey: 'good-2' } }).invoke({ text: 'again' }))
 `)
-    expect(output).toEqual(['metered echo 1', 'echo hi', 'refused', 'refused', 'refused'])
+    expect(output).toEqual(['metered echo 1', 'echo hi', 'refused', 'refused', 'refused', 'failed', 'metered echo 1 to buyer-good-2 good-2', 'echo again'])
   }, 30_000)
 })
