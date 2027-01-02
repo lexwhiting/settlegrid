@@ -63,7 +63,6 @@ const {
 })
 
 vi.mock('@/lib/db', () => ({ db: mockDb }))
-vi.mock('@/lib/credit-handover', () => ({ isHandoverDone: async () => true }))
 vi.mock('@/lib/db/schema', () => ({
   developers: {
     id: 'id',

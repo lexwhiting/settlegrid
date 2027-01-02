@@ -7,17 +7,12 @@
  * committed → the retry hits the dedup gate → 200 duplicate → the credit is
  * skipped FOREVER (consumer paid, balance never incremented).
  *
- * The fix (mirroring transfer.*): wrap each checkout write-path in a
- * db.transaction and, on failure, DELETE the processedWebhookEvents marker +
- * re-throw so Stripe's 500-triggered retry re-runs and actually credits.
+ * The fix: the marker is written in the transaction that adds the credit. If that
+ * fails, no marker is left, and Stripe's 500-triggered retry re-runs and credits.
  *
- * DC-24 teeth (per the plan audit, §5.5 FOLD 4): in this isolated-mock
- * harness `insert.returning` and `delete` are independent vi.fn()s with NO
- * shared state and `transaction` is a pass-through (no real rollback). So the
- * real teeth are the delete-call assertions — failure ⇒ delete + 500;
- * success ⇒ NO delete + the credit write ran exactly once. We do NOT rely on
- * two-drive causality and do NOT claim this proves transactional rollback
- * (that is a §S integration item).
+ * In this isolated-mock harness `transaction` is a pass-through (no real rollback),
+ * so these tests only show where the marker is written. What the database keeps is
+ * tested on a real server in `api/__tests__/credit-offers.integration.test.ts`.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
@@ -42,12 +37,6 @@ const {
     set: vi.fn().mockReturnThis(),
     delete: vi.fn().mockReturnThis(),
     for: vi.fn().mockReturnThis(),
-    // Real Drizzle `db.delete(...).where(...)` returns an awaitable QueryPromise
-    // exposing `.catch`; the marker-delete in the route's failure catch calls
-    // `.catch(...)`. Model it as a resolved thenable so `.catch` DOESN'T throw a
-    // TypeError — otherwise the failure-path 500 would come from that TypeError,
-    // not from the intended `throw handlerErr`, making the 500 assertion vacuous
-    // (a dropped rethrow would still 500 under the mock but return 200 in prod).
     catch: vi.fn().mockResolvedValue(undefined),
   }
   mockDb.transaction = vi.fn().mockImplementation(async (fn: (tx: typeof mockDb) => Promise<unknown>) =>
@@ -67,7 +56,6 @@ const {
 })
 
 vi.mock('@/lib/db', () => ({ db: mockDb }))
-vi.mock('@/lib/credit-handover', () => ({ isHandoverDone: async () => true }))
 vi.mock('@/lib/db/schema', () => ({
   developers: {
     id: 'id',
@@ -122,7 +110,6 @@ vi.mock('@/lib/logger', () => ({
 vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
-  gte: vi.fn(), isNull: vi.fn(), ne: vi.fn(), or: vi.fn(),
   sql: Object.assign(
     vi.fn().mockImplementation((strings: TemplateStringsArray, ...values: unknown[]) => ({
       sql: strings,
@@ -236,12 +223,11 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
     mockGetStripeWebhookSecret.mockReturnValue('whsec_test_secret')
     mockGetStripeClient.mockReturnValue({
       webhooks: { constructEvent: mockConstructEvent },
-      events: { list: async function* () {} }, // the test's own event is the only one
     })
   })
 
   describe('credit-purchase path (consumerToolBalances)', () => {
-    it('credit write throws → dedup marker DELETED + 500 (Stripe retry re-credits)', async () => {
+    it('credit transaction throws → no dedup marker outside it + 500 (Stripe retry re-credits)', async () => {
       mockEvent(creditPurchaseEvent('evt_cpur_fail'))
       mockDb.returning.mockResolvedValueOnce([{ eventId: 'evt_cpur_fail' }]) // not duplicate
       // The credit tx rejects (transient DB failure during the credit).
@@ -249,24 +235,17 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
 
       const res = await webhookPOST(makeRequest('{}'))
 
-      // Outer route catches the re-thrown error → retryable 500. With the mock's
-      // delete-chain `.catch` resolving, this 500 can ONLY come from `throw
-      // handlerErr` — so it has teeth for the rethrow (dropping the rethrow →
-      // falls through → 200 → RED), not just for the delete's presence.
       expect(res.status).toBe(500)
-      // THE TEETH: the dedup marker was deleted so Stripe's retry replays...
-      expect(mockDb.delete).toHaveBeenCalled()
-      // ...targeting THIS event's marker (a wrong key e.g. session.id would
-      // leave the marker → permanent skip). On the failure path the delete's
-      // is the only .where() (the tx callback never ran).
-      expect(mockDb.where).toHaveBeenCalledWith({ field: 'event_id', value: 'evt_cpur_fail' })
+      // The transaction never ran, so a marker could only come from outside it: there is none to skip the retry...
+      expect(mockDb.insert).not.toHaveBeenCalled()
+      // ...and none to take back.
+      expect(mockDb.delete).not.toHaveBeenCalled()
     })
 
     it('success → NO dedup delete + the balance credit ran exactly once', async () => {
       mockEvent(creditPurchaseEvent('evt_cpur_ok'))
       mockDb.returning.mockResolvedValueOnce([{ eventId: 'evt_cpur_ok' }]) // not duplicate
       // existingBalance SELECT (inside the tx) → a row exists → increment path.
-      mockDb.limit.mockResolvedValueOnce([]) // no earlier event
       mockDb.limit.mockResolvedValueOnce([{ id: 'ctb-1' }])
 
       const res = await webhookPOST(makeRequest('{}'))
@@ -296,7 +275,7 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
   })
 
   describe('credit-pack path (consumers.globalBalanceCents)', () => {
-    it('credit write throws → dedup marker DELETED + 500 (Stripe retry re-credits)', async () => {
+    it('credit transaction throws → no dedup marker outside it + 500 (Stripe retry re-credits)', async () => {
       mockEvent(creditPackEvent('evt_cpack_fail'))
       mockDb.returning.mockResolvedValueOnce([{ eventId: 'evt_cpack_fail' }]) // not duplicate
       mockDb.transaction.mockRejectedValueOnce(new Error('DB blip'))
@@ -304,8 +283,8 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
       const res = await webhookPOST(makeRequest('{}'))
 
       expect(res.status).toBe(500)
-      expect(mockDb.delete).toHaveBeenCalled()
-      expect(mockDb.where).toHaveBeenCalledWith({ field: 'event_id', value: 'evt_cpack_fail' })
+      expect(mockDb.insert).not.toHaveBeenCalled()
+      expect(mockDb.delete).not.toHaveBeenCalled()
     })
 
     it('success → NO dedup delete + the global-balance credit ran exactly once', async () => {
@@ -329,8 +308,8 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
         data: {
           object: {
             id: 'cs_bad',
-            payment_status: 'paid',
             mode: 'payment',
+            payment_status: 'paid',
             amount_total: 9000,
             metadata: {
               type: 'credit_pack',
@@ -359,8 +338,8 @@ describe('Stripe webhook — checkout.session.completed retry-safety (G3-5)', ()
         data: {
           object: {
             id: 'cs_nometa',
-            payment_status: 'paid',
             mode: 'payment',
+            payment_status: 'paid',
             metadata: {}, // no purchaseId/consumerId/toolId/amountCents
           },
         },

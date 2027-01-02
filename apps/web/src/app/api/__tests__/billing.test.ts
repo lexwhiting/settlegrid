@@ -57,7 +57,6 @@ vi.mock('@/lib/db', () => ({
   schema: {},
 }))
 
-vi.mock('@/lib/credit-handover', () => ({ isHandoverDone: async () => true }))
 vi.mock('@/lib/db/schema', () => ({
   developers: {
     id: 'id',
@@ -113,7 +112,6 @@ vi.mock('stripe', () => {
       checkout: { sessions: mockStripeCheckoutSessions },
       customers: mockStripeCustomers,
       webhooks: mockStripeWebhooks,
-      events: { list: async function* () {} }, // the test's own event is the only one
     })),
   }
 })
@@ -136,7 +134,6 @@ vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
   desc: vi.fn().mockImplementation((col: unknown) => ({ desc: col })),
-  gte: vi.fn(), isNull: vi.fn(), ne: vi.fn(), or: vi.fn(),
   sql: Object.assign(
     vi.fn().mockImplementation((strings: TemplateStringsArray, ...values: unknown[]) => ({
       sql: strings,
@@ -301,7 +298,6 @@ describe('Webhook (POST /api/billing/webhook)', () => {
       },
     })
 
-    mockDb.limit.mockResolvedValueOnce([]) // no earlier event
     mockDb.limit.mockResolvedValueOnce([{ id: 'bal-1' }])
 
     const request = new NextRequest('http://localhost:3005/api/billing/webhook', {
@@ -392,7 +388,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
       data: {
         object: {
           id: 'cs_dup',
-          mode: 'subscription',
+          payment_status: 'paid',
           payment_intent: 'pi_dup',
           metadata: {
             purchaseId: 'purchase-dup',
@@ -428,7 +424,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
     mockStripeWebhooks.constructEvent.mockReturnValueOnce({
       id: 'evt_ledger_down',
       type: 'checkout.session.completed',
-      data: { object: { id: 'cs_ld', metadata: {} } },
+      data: { object: { id: 'cs_ld', mode: 'subscription', metadata: {} } },
     })
     mockDb.returning.mockRejectedValueOnce(new Error('ECONNREFUSED: postgres down'))
 
