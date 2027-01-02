@@ -353,3 +353,31 @@ app.tool(definition.name, run); app.registerTool(current, config(), run)`
     expect((await bill(source, calls)).filter((line) => line !== 'refused')).toEqual(['read-1,first', 'metered read-1 1', 'ran', 'metered first 1', 'ran'])
   }, 30_000)
 })
+
+describe('converted LangChain tools', () => {
+  it.each([
+    ['_call', 'StructuredTool', 'schema = z.object({ text: z.string() })'],
+    ['invoke', 'Tool', ''],
+  ])('%s: charges the key in configurable.settlegridKey, refuses the rest', async (method, base, schema) => {
+    const output = await convertAndRun({
+      type: 'langchain-tool',
+      file: 'tool.ts',
+      source: `import { ${base} } from '@langchain/core/tools'
+import { z } from 'zod'
+export class EchoTool extends ${base} {
+  name = 'echo'
+  description = 'd'
+  ${schema}
+  async ${method}(input) { return 'echo ' + input.text }
+}
+`,
+    }, `
+import { EchoTool } from './tool.js'
+const tool = new EchoTool()
+for (const settlegridKey of ['good', undefined, 'wrong', 'no-credit']) {
+  console.log(await tool.invoke({ text: 'hi' }, { configurable: { settlegridKey } }).catch(() => 'refused'))
+}
+`)
+    expect(output).toEqual(['metered echo 1', 'echo hi', 'refused', 'refused', 'refused'])
+  }, 30_000)
+})

@@ -30,10 +30,10 @@ function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean
 }
 
 /**
- * Parse `source`, let `billHandlers` change its handlers, and add the helpers that it returns. A file that is
- * already monetized, can't be parsed or has no handler to bill is returned as it is.
+ * Parse `source`, let `billHandlers` change its handlers, and add the helpers that it returns, if any. A file that is
+ * already monetized, can't be parsed or has no handler to bill (`undefined`) is returned as it is.
  */
-export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[]): string {
+export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[] | undefined): string {
   if (isAlreadyWrapped(source)) return source
   const shebang = /^#!.*\r?\n/.exec(source)?.[0] ?? '' // The printer would join a `#!` line and the line after it.
   const code = source.slice(shebang.length)
@@ -46,7 +46,7 @@ export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: 
     return source
   }
   const helpers = billHandlers(j, root)
-  if (helpers.length === 0) return source
+  if (!helpers) return source
   addBilling(j, root, code, ctx, helpers)
   return shebang + root.toSource({ quote: 'single' })
 }

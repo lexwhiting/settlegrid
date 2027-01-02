@@ -112,5 +112,5 @@ export const addMcpTransform: Codemod = (source, ctx) =>
     if (notConverted.length > 0) ctx.onSkip?.(`these look like tools but are not converted: ${notConverted.join(', ')}`)
     if (renamed.length > 0) ctx.onSkip?.(`these give a tool another name, but its calls stay billed under the name it was registered with: ${renamed.join(', ')}`)
     const comment = 'Checks the API key the client sent (settlegrid-api-key in _meta, or x-api-key over HTTP), runs the tool, then charges the key.'
-    return changed ? [{ name: 'billed', comment, params: ['...args'], setup: helperSetup(ctx.toolSlug), body: HELPER_BODY }] : []
+    return changed ? [{ name: 'billed', comment, params: ['...args'], setup: helperSetup(ctx.toolSlug), body: HELPER_BODY }] : undefined
   })

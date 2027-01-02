@@ -552,6 +552,62 @@ app.listen(3000)
     const run = () => [addMcpTransform, addRestTransform].map((change) => change(source, { filename: 'a.ts', toolSlug: 'x' }) === source)
     expect(runInNewContext('run()', { run }, { timeout: 20_000 })).toEqual([true, true]) // this timeout also stops a loop
   })
+
+  const LANGCHAIN = "import { StructuredTool, Tool as Base, DynamicStructuredTool, tool } from '@langchain/core/tools'; import * as T from '@langchain/core/tools'; "
+  const langchain = (source: string) => {
+    const reports: string[] = []
+    const after = addLangchainTransform(LANGCHAIN + source, { filename: 'a.ts', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })
+    return { billed: after.match(/sg\.wrap\(/g)?.length ?? 0, reports }
+  }
+
+  it.each([
+    'class A extends Base { async _call(x) { return x } }',
+    'export default class extends T.StructuredTool { async invoke(x) { return x } }',
+    'const A = class extends StructuredTool { async _call(x) { return x } async invoke(x) { return super.invoke(x) } }',
+    'abstract class A extends StructuredTool { abstract _call(x: any): Promise<any> }\nclass B extends A { async _call(x) { return x } }',
+  ])('add-langchain: bills the tool in %j once', (source) => {
+    expect(langchain(source)).toEqual({ billed: 1, reports: [] })
+  })
+
+  it.each([
+    ['tool(run, { name })', 'tool() (line 1)'],
+    ['new DynamicStructuredTool({ func })', 'DynamicStructuredTool() (line 1)'],
+    ['class A extends DynamicStructuredTool { constructor() { super({ func }) } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x) { return x ? this._call(x.slice(1)) : x } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x) { return x } async invoke(x, c) { return this._call(x) } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x) { return x } }\nclass B extends A { both(x) { return this._call(x) } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x, r, c) { return x ? this.call(x.slice(1), c) : x } }', 'class A (line 1)'],
+    ['abstract class A extends Base { retry(x) { return this._call(x) } }\nclass B extends A { async _call(x) { return this.retry(x) } }', 'class B (line 2)'],
+    ["import { Calculator } from '@langchain/community/tools/calculator'\nclass A extends Calculator { async _call(x) { return x } }", 'class A (line 2)'],
+    ['const x = 1\nexport class A extends Base { _call = async (x) => x }', 'class A (line 2)'],
+    ['class A extends Base { _call = async (x) => x }', 'class A (line 1)'],
+    ['class A extends Base { async *_call(x) { yield x } }', 'class A (line 1)'],
+    ["import { Mine } from './mine.js'\nclass A extends Mine { async _call(x) { return x } }", 'class A (line 2)'],
+    ['class A extends Base { async _call(x) { return x } }\nclass B extends A { async _call(x) { return super._call(x) } }', 'class A (line 1), class B (line 2)'],
+    ['class A extends Base { async _call(x) { return x } }\nclass B extends A { async _call(x) { return 1 } }\nclass C extends A { async _call(x) { return 2 } }', 'class A (line 1), class B (line 2), class C (line 3)'],
+  ])('add-langchain: lists what it does not convert in %j', (source, list) => {
+    expect(langchain(source)).toEqual({ billed: 0, reports: [`these look like tools but are not converted: ${list}`] })
+  })
+
+  it("add-langchain: leaves a class alone whose parent only has the name of LangChain's", () => {
+    const source = "import { Tool } from './garage.js'\nclass Hammer extends Tool { invoke(n) { return n * 2 } }\n"
+    expect(addLangchainTransform(source, { filename: 'a.js', toolSlug: 'x' })).toBe(source)
+  })
+
+  it.each(['new A()._call = run', "A.prototype['_call'] = run"])('add-langchain: lists a new method for a tool that is billed: %s', (change) => {
+    expect(langchain(`class A extends Base { async _call(x) { return x } }\n${change}; other.call = run`)).toEqual({ billed: 1, reports: ['these look like tools but are not converted: a new _call (line 2)'] })
+  })
+
+  it("add-langchain: leaves LangChain's other classes alone", () => {
+    expect(langchain("import { LLM } from '@langchain/core/language_models/llms'\nclass A extends LLM { async _call(x) { return x } }; new A()._call = run")).toEqual({ billed: 0, reports: [] })
+  })
+
+  it("add-langchain: checks the `return` statements against the method's type", () => {
+    const after = addLangchainTransform(`${LANGCHAIN}class A extends Base { async _call(x: string): Promise<[string, unknown]> { return [x, 1] } }`, { filename: 'a.ts', toolSlug: 'x' })
+    expect(after).toContain('sg.wrap(async (): Promise<[string, unknown]> => {')
+    const alias = addLangchainTransform(`${LANGCHAIN}class A extends Base { _call(x: string): Out { return x } }`, { filename: 'a.ts', toolSlug: 'x' })
+    expect(alias).toContain('sg.wrap(async (): Promise<Awaited<Out>> => {')
+  })
   it('add-rest: reports the right line in a file that starts with `#!`', () => {
     const [reports, before]: [string[], string] = [[], "#!/usr/bin/env node\nexport default (app) => app.get('/things', handler)\n"]
     expect(addRestTransform(before, { filename: 'app.js', toolSlug: 'x', onSkip: (reason) => reports.push(reason) })).toBe(before)

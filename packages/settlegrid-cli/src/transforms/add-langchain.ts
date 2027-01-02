@@ -1,119 +1,139 @@
-import jscodeshift from 'jscodeshift'
-import {
-  bodyContainsSgWrap,
-  buildSettlegridInitStatement,
-  ensureSettlegridImport,
-  hasSettlegridInit,
-} from './shared.js'
+import type { JSCodeshift } from 'jscodeshift'
+import { monetize } from './billing.js'
+import { exportOf, traverse, type Export, type Path } from './routers.js'
 import type { Codemod } from './runner.js'
 
-const LANGCHAIN_TOOL_SUPERCLASSES = new Set([
-  'StructuredTool',
-  'DynamicStructuredTool',
-  'Tool',
-])
+/** The tool classes that a tool can extend. */
+const TOOL_CLASSES = new Set(['StructuredTool', 'DynamicStructuredTool', 'DynamicTool', 'Tool'])
 
-const WRAPPED_METHOD_NAMES = new Set(['_call', 'invoke'])
+/** Where LangChain passes the call's config: `_call(input, runManager, config)`, `invoke(input, config)`. */
+const CONFIG_ARGUMENT: Record<string, number> = { _call: 2, invoke: 1 }
+
+/** Whether LangChain exports it. */
+function isLangchain(found: Export | undefined): found is Export {
+  return found !== undefined && /^(@langchain\/|langchain(\/|$))/.test(found.source)
+}
+
+/** The class in this file that `path`, an identifier, stands for. */
+function localClass(path: Path): Path | undefined {
+  const declared = path.isIdentifier() ? (path.scope.getBinding(path.node.name)?.path as Path | undefined) : undefined
+  const value = declared?.isVariableDeclarator() ? (declared.get('init') as Path) : declared
+  return value?.isClass() ? (value as Path) : undefined
+}
+
+/** The type `name<argument>`. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const generic = (j: JSCodeshift, name: string, argument: any) => j.tsTypeReference(j.identifier(name), j.tsTypeParameterInstantiation([argument]))
+
+/** The classes in this file that the class `path` extends, nearest first. */
+function ancestors(path: Path): Path[] {
+  const found: Path[] = []
+  for (let at: Path | undefined = path; at?.node.superClass; ) {
+    at = localClass(at.get('superClass') as Path)
+    if (!at || [path, ...found].some(({ node }) => node === at?.node)) break
+    found.push(at)
+  }
+  return found
+}
+
+/** The member that runs the tool. `invoke` ends up in `_call`: billing both would charge a call twice. */
+function runMember(path: Path): Path | undefined {
+  const members = path.get('body.body') as Path[]
+  const named = (name: string) => members.find(({ node }) => !node.static && !node.computed && (node.key?.name ?? node.key?.value) === name && node.type !== 'TSDeclareMethod')
+  return named('_call') ?? named('invoke')
+}
 
 /**
- * Transform a file that defines a class extending StructuredTool /
- * DynamicStructuredTool / Tool by wrapping its `_call` / `invoke` method
- * body in `sg.wrap(async () => { <original body> }, { method: this.name })()`.
+ * Bill the classes that extend one of LangChain's tool classes, also through another class
+ * of the file: the body of `_call` (or, in a class without one, `invoke`) moves into
+ * `sg.wrap(async () => { … }, { method: this.name })`. The caller's API key comes from
+ * `tool.invoke(input, { configurable: { settlegridKey } })`.
  *
- * Adds the settlegrid import + `settlegrid.init({ toolSlug, pricing })`
- * call at file scope, placed immediately before the first target class.
- * Files without a matching class are returned unchanged.
+ * What looks like a tool, but isn't converted, is reported through `ctx.onSkip`.
  */
-export const addLangchainTransform: Codemod = (source, ctx) => {
-  const j = jscodeshift.withParser('tsx')
-  let root
-  try {
-    root = j(source)
-  } catch {
-    return source
-  }
+export const addLangchainTransform: Codemod = (source, ctx) =>
+  monetize(source, ctx, (j, root) => {
+    const classes: Path[] = []
+    const replaced: Path[] = []
+    const notConverted: Array<{ line: number; what: string }> = []
+    // `monetize` parses the file without its `#!` line.
+    const report = ({ node }: Path, what: string) =>
+      notConverted.push({ line: ((node.loc ?? node.superClass?.loc)?.start.line ?? 0) + (source.startsWith('#!') ? 1 : 0), what })
+    traverse(root.get().node, {
+      Class(path: Path) {
+        if (path.node.superClass) classes.push(path)
+      },
+      AssignmentExpression(path: Path) {
+        const { property } = path.node.left
+        if (property && (property.name ?? property.value) === '_call') replaced.push(path)
+      },
+      'CallExpression|NewExpression'(path: Path) {
+        const found = exportOf(path.get('callee') as Path)
+        if (!isLangchain(found)) return
+        const makesTool = path.isNewExpression() ? TOOL_CLASSES.has(found.name) : /^(tool|create\w*Tool)$/.test(found.name)
+        if (makesTool) report(path, `${found.name}()`)
+      },
+    } as never)
 
-  const toolClassPaths = root.find(j.ClassDeclaration).filter((p) => {
-    const sup = p.node.superClass
-    return (
-      !!sup &&
-      sup.type === 'Identifier' &&
-      LANGCHAIN_TOOL_SUPERCLASSES.has(sup.name)
-    )
-  })
-
-  if (toolClassPaths.length === 0) return source
-
-  let modified = false
-
-  if (ensureSettlegridImport(j, root)) modified = true
-
-  if (!hasSettlegridInit(j, root)) {
-    // `.at(0)` returns a sub-collection with just the first class path;
-    // `.insertBefore` targets that path's parent array (Program.body)
-    // which is where the `const sg = settlegrid.init(...)` belongs.
-    const initStmt = buildSettlegridInitStatement(j, ctx.toolSlug)
-    toolClassPaths.at(0).insertBefore(initStmt)
-    modified = true
-  }
-
-  toolClassPaths.forEach((classPath) => {
-    const body = classPath.node.body
-    if (!body || body.type !== 'ClassBody') return
-
-    for (const member of body.body) {
-      const isMethod =
-        member.type === 'MethodDefinition' || member.type === 'ClassMethod'
-      if (!isMethod) continue
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const m = member as any
-      if (!m.key || m.key.type !== 'Identifier') continue
-      if (!WRAPPED_METHOD_NAMES.has(m.key.name)) continue
-
-      const fn = m.value ?? m
-      if (!fn || !fn.body || fn.body.type !== 'BlockStatement') continue
-
-      // Per-method idempotency: skip if the body already contains an
-      // `sg.wrap(…)` CALL (AST-level so comments / strings mentioning
-      // "sg.wrap(" don't false-positive the skip).
-      if (bodyContainsSgWrap(j, fn.body)) continue
-
-      const originalBody = fn.body
-
-      // Build an async arrow with the original block body. Using the
-      // plain builder (no .from()) + post-mutation of `.async` avoids
-      // type-check hiccups in ast-types' builder validation for
-      // ArrowFunctionExpression in tsx parser mode.
-      const arrow = j.arrowFunctionExpression([], originalBody)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ;(arrow as any).async = true
-
-      const sgWrap = j.callExpression(
-        j.memberExpression(j.identifier('sg'), j.identifier('wrap')),
-        [
-          arrow,
-          j.objectExpression([
-            j.property(
-              'init',
-              j.identifier('method'),
-              j.memberExpression(
-                j.thisExpression(),
-                j.identifier('name'),
-              ),
-            ),
-          ]),
-        ],
-      )
-
-      // `return await sg.wrap(async () => { ... }, { method: this.name })()`
-      const invoked = j.callExpression(sgWrap, [])
-      const wrappedReturn = j.returnStatement(j.awaitExpression(invoked))
-
-      fn.body = j.blockStatement([wrappedReturn])
-      modified = true
+    const tools = classes.map((path) => ({ path, member: runMember(path), above: ancestors(path) }))
+    // A tool whose code runs it again, itself or through a class that overrides it, would be charged twice.
+    const runsAgain = new Set<unknown>()
+    for (const { path, member, above } of tools) {
+      const overridden = above.filter(runMember)
+      if (member && overridden.length > 0) [path, ...overridden].forEach(({ node }) => runsAgain.add(node))
+      const below = tools.filter((other) => other.above.some(({ node }) => node === path.node)).map((other) => other.path)
+      ;(path.get('body') as Path).traverse({
+        MemberExpression({ node: { object, property } }: Path) {
+          const name = property.name ?? property.value
+          const isSelf = object.type === 'ThisExpression' && /^(call|invoke)$/.test(name)
+          if (isSelf || (name === '_call' && object.type !== 'Super')) [path, ...above, ...below].forEach(({ node }) => runsAgain.add(node))
+        },
+      } as never)
     }
-  })
 
-  if (!modified) return source
-  return root.toSource({ quote: 'single' })
-}
+    let changed = false
+    let hasTools = false
+    for (const { path, member, above } of tools) {
+      const top = above.at(-1) ?? path
+      const parent = top.node.superClass && exportOf(top.get('superClass') as Path)
+      const isTool = isLangchain(parent) && TOOL_CLASSES.has(parent.name)
+      // A parent from another file can be a tool class. LangChain's other classes, such as `LLM`, have a `_call` too.
+      const canBeTool = (member?.node.key.name ?? member?.node.key.value) === '_call' && top.node.superClass && (!isLangchain(parent) || /\/tools(\/|$)/.test(parent.source))
+      // `super({ func })` in a constructor. An abstract class has nothing to bill.
+      const isElsewhere = !member && isTool && !path.node.abstract && !above.some(runMember) && !tools.some((other) => other.above.some(({ node }) => node === path.node))
+      if (!(member && (isTool || canBeTool)) && !isElsewhere) continue
+      hasTools = true
+      const fn = member?.node
+      if (!isTool || runsAgain.has(path.node) || fn?.type !== 'ClassMethod' || fn.kind !== 'method' || fn.generator) {
+        report(path, `class ${path.node.id?.name ?? '(no name)'}`)
+        continue
+      }
+
+      const { key, returnType, body } = fn
+      const wrapped = j(
+        `function f() {
+  return sg.wrap(async () => {}, { method: this.name })({}, {
+    // The caller's API key: tool.invoke(input, { configurable: { settlegridKey } })
+    headers: { 'x-api-key': arguments[${CONFIG_ARGUMENT[key.name ?? key.value]}]?.configurable?.settlegridKey },
+  })
+}`,
+      )
+      wrapped.find(j.ArrowFunctionExpression).forEach((p) => {
+        p.node.body = body
+        // TypeScript checks the `return` statements in it against the type.
+        const type = returnType?.typeAnnotation
+        const isPromise = type?.typeName?.name === 'Promise'
+        // An async function needs a literal `Promise<…>`, not a name for one.
+        if (type) p.node.returnType = isPromise ? returnType : j.tsTypeAnnotation(generic(j, 'Promise', generic(j, 'Awaited', type)))
+      })
+      fn.body = wrapped.find(j.FunctionDeclaration).get().node.body
+      changed = true
+    }
+
+    if (hasTools) replaced.forEach((path) => report(path, 'a new _call'))
+    if (notConverted.length > 0) {
+      const list = notConverted.sort((a, b) => a.line - b.line).map(({ line, what }) => `${what} (line ${line})`)
+      ctx.onSkip?.(`these look like tools but are not converted: ${list.join(', ')}`)
+    }
+    return changed ? [] : undefined
+  })
