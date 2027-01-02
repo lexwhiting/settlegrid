@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { and, eq, sql } from 'drizzle-orm'
 import { db } from './db'
-import { invocations } from './db/schema'
 import { getRedis, tryRedis as tryRedisForLong } from './redis'
+import { isRefused, REFUSED_MS } from './key-checks'
 import { logger } from './logger'
 import { getTierLimits } from './rate-limit'
 import { accountLockedEmail, sendEmail } from './email'
@@ -335,7 +334,7 @@ export async function detectFraud(params: {
 }
 
 // ── What follows from a high score ──────────────────────────────────────────
-export const REFUSED_SECONDS = 60
+export const REFUSED_SECONDS = REFUSED_MS / 1000
 const WARNED_SECONDS = 24 * 60 * 60
 
 /** Refuses the buyer's key checks until then. Redis may do this late, again or after a newer one: each deadline is an entry of
@@ -345,15 +344,13 @@ export async function refuseKeyChecks(consumerId: string, until: number): Promis
   await getRedis().pipeline().zremrangebyscore(key, 0, Date.now() - REFUSED_SECONDS * 1000).zadd(key, { score: until, member: until }).expire(key, 2 * REFUSED_SECONDS).exec()
 }
 
-/** Whether Redis or a stored call says so, since either may have missed it. Fails if the calls can't be read. A call is scored
- * within the minute that /sdk/meter can run, and the refusal lasts a minute from then: so only the last two minutes matter. */
+/** Whether Redis says so. It may have missed a refusal, so a check is also refused by what the database has: see `storeKeyCheck`. */
+export const areKeyChecksRefusedInRedis = async (consumerId: string): Promise<boolean> =>
+  ((await tryRedis(() => getRedis().zcount(`fraud:refused:${consumerId}`, `(${Date.now()}`, '+inf'))) ?? 0) > 0
+
+/** Whether either of them says so. Fails if the database can't be read. */
 export async function areKeyChecksRefused(consumerId: string): Promise<boolean> {
-  const refuses = sql`${invocations.createdAt} > now() - interval '2 minutes' AND ${invocations.metadata} #>> '{settlegrid,id}' = ${invocations.id}::text AND ${invocations.metadata} #> '{settlegrid,refusedUntil}' > to_jsonb(${Date.now()}::bigint)`
-  const [inRedis, calls] = await Promise.all([
-    tryRedis(() => getRedis().zcount(`fraud:refused:${consumerId}`, `(${Date.now()}`, '+inf')),
-    db.select({ id: invocations.id }).from(invocations).where(and(eq(invocations.consumerId, consumerId), refuses)).limit(1),
-  ])
-  return (inRedis ?? 0) > 0 || calls.length > 0
+  return (await Promise.all([areKeyChecksRefusedInRedis(consumerId), isRefused(db, consumerId)])).includes(true)
 }
 
 /** True once a day per buyer: whether to send the warning email now. */

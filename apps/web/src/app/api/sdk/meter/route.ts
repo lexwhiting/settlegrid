@@ -9,8 +9,9 @@ import { apiKeyHashCandidates } from '@/lib/crypto'
 import { sdkLimiter, checkRateLimit, checkTieredRateLimit, getClientIp } from '@/lib/rate-limit'
 import { invalidateBalanceCache, syncBudgetToRedis } from '@/lib/metering'
 import { tryRedis } from '@/lib/redis'
-import { areKeyChecksRefused, detectFraud, REFUSED_SECONDS, refuseKeyChecks } from '@/lib/fraud'
+import { areKeyChecksRefused, detectFraud, refuseKeyChecks } from '@/lib/fraud'
 import { closeFraudCheck, openFraudCheck } from '@/lib/fraud-check'
+import { admitCharge, notAdmitted, refusedUntil, type NotAdmitted } from '@/lib/key-checks'
 import { logger } from '@/lib/logger'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 import { finishAfterReply, waitASecond } from '@/lib/after-reply'
@@ -38,7 +39,7 @@ const meterSchema = z.object({
 
 /** Thrown inside the charge transaction, so that nothing it wrote is kept. */
 class ChargeRefused extends Error {
-  constructor(readonly code: 'BUDGET_EXCEEDED' | 'INSUFFICIENT_CREDITS') {
+  constructor(readonly code: 'BUDGET_EXCEEDED' | 'INSUFFICIENT_CREDITS' | NotAdmitted) {
     super(code)
   }
 }
@@ -239,6 +240,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
             .for('no key update')
       const remainingBalanceCents = (fromTool ? held.balanceCents : (general?.cents ?? 0)) - costCents
 
+      const admission = await admitCharge(tx, consumerId, body.keyId, keyInfo?.lastUsedAt)
       // Stored before any money moves, so a repeated call stops here.
       const id = body.idempotencyKey ? invocationIdFor(body.keyId, body.idempotencyKey) : randomUUID()
       const [invocation] = await tx
@@ -258,7 +260,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
             ...(fromTool ? {} : { collectedFrom: 'global' }),
             // For the reply to a repeat of this call.
             ...(body.idempotencyKey ? { remainingBalanceCents } : {}),
-            ...openFraudCheck(id, keyInfo?.lastUsedAt),
+            ...openFraudCheck(id, keyInfo?.lastUsedAt, admission.notes),
           },
         })
         .onConflictDoNothing({ target: invocations.id })
@@ -268,8 +270,9 @@ export const POST = withCors(async function POST(request: NextRequest) {
         const [first] = await tx.select().from(invocations).where(eq(invocations.id, id))
         if (first?.method !== body.method || first.costCents !== costCents) return 'KEY_REUSED' as const
         const stored = first.metadata as { remainingBalanceCents?: number } | null
-        return { id, remainingBalanceCents: stored?.remainingBalanceCents ?? 0, isFlagged: first.isFlagged, isRepeat: true }
+        return { id, remainingBalanceCents: stored?.remainingBalanceCents ?? 0, isFlagged: first.isFlagged, isRepeat: true, checkAgain: !!admission.refused || admission.checkAgain }
       }
+      if (admission.refused) throw new ChargeRefused(admission.refused)
 
       if (held) {
         if (costCents > leftInPeriodCents(held)) throw new ChargeRefused('BUDGET_EXCEEDED')
@@ -315,13 +318,14 @@ export const POST = withCors(async function POST(request: NextRequest) {
           .where(and(eq(referrals.referralCode, body.referralCode), eq(referrals.status, 'active')))
       }
 
-      return { id, remainingBalanceCents, isFlagged: false, isRepeat: false }
+      return { id, remainingBalanceCents, isFlagged: false, isRepeat: false, checkAgain: admission.checkAgain }
     }).catch((err: unknown) => {
       if (err instanceof ChargeRefused) return err.code
       throw err
     })
 
     if (typeof charge === 'string') logger.warn('sdk.charge_refused', { toolId, consumerId, costCents, code: charge })
+    if (charge === 'KEY_CHECK_REQUIRED' || charge === 'FRAUD_DETECTED') return notAdmitted(charge)
     if (charge === 'BUDGET_EXCEEDED') return errorResponse('Spending budget exceeded for this billing period.', 402, charge)
     if (charge === 'INSUFFICIENT_CREDITS') return errorResponse('Insufficient credits.', 402, charge)
     if (charge === 'KEY_REUSED') {
@@ -344,15 +348,15 @@ export const POST = withCors(async function POST(request: NextRequest) {
       if (fraudResult.flagged) charge.isFlagged = true
       const call = { id: charge.id, consumerId, toolId, developerId: toolDev.developerId, costCents }
       // Above 95, the buyer's next key checks are refused, before the tool runs: for a minute from now, wherever that is stored.
-      const refusedUntil = fraudResult.riskScore > 95 ? Date.now() + REFUSED_SECONDS * 1000 : undefined
-      const closing = closeFraudCheck(call, fraudResult, refusedUntil)
+      const until = refusedUntil(fraudResult.riskScore, Date.now())
+      const closing = closeFraudCheck(call, fraudResult, until)
       finishAfterReply('sdk.close_fraud_check', closing)
-      if (refusedUntil) {
+      if (until) {
         logger.warn('fraud.key_checks_refused', { ...call, ip, riskScore: fraudResult.riskScore, reasons: fraudResult.reasons })
-        // The caller checks its key next. By then the refusal is in Redis or stored with the call.
-        await Promise.any([refuseKeyChecks(consumerId, refusedUntil), closing])
+        // The caller checks its key next, and charges other calls: the first is refused by Redis, the others are limited by what is stored.
+        await Promise.allSettled([refuseKeyChecks(consumerId, until), closing])
       }
-      return !!refusedUntil
+      return !!until
     }
     // A repeat is told of a refusal too, without raising the score. With no result in time, the caller has to check the key again.
     const scoring = waitASecond('sdk.fraud_check', charge.isRepeat ? areKeyChecksRefused(consumerId) : scoreCall(), true)
@@ -380,7 +384,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
       invocationId: charge.id,
       isFlagged: charge.isFlagged || undefined,
       // Tells the SDK to check the key again before it runs the next call.
-      ...(!isWithinLimit || isSuspicious ? { rateLimited: true } : {}),
+      ...(!isWithinLimit || isSuspicious || charge.checkAgain ? { rateLimited: true } : {}),
     })
   } catch (error) {
     return internalErrorResponse(error)

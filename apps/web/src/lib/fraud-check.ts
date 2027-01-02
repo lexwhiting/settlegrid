@@ -1,37 +1,48 @@
-import { and, eq, notInArray, sql, type SQLWrapper } from 'drizzle-orm'
+import { and, eq, notInArray, sql, type SQL } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { finishAfterReply } from './after-reply'
 import { db } from './db'
 import { apiKeys, consumers, developers, invocations, tools } from './db/schema'
 import { suspiciousActivityEmail } from './email'
 import { claimDailyWarning, detectFraud, planLimit, type FraudResult, type PastUsage, type Plan } from './fraud'
+import { isOwn, notedRefusal, ownNotes, refusedUntil, storeRefusal } from './key-checks'
 import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
-
-/** The platform's own notes about a paid SDK call, in its metadata. They count only with the id of that call: a caller can
- * send any metadata, also before these notes existed, but not that id, since the server makes it when it stores the call. */
-export const ownNotes = (id: string, notes: object = {}) => ({ settlegrid: { id, ...notes } })
-const isOwn = ({ id, metadata }: Record<'id' | 'metadata', SQLWrapper>) => sql`${metadata} #>> '{settlegrid,id}' = ${id}::text`
 
 /** A call on the SDK path is checked for fraud after it is charged. The charge stores the note `fraudCheck` with the call, in the
  * same transaction, and storing the result removes it. So if the server stops in between, or the result can't be stored, the
  * call still says that its check is open, and the anomaly detection job does it. Nothing here moves money. */
-export const openFraudCheck = (id: string, keyLastUsedAt: Date | null | undefined) => ownNotes(id, { fraudCheck: { keyLastUsedAt: keyLastUsedAt ?? null } })
+export const openFraudCheck = (id: string, keyLastUsedAt: Date | null | undefined, notes = {}) => ownNotes(id, { ...notes, fraudCheck: { keyLastUsedAt: keyLastUsedAt ?? null } })
 const isOpen = and(isOwn(invocations), sql`${invocations.metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`)
 const [BATCH, WORK_MS, STEP_MS] = [100, 60_000, 2_000]
 
 type Call = Record<'id' | 'consumerId' | 'toolId' | 'developerId', string> & { costCents: number }
 
-/** Stores the result of a call's check, and warns the buyer if the score is above 80. With `refusedUntil`, key checks are refused until then. */
-export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, refusedUntil?: number): Promise<void> {
+/** Stores the result of a call's check, and warns the buyer if the score is above 80. With `until`, key checks are refused until then.
+ * That is stored in the same transaction. If it can't be, the check stays open, and the refusal and a note of `until` are stored each
+ * on its own, if they can be: a later check can score the call lower, since it doesn't know everything that this one does, and
+ * charges are limited from now on by either of them (see admitCharge), not only when that check is done. */
+export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, until?: number, isLate = false): Promise<void> {
   if (riskScore > 80) {
     logger.warn('fraud.flagged', { ...call, riskScore, reasons })
     finishAfterReply('sdk.fraud_warning', warnBuyer(call, riskScore, reasons))
   }
-  await db
-    .update(invocations)
-    .set({ metadata: sql`jsonb_set(${invocations.metadata}, '{settlegrid}', (${invocations.metadata} -> 'settlegrid') - 'fraudCheck' || ${JSON.stringify({ refusedUntil })}::jsonb)`, ...(flagged ? { isFlagged: true } : {}) })
-    .where(and(eq(invocations.id, call.id), isOpen))
+  const change = (to: Pick<typeof db, 'update'>, metadata: SQL, isFlagged = false) =>
+    to.update(invocations).set({ metadata, ...(isFlagged ? { isFlagged } : {}) }).where(and(eq(invocations.id, call.id), isOpen))
+  const result = sql`jsonb_set(${invocations.metadata}, '{settlegrid}', (${invocations.metadata} -> 'settlegrid') - 'fraudCheck' || ${JSON.stringify({ refusedUntil: until })}::jsonb)`
+  if (!until) return void (await change(db, result, flagged))
+  try {
+    await db.transaction(async (tx) => {
+      await storeRefusal(tx, call.consumerId, until, isLate)
+      await change(tx, result, true)
+    })
+  } catch (err) {
+    await Promise.allSettled([
+      db.transaction((tx) => storeRefusal(tx, call.consumerId, until, isLate)),
+      db.transaction(async (tx) => change(tx, sql`jsonb_set(${invocations.metadata}, '{settlegrid,fraudCheck,until}', ${isLate ? sql`${String(until)}::jsonb` : await notedRefusal(tx, call.consumerId, until)})`)),
+    ])
+    throw err
+  }
 }
 
 /** Once a day per buyer. Critical, so it doesn't depend on the buyer's email preferences. */
@@ -56,13 +67,15 @@ export async function doOpenFraudChecks(): Promise<number> {
   let done = 0
   while (performance.now() < stopAt) {
     const calls = await inTime(openChecks(failed), stopAt - performance.now())
-    for (const { createdAt, keyCreatedAt, keyLastUsedAt, tier, isFoundingMember, ...call } of calls) {
+    for (const { createdAt, keyCreatedAt, keyLastUsedAt, until, tier, isFoundingMember, ...call } of calls) {
       if (performance.now() > stopAt) return done
       try {
         const plan = { tier, isFoundingMember }
         const past = { ...(await inTime(usageUpTo(call.id, plan))), at: createdAt }
         const check = detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, plan, past })
-        await inTime(check.then((result) => closeFraudCheck(call, result)))
+        // A refusal that was decided then, or is now, as of the call. It is over, so it only counts for charges with a key that
+        // has passed no check since.
+        await inTime(check.then((result) => closeFraudCheck(call, result, until ?? refusedUntil(result.riskScore, createdAt.getTime()), true)))
         done++
       } catch (err) {
         failed.push(call.id)
@@ -82,6 +95,7 @@ const openChecks = (failed: string[]) =>
       ...{ costCents: invocations.costCents, createdAt: invocations.createdAt, keyCreatedAt: apiKeys.createdAt },
       ...{ tier: developers.tier, isFoundingMember: developers.isFoundingMember },
       keyLastUsedAt: sql<string | null>`${invocations.metadata} #>> '{settlegrid,fraudCheck,keyLastUsedAt}'`,
+      until: sql<number | null>`(${invocations.metadata} #>> '{settlegrid,fraudCheck,until}')::float8`,
     })
     .from(invocations)
     .innerJoin(tools, eq(tools.id, invocations.toolId))

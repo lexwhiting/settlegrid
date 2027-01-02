@@ -23,7 +23,7 @@ vi.mock('@/lib/fraud', () => ({
   detectFraud: vi.fn(async () => ({ flagged: false, reasons: [], signals: [], riskScore: 0 })),
   isIpBlocked: vi.fn(async () => false),
   trackFailedAuth: vi.fn(async () => undefined),
-  areKeyChecksRefused: vi.fn(async () => false), refuseKeyChecks: vi.fn(async () => undefined), claimDailyWarning: vi.fn(async () => false), REFUSED_SECONDS: 60,
+  areKeyChecksRefused: vi.fn(async () => false), areKeyChecksRefusedInRedis: vi.fn(async () => false), refuseKeyChecks: vi.fn(async () => undefined), claimDailyWarning: vi.fn(async () => false), REFUSED_SECONDS: 60,
 }))
 vi.mock('@/lib/rate-limit', () => ({
   sdkLimiter: {},
@@ -98,6 +98,7 @@ beforeAll(async () => {
       balance_cents integer NOT NULL DEFAULT 0, spending_limit_cents integer, spending_limit_period text,
       current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz
     );
+    CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text NOT NULL, event_type text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE api_keys (
       id uuid PRIMARY KEY, consumer_id uuid NOT NULL, tool_id uuid NOT NULL, key_hash text NOT NULL,
       status text NOT NULL DEFAULT 'active', is_test_key boolean NOT NULL DEFAULT false,
@@ -150,12 +151,12 @@ describe.each(SAMPLES)('%s', (template, tool, args) => {
   const context = { headers: { 'x-api-key': KEY } }
   beforeEach(async () => {
     await pg.exec(`
-      TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
+      TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, processed_webhook_events, invocations;
       INSERT INTO developers (id) VALUES ('${DEV}');
       INSERT INTO tools (id, developer_id, slug) VALUES ('${TOOL}', '${DEV}', '${template.replace('settlegrid-', '')}');
       INSERT INTO consumers VALUES ('${BUYER}', 0);
       INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 10);
-      INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
+      INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}', now());
     `)
   })
 
