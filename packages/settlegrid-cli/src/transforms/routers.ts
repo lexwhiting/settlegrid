@@ -10,7 +10,7 @@
 import babelTraverse, { type Binding, type NodePath } from '@babel/traverse'
 
 // The package is CommonJS: Node's ES modules see the function as `default.default`.
-const traverse = (babelTraverse as unknown as { default?: typeof babelTraverse }).default ?? babelTraverse
+export const traverse = (babelTraverse as unknown as { default?: typeof babelTraverse }).default ?? babelTraverse
 
 export type RestFramework = 'express' | 'fastify' | 'hono' | 'koa'
 
@@ -18,7 +18,7 @@ export type RestFramework = 'express' | 'fastify' | 'hono' | 'koa'
 export type RouterStatus = RestFramework | 'mcp' | null | undefined
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Path = NodePath<any>
+export type Path = NodePath<any>
 
 /** The exports of each package that create a router, and those that are the type of one. */
 const PACKAGES: Record<string, { framework: RestFramework | 'mcp'; creators: string[]; types: string[] }> = {
@@ -77,14 +77,14 @@ export function keyName(node: any): string | undefined {
   return node.computed ? undefined : key.name
 }
 
-type Export = { source: string; name: string }
+export type Export = { source: string; name: string }
 
 /**
  * The package export that `path`, an identifier, member or `require()`, stands
  * for. `require('x')` and `import * as x` count as the default export of `x`,
  * and `x.Router` as its export `Router`.
  */
-function exportOf(path: Path, depth = 0): Export | undefined {
+export function exportOf(path: Path, depth = 0): Export | undefined {
   const { node, scope } = path
   if (depth > 20) return undefined
   if (node.type === 'CallExpression') {
