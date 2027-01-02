@@ -51,8 +51,9 @@ export async function admitCharge(tx: Tx, consumerId: string, keyId: string, las
 }
 
 /** When the key last passed a check, and whether the buyer may have been refused since. That is so if the refusal is stored, or may be
- * missing: a call of the buyer has a note that it was refused, which closeFraudCheck leaves if it can't store the refusal, or its fraud
- * check should have had a result by now. Nobody knows that one, so it counts as a refusal. Closing a fraud check moves the evidence from
+ * missing: a call of the buyer has a note that it was refused, which closeFraudCheck leaves if it can't store the refusal, and which is
+ * all that the version before this table was used has stored, or its fraud check should have had a result by now. Nobody knows that one,
+ * so it counts as a refusal. Closing a fraud check moves the evidence from
  * the call to the refusal. So this is one statement, which sees both as of one moment: two could miss it in both places. */
 async function keyState(tx: Tx, consumerId: string, keyId: string, lastUsedAt: Date | null | undefined, now: number) {
   const { metadata, createdAt } = invocations
@@ -60,11 +61,11 @@ async function keyState(tx: Tx, consumerId: string, keyId: string, lastUsedAt: D
   const key = sql`(SELECT coalesce(${at(passedId(keyId))}, ${lastUsedAt?.toISOString() ?? null}::timestamptz, 'epoch') AS checked_at) AS key`
   const minutesBefore = (minutes: number) => sql`${createdAt} >= key.checked_at - ${minutes}::int * interval '1 minute'`
   const checkedMs = sql<number>`round(extract(epoch FROM key.checked_at) * 1000)::float8`
-  const isNoted = sql`(${metadata} #>> '{settlegrid,fraudCheck,until}')::float8 >= ${checkedMs} + ${REFUSED_MS}::float8`
+  const isNoted = sql`coalesce(${metadata} #>> '{settlegrid,fraudCheck,until}', ${metadata} #>> '{settlegrid,refusedUntil}')::float8 >= ${checkedMs} + ${REFUSED_MS}::float8`
   // The check of a call from up to a minute before can still have been at work when the key passed: a request runs for a minute at most.
-  const isOverdue = and(minutesBefore(1), lte(createdAt, new Date(now - RESULT_MS)))
+  const isOverdue = and(minutesBefore(1), lte(createdAt, new Date(now - RESULT_MS)), sql`${metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`)
   const isUnsettled = exists(tx.select({ id: invocations.id }).from(invocations)
-    .where(and(eq(invocations.consumerId, consumerId), minutesBefore(2), isOwn(invocations), sql`${metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`, or(isNoted, isOverdue))))
+    .where(and(eq(invocations.consumerId, consumerId), minutesBefore(2), isOwn(invocations), or(isNoted, isOverdue))))
   const isStored = sql`coalesce(${at(refusedId(consumerId))} >= key.checked_at + ${REFUSED_MS}::int * interval '1 millisecond', false)`
   const [state] = await tx.select({ checkedAt: checkedMs, isRefused: sql<boolean>`${isStored} OR ${isUnsettled}` }).from(key).limit(1)
   return state

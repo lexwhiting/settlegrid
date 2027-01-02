@@ -626,6 +626,24 @@ describe('a paid charge needs a key that passed a check', () => {
     expect(await send(path, other, OTHER_KEY)).toEqual([429, 'FRAUD_DETECTED']) // that key passed none
   }, 20_000)
 
+  eachRoute('/sdk/%s takes the 50 after a refusal that the version before this one has stored, only with its call, until the next check', async (path) => {
+    await addOther()
+    const calledAt = Date.now() // the keys were last used then
+    await pg.exec(`UPDATE api_keys SET last_used_at = to_timestamp(${calledAt / 1000});
+      INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents, is_flagged) VALUES ('${TOOL}', '${BUYER}', '${KEY_ID}', 'search', 1100, true);
+      UPDATE invocations SET metadata = jsonb_build_object('settlegrid', jsonb_build_object('id', id, 'refusedUntil', ${calledAt + 1000 + 60_000}))`)
+    pass(2)
+    expect((await pg.query('SELECT 1 FROM processed_webhook_events')).rows).toEqual([])
+    for (let i = 0; i < 20; i++) expect([await send('meter'), await send('meter-with-metadata', other, OTHER_KEY)]).toEqual([[200, true], [200, true]])
+    await expectKeyChecks([0, 429])
+    pass(600) // the refusal has ended, and no key has passed a check
+    for (let i = 0; i < 10; i++) expect(await send(path)).toEqual([200, true])
+    for (const [to, key] of [[{}, KEY], [other, OTHER_KEY]] as const) for (const one of ['meter', 'meter-with-metadata'] as const) expect(await send(one, to, key)).toEqual([429, 'FRAUD_DETECTED'])
+    expect((await pg.query('SELECT sum(balance_cents)::int AS buyer, (SELECT balance_cents FROM developers) AS developer FROM consumer_tool_balances')).rows).toEqual([{ buyer: 20000 - 50 * 5, developer: 50 * 5 }])
+    await expectKeyChecks([0, 200])
+    expect(await send(path)).toEqual([200, false])
+  })
+
   it('counts only the charges of the last hour after a refusal', async () => {
     await refuseBuyer()
     for (let i = 0; i < 50; i++) expect((await send('meter-with-metadata'))[0]).toBe(200)
@@ -692,6 +710,27 @@ describe('a paid charge needs a key that passed a check', () => {
     expect([close.mock.calls.length, await send(path)]).toEqual([1, [429, 'FRAUD_DETECTED']])
     expect(await books()).toMatchObject({ buyer: 10000 - 50 * 5, developer: 50 * 5, calls: 1 + 50 })
   })
+
+  it('takes exactly 50 of 120 charges that come at the same time, at eight tools and through both routes, on a PostgreSQL server', async () => {
+    vi.useRealTimers()
+    const server = await startPostgres()
+    const pglite = holder.db
+    onTestFinished(async () => { holder.db = pglite; await server.stop() })
+    const keys = Array.from({ length: 8 }, (_, i) => ({ toolId: randomUUID(), keyId: randomUUID(), key: `sg_live_key_of_tool_${i}` }))
+    // Storing a charge takes a while, so that others count in the meantime if nothing stops them.
+    await server.client.unsafe(`${TABLES} ${ROWS} ${keys.map(({ toolId, keyId, key }) => `INSERT INTO tools (id, developer_id, slug, pricing_config) VALUES ('${toolId}', '${DEV}', '${key}', '{"defaultCostCents":5}');
+      INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${keyId}', '${BUYER}', '${toolId}', '${key}');
+      INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${toolId}', 1000);
+      INSERT INTO processed_webhook_events VALUES ('key-check:${keyId}', 'settlegrid', 'sdk.key_check', now() - interval '10 seconds');`).join('')}
+      INSERT INTO processed_webhook_events VALUES ('key-checks-refused:${BUYER}', 'settlegrid', 'sdk.key_check', now() + interval '55 seconds');
+      CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.02); RETURN NEW; END $$; CREATE TRIGGER wait AFTER INSERT ON invocations FOR EACH ROW EXECUTE FUNCTION wait()`)
+    holder.db = drizzleServer(server.client)
+    const answers = await Promise.all(Array.from({ length: 120 }, (_, i) => send(i % 2 ? 'meter' : 'meter-with-metadata', keys[(i >> 1) % 8], keys[(i >> 1) % 8].key)))
+    const count = (answer: unknown[]) => answers.filter((one) => JSON.stringify(one) === JSON.stringify(answer)).length
+    expect([count([200, true]), count([429, 'FRAUD_DETECTED'])]).toEqual([50, 70])
+    const [sums] = await server.client`SELECT (SELECT sum(balance_cents)::int FROM consumer_tool_balances WHERE tool_id <> ${TOOL}) AS buyer, (SELECT balance_cents FROM developers) AS developer, (SELECT count(*)::int FROM invocations) AS calls`
+    expect(sums).toEqual({ buyer: 8 * 1000 - 50 * 5, developer: 50 * 5, calls: 50 })
+  }, 60_000)
 
   describe('a key check that passes after a refusal is decided and before it is stored', () => {
     const CALL = id(8)
