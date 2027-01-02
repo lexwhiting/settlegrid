@@ -8,12 +8,14 @@ import { buildSettlegridInitStatement, SETTLEGRID_MCP_IMPORT } from './shared.js
 
 type Argument = Parameters<JSCodeshift['callExpression']>[1][number]
 
-export function buildBilledCall(j: JSCodeshift, handler: Argument, method: string, helper = 'billed') {
-  return j.callExpression(j.identifier(helper), [handler, j.objectExpression([j.property('init', j.identifier('method'), j.literal(method))])])
+/** Build `billed(handler, { method })`. `method` is a name or an expression. */
+export function buildBilledCall(j: JSCodeshift, handler: Argument, method: string | Argument, helper = 'billed') {
+  const name = typeof method === 'string' ? j.literal(method) : method
+  return j.callExpression(j.identifier(helper), [handler, j.objectExpression([j.property('init', j.identifier('method'), name as never)])])
 }
 
 /** Whether the file has a variable, function or parameter with this name. */
-function usesName(j: JSCodeshift, root: Collection, name: string): boolean {
+export function usesName(j: JSCodeshift, root: Collection, name: string): boolean {
   const isPropertyName = ({ node, parent: { node: parent } }: ASTPath) =>
     (parent.property === node || parent.key === node) && !parent.computed && !parent.shorthand
   return root.find(j.Identifier, { name }).some((path) => !isPropertyName(path))
@@ -21,7 +23,7 @@ function usesName(j: JSCodeshift, root: Collection, name: string): boolean {
 
 /** A CommonJS file: an `import` in it would be a syntax error. */
 function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean {
-  if (!/\.jsx?$/.test(filename)) return /\.cjs$/.test(filename)
+  if (!/\.jsx?$/.test(filename)) return /\.c[jt]s$/.test(filename)
   const esm = [j.ImportDeclaration, j.ExportNamedDeclaration, j.ExportDefaultDeclaration, j.ExportAllDeclaration]
   if (esm.some((type) => root.find(type as typeof j.ImportDeclaration).length > 0)) return false
   return ['require', 'module', 'exports'].some((name) => usesName(j, root, name))
@@ -33,35 +35,50 @@ function isCommonJs(j: JSCodeshift, root: Collection, filename: string): boolean
  */
 export function monetize(source: string, ctx: CodemodContext, billHandlers: (j: JSCodeshift, root: Collection) => BilledHelper[]): string {
   if (isAlreadyWrapped(source)) return source
-  const j = jscodeshift.withParser('tsx')
+  const shebang = /^#!.*\r?\n/.exec(source)?.[0] ?? '' // The printer would join a `#!` line and the line after it.
+  const code = source.slice(shebang.length)
+  const j = jscodeshift.withParser(/\.[mc]?ts$/.test(ctx.filename) ? 'ts' : 'tsx') // `<string>value` is a cast in a .ts file, and JSX in every other kind of file.
   let root: Collection
   try {
-    root = j(source)
+    root = j(code)
   } catch {
     // Unparseable TS/JS — don't break the run because of one file.
     return source
   }
   const helpers = billHandlers(j, root)
   if (helpers.length === 0) return source
-  addBilling(j, root, source, ctx, helpers)
-  return root.toSource({ quote: 'single' })
+  addBilling(j, root, code, ctx, helpers)
+  return shebang + root.toSource({ quote: 'single' })
 }
 
 /** Add the SDK import, `const sg = settlegrid.init(…)` and the helpers after the imports at the top, in reach of every handler. */
 function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: CodemodContext, helpers: BilledHelper[]): void {
   const original = j(code) // declaring one of its names again would stop the file from loading
-  for (const name of ['SettleGridError', 'settlegrid', 'sg', ...helpers.map((helper) => helper.name)]) {
+  const commonJs = isCommonJs(j, root, ctx.filename)
+  const uses = (name: string) => helpers.some((helper) => `${helper.setup}${helper.body}`.includes(name))
+  const imported = uses('SettleGridError') ? ['SettleGridError', 'settlegrid'] : ['settlegrid']
+  const imports = [[SETTLEGRID_MCP_IMPORT, ...imported]]
+  if (uses('CallStorage')) imports.unshift(['node:async_hooks', commonJs ? 'AsyncLocalStorage: CallStorage' : 'AsyncLocalStorage as CallStorage']) // Under a name of its own: a server may well use `AsyncLocalStorage` itself.
+  for (const name of [...imported, ...(uses('CallStorage') ? ['CallStorage'] : []), 'sg', ...helpers.map((helper) => helper.name)]) {
     if (usesName(j, original, name)) throw new Error(`the file already uses the name "${name}"`)
   }
-  const commonJs = isCommonJs(j, root, ctx.filename)
-  const [start, end] = commonJs ? ['const', `= require('${SETTLEGRID_MCP_IMPORT}')`] : ['import', `from '${SETTLEGRID_MCP_IMPORT}'`]
+  const sources = helpers.map((helper) => helperSource(ctx.filename, helper))
+  const generated = j(sources.join('\n'))
+  const scope = original.find(j.Program).paths()[0].scope
+  const isOwn = (name: string) => scope?.declares(name) || [j.TSEnumDeclaration, j.TSModuleDeclaration, j.TSImportEqualsDeclaration].some((type) => original.find(type as typeof j.TSEnumDeclaration, { id: { name } }).length > 0)
+  const own = Object.getOwnPropertyNames(globalThis).find((name) => usesName(j, generated, name) && isOwn(name)) // It would take the place of the built-in that the helpers use.
+  if (own) throw new Error(`the file has its own "${own}"`)
+  const load = ([from, ...names]: string[]) => (commonJs ? `const { ${names.join(', ')} } = require('${from}')` : `import { ${names.join(', ')} } from '${from}'`)
   const parse = (statements: string) => j(statements).get().node.program.body
-  const added = [...parse(`${start} { SettleGridError, settlegrid } ${end}`), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
+  const added = [...parse(imports.map(load).join('\n')), buildSettlegridInitStatement(j, ctx.toolSlug), ...sources.flatMap(parse)]
 
   const body: ASTNode[] = root.get().node.program.body
-  // Only the ones at the top: a later import can follow a route.
+  // Only the ones at the top: a later import can follow a route. `require(register())` isn't one: code that runs first can add a route.
+  const isRequire = (value?: ASTNode | null): boolean => value?.type === 'MemberExpression' ? !value.computed && isRequire(value.object)
+    : j.CallExpression.check(value) && j.match(value.callee, { name: 'require' } as never) && value.arguments.every((one) => one.type === 'StringLiteral')
+  const isName = (id: ASTNode) => id.type === 'Identifier' || (id.type === 'ObjectPattern' && id.properties.every((one) => 'value' in one && !('computed' in one && one.computed) && one.value.type === 'Identifier'))
   const isImport = (statement: ASTNode) => commonJs
-    ? statement.type === 'VariableDeclaration' && j(statement).find(j.CallExpression, { callee: { name: 'require' } }).length > 0
+    ? /Import/.test(statement.type) || (j.VariableDeclaration.check(statement) && statement.declarations.every((one) => 'init' in one && isName(one.id) && isRequire(one.init)))
     : statement.type === 'ImportDeclaration'
   const firstOther = body.findIndex((statement) => !isImport(statement))
   body.splice(firstOther < 0 ? body.length : firstOther, 0, ...added)
