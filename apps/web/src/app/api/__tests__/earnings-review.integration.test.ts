@@ -1,13 +1,13 @@
 /**
  * Earnings that were paid from granted credit are credited like any other, but stay out of
- * payouts until an admin approves them. Real routes, payout processor and queries on pglite,
- * with a test-only SQL fixture. Sign-in, Stripe, Redis, email and the tool's server are stand-ins.
+ * payouts until an admin approves them. Real routes, payout processor and queries on a PostgreSQL
+ * server of its own, with a test-only SQL fixture. Sign-in, Stripe, Redis, email and the tool's server are stand-ins.
  */
 import { readFileSync } from 'node:fs'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { PGlite } from '@electric-sql/pglite'
-import { drizzle } from 'drizzle-orm/pglite'
+import { drizzle } from 'drizzle-orm/postgres-js'
 import { NextRequest } from 'next/server'
+import { startPostgres } from '@/test-utils/real-postgres'
 
 const H = vi.hoisted(() => ({
   db: null as unknown,
@@ -40,6 +40,11 @@ vi.mock('@/lib/fraud', () => ({
   isIpBlocked: async () => false,
   trackFailedAuth: async () => {},
   detectFraud: async () => ({ flagged: false, riskScore: 0, signals: [], reasons: [] }),
+  areKeyChecksRefused: async () => false,
+  areKeyChecksRefusedInRedis: async () => false,
+  refuseKeyChecks: async () => {},
+  claimDailyWarning: async () => false,
+  REFUSED_SECONDS: 60,
 }))
 vi.mock('@/lib/rate-limit', () => ({
   getClientIp: () => '192.0.2.1',
@@ -80,12 +85,17 @@ import { processPayout } from '@/lib/payouts/process'
 const id = (group: number, n: number) => `${group}0000000-0000-4000-8000-00000000000${n}`
 const [DEV, OTHER_DEV, TOOL, OTHER_TOOL, BUYER, KEY_ID] = [id(1, 1), id(1, 2), id(2, 1), id(2, 2), id(3, 1), id(4, 1)]
 const ADMIN = 'admin@example.com'
-const pg = new PGlite()
+let server: Awaited<ReturnType<typeof startPostgres>>
+const pg = {
+  exec: (text: string) => server.client.unsafe(text),
+  query: async <T,>(text: string) => ({ rows: (await server.client.unsafe(text)) as unknown as T[] }),
+}
 
 beforeAll(async () => {
   vi.stubEnv('ADMIN_EMAILS', ADMIN)
   vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_fake')
-  H.db = drizzle(pg)
+  server = await startPostgres()
+  H.db = drizzle(server.client)
   const row = `id uuid PRIMARY KEY DEFAULT gen_random_uuid(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz`
   await pg.exec(`
     CREATE TABLE developers (${row}, slug text, email text, name text, stripe_connect_id text,
@@ -108,12 +118,13 @@ beforeAll(async () => {
       period_start timestamptz, period_end timestamptz, status text, error_message text);
     CREATE TABLE audit_logs (${row}, developer_id uuid, consumer_id uuid, action text, resource_type text,
       resource_id text, details jsonb, ip_address text, user_agent text);
+    CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text, event_type text, processed_at timestamptz DEFAULT now());
   `)
 }, 60_000)
 
 afterAll(async () => {
   vi.unstubAllEnvs()
-  await pg.close()
+  await server?.stop()
 })
 
 /** A 200-cent tool, another tool in the same category, and a buyer with 1,000 cents of general credit. */
@@ -124,7 +135,7 @@ async function setup(opts: { granted: boolean; toolCredit?: number; cache?: bool
   H.transfer.mockReset().mockResolvedValue({ id: 'tr_1' })
   const pricing = JSON.stringify({ defaultCostCents: 200, ...(opts.cache ? {} : { cacheTtlSeconds: 0 }) })
   await pg.exec(`
-    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations, payouts, audit_logs;
+    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations, payouts, audit_logs, processed_webhook_events;
     INSERT INTO developers (id, slug, email, stripe_connect_id) VALUES
       ('${DEV}', 'dev', 'dev@example.com', 'acct_1'), ('${OTHER_DEV}', 'other', 'other@example.com', 'acct_2');
     INSERT INTO tools (id, developer_id, slug, name, category, proxy_endpoint, pricing_config) VALUES
@@ -133,7 +144,7 @@ async function setup(opts: { granted: boolean; toolCredit?: number; cache?: bool
     INSERT INTO consumers (id, email, global_balance_cents, academic_granted_at) VALUES
       ('${BUYER}', 'buyer@example.com', 1000, ${opts.granted ? 'now()' : 'NULL'});
     INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', ${opts.toolCredit ?? 0});
-    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', 'sg_live_review_test_key');
+    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', 'sg_live_review_test_key', now());
   `)
 }
 
@@ -291,6 +302,27 @@ describe('earnings under review', () => {
     expect((await approve(400)).status).toBe(500)
     await pg.exec('ALTER TABLE audit_logs_gone RENAME TO audit_logs')
     expect(await earnings()).toEqual([600, 400])
+  })
+
+  it('stay in the balance when calls are paid while a payout runs', async () => {
+    for (let round = 0; round < 5; round++) {
+      await earn()
+      const [paid, ...replies] = await Promise.all([pay(), viaSdk(), viaProxy(), viaSdk()])
+      expect([paid.ok, ...replies.map((r) => r.status)]).toEqual([true, 200, 200, 200])
+      expect([await sent(), await earnings()]).toEqual([[200], [1000, 1000]])
+    }
+  })
+
+  it('that come in while an admin approves are not approved unseen', async () => {
+    for (let round = 0; round < 5; round++) {
+      await earn()
+      await Promise.all([viaSdk(), approve(400), viaProxy()])
+      const isApproved = (await approvals()).length === 1
+      const [balance, waiting] = await earnings()
+      expect(balance).toBe(1000)
+      // Approved before both calls, or not at all, since the amount was another one by then.
+      expect(waiting).toBe(isApproved ? 400 : 800)
+    }
   })
 
   it('are listed with the largest amount first', async () => {
