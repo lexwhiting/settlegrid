@@ -13,6 +13,7 @@ const { mockDb, mockRequireConsumer, mockStripeCheckoutSessions, mockStripeCusto
     update: vi.fn().mockReturnThis(),
     set: vi.fn().mockReturnThis(),
     innerJoin: vi.fn().mockReturnThis(),
+    for: vi.fn().mockReturnThis(),
     orderBy: vi.fn().mockReturnThis(),
     // Consumer-audit #1 — webhook idempotency uses .onConflictDoNothing()
     onConflictDoNothing: vi.fn().mockReturnThis(),
@@ -526,6 +527,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
   })
 
   it('handles checkout.session.completed for developer subscription (builder)', async () => {
+    mockDb.where.mockReturnValueOnce(mockDb).mockReturnValueOnce([{ isLeaving: false }]) // the account
     mockStripeWebhooks.constructEvent.mockReturnValueOnce({
       type: 'checkout.session.completed',
       data: {
@@ -533,6 +535,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
           id: 'cs_sub_123',
           mode: 'subscription',
           subscription: 'sub_test_123',
+          customer: 'cus_test_123',
           metadata: {
             developerId: 'dev-123',
             plan: 'builder',
@@ -566,6 +569,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
   })
 
   it('normalizes legacy starter plan to builder on subscription', async () => {
+    mockDb.where.mockReturnValueOnce(mockDb).mockReturnValueOnce([{ isLeaving: false }]) // the account
     mockStripeWebhooks.constructEvent.mockReturnValueOnce({
       type: 'checkout.session.completed',
       data: {
@@ -573,6 +577,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
           id: 'cs_sub_legacy',
           mode: 'subscription',
           subscription: 'sub_legacy_123',
+          customer: 'cus_legacy_123',
           metadata: {
             developerId: 'dev-456',
             plan: 'starter',
@@ -632,6 +637,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
   })
 
   it('handles customer.subscription.updated event', async () => {
+    mockDb.where.mockReturnValueOnce(mockDb).mockReturnValueOnce([{ isLeaving: false }]) // the account
     mockStripeWebhooks.constructEvent.mockReturnValueOnce({
       type: 'customer.subscription.updated',
       data: {

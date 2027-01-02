@@ -67,6 +67,10 @@ vi.mock('@/lib/db/schema', () => ({
     isFoundingMember: 'is_founding_member',
   },
 }))
+vi.mock('@/lib/account-subscriptions', () => ({
+  AccountClosing: class extends Error {}, isLeaving: () => false, noteCustomer: vi.fn(),
+  callIfStaying: (_developerId: string, call: (options: object) => unknown) => call({ timeout: 8_000 }),
+}))
 vi.mock('@/lib/middleware/auth', () => ({
   requireDeveloper: (req: NextRequest) => mockRequireDeveloper(req),
 }))
@@ -244,7 +248,7 @@ describe('P2.TAX1 — billing-address collected BEFORE checkout (spec req 5, re-
         state: undefined,
         postal_code: 'EC1A 1BB',
       },
-    })
+    }, { timeout: 8_000 })
   })
 
   it('uppercases + trims 2-letter country code', async () => {

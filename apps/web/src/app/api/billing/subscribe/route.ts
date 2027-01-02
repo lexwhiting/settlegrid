@@ -8,6 +8,7 @@ import { parseBody, successResponse, errorResponse, ParseBodyError } from '@/lib
 import { getAppUrl } from '@/lib/env'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
+import { AccountClosing, callIfStaying, isLeaving, noteCustomer } from '@/lib/account-subscriptions'
 import { getStripeClient } from '@/lib/rails'
 import { withAutomaticTax } from '@/lib/stripe-tax'
 
@@ -103,6 +104,7 @@ export async function POST(request: NextRequest) {
         stripeCustomerId: developers.stripeCustomerId,
         stripeSubscriptionId: developers.stripeSubscriptionId,
         isFoundingMember: developers.isFoundingMember,
+        isLeaving: isLeaving(auth.id),
       })
       .from(developers)
       .where(eq(developers.id, auth.id))
@@ -111,6 +113,7 @@ export async function POST(request: NextRequest) {
     if (!developer) {
       return errorResponse('Developer not found.', 404, 'NOT_FOUND')
     }
+    if (developer.isLeaving) throw new AccountClosing()
 
     // Founding Members get Scale-tier features for free — no subscription needed
     if (developer.isFoundingMember) {
@@ -131,10 +134,12 @@ export async function POST(request: NextRequest) {
 
     const stripe = getStripeClient()
     let stripeCustomerId = developer.stripeCustomerId
+    // A deletion of the account waits for each Stripe call. If it came before the call, the call isn't made.
+    const ifStaying = <T>(...work: [Parameters<typeof callIfStaying<T>>[1], Parameters<typeof callIfStaying<T>>[2]?]) => callIfStaying(auth.id, ...work)
 
     // Create or reuse Stripe customer
     if (!stripeCustomerId) {
-      const customer = await stripe.customers.create({
+      const customer = await ifStaying((options) => stripe.customers.create({
         email: auth.email,
         metadata: { developerId: auth.id },
         // P2.TAX1 — stamp the billing address on the Stripe Customer
@@ -153,28 +158,27 @@ export async function POST(request: NextRequest) {
               },
             }
           : {}),
+      }, options), async (tx, { id }) => {
+        await tx.update(developers).set({ stripeCustomerId: id }).where(eq(developers.id, auth.id))
+        await noteCustomer(tx, auth.id, id)
       })
       stripeCustomerId = customer.id
-
-      await db
-        .update(developers)
-        .set({ stripeCustomerId })
-        .where(eq(developers.id, auth.id))
     } else if (body.billing_address) {
       // Re-using an existing Stripe Customer — update its address so
       // Stripe Tax uses the freshly-collected value. A customer who
       // moves jurisdictions between plan attempts sees the new rate
       // immediately. No-op when body.billing_address is absent.
-      await stripe.customers.update(stripeCustomerId, {
+      const [customerId, address] = [stripeCustomerId, body.billing_address]
+      await ifStaying((options) => stripe.customers.update(customerId, {
         address: {
-          country: body.billing_address.country,
-          line1: body.billing_address.line1,
-          line2: body.billing_address.line2,
-          city: body.billing_address.city,
-          state: body.billing_address.state,
-          postal_code: body.billing_address.postal_code,
+          country: address.country,
+          line1: address.line1,
+          line2: address.line2,
+          city: address.city,
+          state: address.state,
+          postal_code: address.postal_code,
         },
-      })
+      }, options))
     }
 
     const appUrl = getAppUrl()
@@ -186,7 +190,7 @@ export async function POST(request: NextRequest) {
     // MUST go through this helper — creating a session without it
     // is a compliance bug (SettleGrid would charge Builder/Scale at
     // the gross amount without remitting VAT).
-    const session = await stripe.checkout.sessions.create(
+    const session = await ifStaying((options) => stripe.checkout.sessions.create(
       withAutomaticTax({
         customer: stripeCustomerId,
         line_items: [
@@ -209,7 +213,8 @@ export async function POST(request: NextRequest) {
           },
         },
       }),
-    )
+      options,
+    ))
 
     logger.info('billing.subscribe.checkout_created', {
       developerId: auth.id,
@@ -219,6 +224,9 @@ export async function POST(request: NextRequest) {
 
     return successResponse({ checkoutUrl: session.url }, 201)
   } catch (error) {
+    if (error instanceof AccountClosing) {
+      return errorResponse('This account is being deleted, so it cannot start a plan.', 409, 'ACCOUNT_CLOSING')
+    }
     // P2.TAX1 — surface validation errors (bad billing_address, bad
     // plan, malformed body) as 400 instead of 500. ParseBodyError
     // carries its own statusCode and a 'VALIDATION_ERROR' tag.

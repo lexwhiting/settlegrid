@@ -81,6 +81,7 @@ vi.mock('@/lib/db', () => ({
 vi.mock('@/lib/supabase/admin', () => ({
   deleteSupabaseAuthUser: vi.fn().mockResolvedValue(undefined),
 }))
+vi.mock('@/lib/rails', () => ({ getStripeClient: () => { const none = async () => ({ data: [], has_more: false }); return { subscriptions: { search: none }, checkout: { sessions: { list: none } } } } }))
 vi.mock('@/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }))

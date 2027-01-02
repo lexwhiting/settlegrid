@@ -14,6 +14,7 @@ import {
   sendEmail,
 } from '@/lib/email'
 import { getStripeClient } from '@/lib/rails'
+import { cancelSubscriptions, changeRowIfStaying, customerOfCheckout, isForLeaving, refundDue, refundIfLate } from '@/lib/account-subscriptions'
 
 /** Valid paid plan tiers that map from Stripe subscription metadata.
  * 'starter' and 'growth' are legacy tiers — mapped to 'builder' internally. */
@@ -62,6 +63,13 @@ async function lookupConsumerAndTool(
     return null
   }
 }
+
+/** Takes the note off that the event was handled, so that it is when Stripe sends it again. */
+const forget = (event: Stripe.Event) =>
+  db
+    .delete(processedWebhookEvents)
+    .where(eq(processedWebhookEvents.eventId, event.id))
+    .catch((delErr) => logger.error('stripe.webhook.dedup_delete_failed', { eventId: event.id, eventType: event.type }, delErr as Error))
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
@@ -141,7 +149,7 @@ export async function POST(request: NextRequest) {
         .onConflictDoNothing({ target: processedWebhookEvents.eventId })
         .returning({ eventId: processedWebhookEvents.eventId })
 
-      if (insertedRows.length === 0) {
+      if (insertedRows.length === 0 && !(await isForLeaving(event))) {
         logger.info('stripe.webhook.duplicate_event_skipped', {
           eventId: event.id,
           eventType: event.type,
@@ -180,7 +188,8 @@ export async function POST(request: NextRequest) {
             // retry); the logger.info goes INSIDE so a throwing log-meta
             // rolls the write back instead of deleting-after-commit (DC-06).
             try {
-              await db.transaction(async (tx) => {
+              const customerId = await customerOfCheckout(session, subscriptionId)
+              const result = await changeRowIfStaying(developerId, customerId, async (tx) => {
                 await tx
                   .update(developers)
                   .set({
@@ -197,17 +206,17 @@ export async function POST(request: NextRequest) {
                   subscriptionId,
                 })
               })
+              if (result === 'leaving') {
+                // The deletion may have looked already, so it is ended here, and what it cost is given back if it was paid after
+                // the deletion was asked for. If Stripe fails, the event is replayed.
+                await cancelSubscriptions({ developerId, customerId, subscriptionId })
+                await refundIfLate(developerId, session, event.created)
+                logger.warn('stripe.webhook.subscription_ended_for_deleted_developer', { developerId, subscriptionId })
+              } else if (result === 'unknown') {
+                logger.warn('stripe.webhook.subscription_developer_not_found', { developerId, subscriptionId }) // not ours to cancel
+              }
             } catch (handlerErr) {
-              await db
-                .delete(processedWebhookEvents)
-                .where(eq(processedWebhookEvents.eventId, event.id))
-                .catch((delErr) => {
-                  logger.error(
-                    'stripe.webhook.dedup_delete_failed',
-                    { eventId: event.id, eventType: event.type },
-                    delErr as Error,
-                  )
-                })
+              await forget(event)
               throw handlerErr
             }
           } else {
@@ -538,20 +547,27 @@ export async function POST(request: NextRequest) {
 
         if (developerId && isValidPaidTier(plan)) {
           const normalizedTier = normalizeTier(plan)
-          await db
-            .update(developers)
-            .set({
-              tier: normalizedTier,
-              // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
-              updatedAt: new Date(),
-            })
-            .where(eq(developers.id, developerId))
+          // A late event must not put a paid tier back on a deleted account, or on one that is being deleted.
+          const result = await changeRowIfStaying(developerId, null, (tx) =>
+            tx
+              .update(developers)
+              .set({
+                tier: normalizedTier,
+                // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
+                updatedAt: new Date(),
+              })
+              .where(eq(developers.id, developerId)),
+          ).catch(async (handlerErr) => {
+            await forget(event)
+            throw handlerErr
+          })
 
           logger.info('stripe.webhook.subscription_updated', {
             developerId,
             plan: normalizedTier,
             subscriptionId: subscription.id,
             status: subscription.status,
+            isLiveDeveloper: result === 'active',
           })
         } else {
           logger.info('stripe.webhook.subscription_updated_no_action', {
@@ -561,6 +577,23 @@ export async function POST(request: NextRequest) {
             plan,
           })
         }
+        break
+      }
+
+      case 'invoice.paid': {
+        try {
+          await refundDue(event.data.object.id)
+        } catch (handlerErr) {
+          await forget(event)
+          throw handlerErr
+        }
+        break
+      }
+
+      case 'refund.failed': {
+        // The bank gave the money back to Stripe. It can't be sent again in the same way, so a person has to do it.
+        const { id: refundId, payment_intent: payment, failure_reason: reason } = event.data.object
+        logger.error('stripe.webhook.refund_failed', { refundId, paymentIntentId: typeof payment === 'string' ? payment : payment?.id, reason })
         break
       }
 

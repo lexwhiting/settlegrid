@@ -108,8 +108,12 @@ const {
         },
       }),
       // V-N3 SLICE 5: the in-txn consumer re-select is GONE — the consumer `ids`
-      // flow from the ONE pre-txn capture and are reused in-txn via inArray, so the
-      // txn never calls tx.select(). (Removed to keep the rig honest to the source.)
+      // flow from the ONE pre-txn capture and are reused in-txn via inArray. The
+      // two selects in the txn lock the developer row and read it, so that is the
+      // only shape this rig answers.
+      select: () => ({
+        from: () => ({ where: () => Object.assign(Promise.resolve([{ subscriptionId: null }]), { for: async () => [] }) }),
+      }),
     } as Record<string, unknown>
 
     const mockDb = {
@@ -189,6 +193,7 @@ vi.mock('drizzle-orm', () => ({
   ),
 }))
 
+vi.mock('@/lib/rails', () => ({ getStripeClient: () => { const none = async () => ({ data: [], has_more: false }); return { subscriptions: { search: none }, checkout: { sessions: { list: none } } } } }))
 vi.mock('@/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }))
