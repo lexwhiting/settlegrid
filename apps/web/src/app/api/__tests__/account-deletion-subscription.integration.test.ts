@@ -66,7 +66,7 @@ const H = vi.hoisted(() => {
     keys.set(idempotencyKey, { id: `re_${id}` })
     return keys.get(idempotencyKey)!
   })
-  const invoice = vi.fn(async (id: string) => ({ id, payment_intent: `pi_${id}`, amount_paid: payments.get(`pi_${id}`)?.paid ?? 0 }))
+  const invoice = vi.fn(async (id: string) => ({ id, payment_intent: `pi_${id}`, status: payments.has(`pi_${id}`) ? 'paid' : 'open', amount_paid: payments.get(`pi_${id}`)?.paid ?? 0 }))
   const stripe = { customers: { create: customer, update: customer }, checkout: { sessions: { create: checkout, list: open, expire, retrieve: async (id: string) => session(id) } }, invoices: { retrieve: invoice }, refunds: { create: refund }, subscriptions: { list, retrieve, search, cancel, update }, webhooks: { constructEvent: (body: string) => JSON.parse(body) } }
   return { db: null as unknown, customer, checkout, sessions, open, expire, payments, keys, refund, invoice, subs, list, retrieve, search, cancel, update, getStripeClient: vi.fn(() => stripe), deleteLogin: vi.fn() }
 })
@@ -151,6 +151,8 @@ const sendEvent = (id: string, type: string, object: Record<string, unknown>, cr
   billingWebhook(new NextRequest(url, { method: 'POST', headers: { 'stripe-signature': 'sig' }, body: JSON.stringify({ id, type, created, data: { object } }) }))
 const checkoutCompleted = (eventId: string, subscription: string, developerId = DEV, extra = {}) =>
   sendEvent(eventId, 'checkout.session.completed', { id: 'cs_1', mode: 'subscription', subscription, customer: H.subs.get(subscription)?.customer, amount_total: 0, metadata: { developerId, plan: 'scale' }, ...extra })
+
+const updated = (eventId: string) => sendEvent(eventId, 'customer.subscription.updated', { id: 'sub_1', status: 'active', metadata: { developerId: DEV, plan: 'scale' } })
 
 const addSub = (id: string, status = 'active', customer = 'cus_1') => H.subs.set(id, { id, customer, status, developer: DEV })
 const status = (id: string) => H.subs.get(id)?.status
@@ -469,18 +471,21 @@ describe('other requests at the same time', () => {
     await expectWiped()
   })
 
-  it('an event that waits for the row sees a deletion that was asked for meanwhile', async () => {
+  it.each([
+    ['checkout.session.completed', () => checkoutCompleted('evt_new', 'sub_new'), 'canceled'],
+    ['customer.subscription.updated', () => updated('evt_new'), 'active'],
+  ])('%s, if it waits for the row, sees a deletion that was asked for meanwhile', async (_type, send, after) => {
     await seed({ stripeSubscriptionId: null })
     await db.update(schema.developers).set({ tier: 'standard' })
     addSub('sub_new')
     let event: Promise<Response> | undefined
     await db.transaction(async (tx) => {
       await tx.update(schema.developers).set({ balanceCents: 5 }) // a sale
-      event = checkoutCompleted('evt_new', 'sub_new')
+      event = send()
       await untilItWaits(event)
       await db.insert(schema.complianceExports).values({ requestType: 'data-deletion', entityType: 'provider', entityId: DEV, status: 'pending' })
     })
-    expect([(await event)?.status, status('sub_new')]).toEqual([200, 'canceled'])
+    expect([(await event)?.status, status('sub_new')]).toEqual([200, after])
     expect(await developer()).toMatchObject({ tier: 'standard', stripeSubscriptionId: null, balanceCents: 5 })
   })
 
@@ -670,21 +675,96 @@ describe('an open checkout', () => {
   })
 
   it.each([
-    ['before the deletion was asked for, with a late event', { at: Date.now() - 3600_000 }, [PRICE, 0], 0],
-    ['after it, for nothing', { amount: 0 }, [], 0],
-    ['after it, by a bank debit that is still on its way', { isPaid: false }, [], 1],
-  ])('that is completed %s: the subscription is cancelled, and nothing is given back', async (_case, how, money, byHand) => {
+    ['before the deletion was asked for, with a late event', { at: Date.now() - 3600_000 }, [PRICE, 0]],
+    ['after it, for nothing', { amount: 0 }, []],
+  ])('that is completed %s: the subscription is cancelled, and nothing is given back', async (_case, how, money) => {
     const id = await start()
     H.open.mockResolvedValue({ data: [] })
     await deleteDeveloper(deleteRequest())
     expect([(await pay(id, how)()).status, status(`sub_new_${id}`), paidAndRefunded(id)]).toEqual([200, 'canceled', money])
-    expect(vi.mocked(logger.error).mock.calls.filter(([what]) => what === 'billing.account_deletion.refund_by_hand')).toHaveLength(byHand)
+    expect([H.refund.mock.calls.length, vi.mocked(logger.error).mock.calls]).toEqual([0, []])
+  })
+
+  // Stripe gives the time in whole seconds, and the request has a fraction.
+  it.each([['the second before the request', -1, 0], ['the second of the request', 0, PRICE], ['the second after the request', 1, PRICE]])('that is completed in %s: given back is what the rule says', async (_when, seconds, refunded) => {
+    const id = await start()
+    H.open.mockResolvedValue({ data: [] })
+    await deleteDeveloper(deleteRequest())
+    const second = Math.floor(Date.now() / 1000) - 60
+    for (const part of ['000', '001', '500', '999']) {
+      await db.update(schema.complianceExports).set({ createdAt: new Date(`${new Date(second * 1000).toISOString().slice(0, -4)}${part}Z`) })
+      await pay(id, { at: (second + seconds) * 1000 })()
+      expect(paidAndRefunded(id)).toEqual([PRICE, refunded])
+      H.keys.clear()
+      await db.delete(schema.processedWebhookEvents)
+    }
+  })
+
+  describe('that is completed after the deletion was asked for, with a bank debit that is still on its way', () => {
+    /** The money arrives. Gives a function that sends the event of that. */
+    const arrives = (id: string) => {
+      H.payments.set(`pi_in_${id}`, { paid: PRICE, refunded: 0 })
+      return () => sendEvent(`evt_paid_${id}`, 'invoice.paid', { id: `in_${id}` })
+    }
+    const completed = async () => {
+      const id = await start()
+      H.open.mockResolvedValue({ data: [] })
+      await deleteDeveloper(deleteRequest())
+      return { id, send: pay(id, { isPaid: false }) }
+    }
+
+    it('is given back once when it arrives, however often Stripe says so', async () => {
+      const { id, send } = await completed()
+      expect([(await send()).status, status(`sub_new_${id}`), H.refund.mock.calls.length]).toEqual([200, 'canceled', 0])
+      const paid = arrives(id)
+      for (let i = 0; i < 2; i++) expect([(await paid()).status, paidAndRefunded(id)]).toEqual([200, [PRICE, PRICE]])
+      expect([H.keys.size, vi.mocked(logger.error).mock.calls]).toEqual([1, []])
+    })
+    it('is given back if it arrives before the checkout event is handled', async () => {
+      const { id, send } = await completed()
+      const paid = arrives(id)
+      expect([(await paid()).status, H.refund.mock.calls.length]).toEqual([200, 0]) // nothing says yet that it is due
+      await send()
+      expect(paidAndRefunded(id)).toEqual([PRICE, PRICE])
+    })
+    it('is given back if it arrives while the checkout event looks at the invoice', async () => {
+      const { id, send } = await completed()
+      H.invoice.mockImplementationOnce(async (invoiceId) => {
+        const before = { id: invoiceId, payment_intent: `pi_${invoiceId}`, status: 'open', amount_paid: 0 }
+        expect((await arrives(id)()).status).toBe(200)
+        return before
+      })
+      await send()
+      expect(paidAndRefunded(id)).toEqual([PRICE, PRICE])
+    })
+    it.each([
+      ['Stripe fails to refund it at first', () => void H.refund.mockRejectedValueOnce(new Error('Stripe is down'))],
+      ['the answer to the refund is lost', () => void H.refund.mockImplementationOnce(async (...args) => Promise.reject([await REFUND(...args), new Error('no answer')][1]))],
+      ['the invoice cannot be read at first', () => void H.invoice.mockRejectedValueOnce(new Error('Stripe is down'))],
+    ])('is given back once when Stripe sends the event again, if %s', async (_case, arrange) => {
+      const { id, send } = await completed()
+      await send()
+      const paid = arrives(id)
+      arrange()
+      expect([(await paid()).status, (await paid()).status, paidAndRefunded(id)]).toEqual([500, 200, [PRICE, PRICE]])
+    })
+    it('is given back when Stripe sends the event again, if the server stopped before that', async () => {
+      const { id, send } = await completed()
+      await send()
+      const paid = arrives(id)
+      await db.insert(schema.processedWebhookEvents).values({ eventId: `evt_paid_${id}`, eventType: 'invoice.paid' })
+      expect([(await paid()).status, paidAndRefunded(id)]).toEqual([200, [PRICE, PRICE]])
+    })
+  })
+
+  it('whose payment belongs to an account that stays is never given back', async () => {
+    const id = await start()
+    await pay(id)()
+    expect([(await sendEvent('evt_paid', 'invoice.paid', { id: `in_${id}` })).status, H.invoice.mock.calls.length, paidAndRefunded(id)]).toEqual([200, 0, [PRICE, 0]])
   })
 })
 
 describe('late Stripe events', () => {
-  const updated = (eventId: string) => sendEvent(eventId, 'customer.subscription.updated', { id: 'sub_1', status: 'active', metadata: { developerId: DEV, plan: 'scale' } })
-
   it('subscription.updated changes a live account but not a deleted one', async () => {
     await seed()
     addSub('sub_1')

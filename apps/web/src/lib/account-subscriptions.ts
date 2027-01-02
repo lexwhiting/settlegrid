@@ -20,7 +20,6 @@ export const deletedDeveloperEmail = (developerId: string) => `deleted-${develop
  */
 export const isLeaving = (developerId: string) => sql<boolean>`(${developers.email} = ${deletedDeveloperEmail(developerId)}
   OR EXISTS (SELECT 1 FROM compliance_exports c WHERE c.entity_id = ${developerId} AND c.request_type = 'data-deletion' AND c.status <> 'completed'))`
-export const developerIsStaying = (developerId: string) => sql`NOT ${isLeaving(developerId)}`
 
 /**
  * Each Stripe customer of the account is written down with the events, under this id: when it is created, and when one of its
@@ -58,10 +57,10 @@ export async function customerOfCheckout({ customer }: Stripe.Checkout.Session, 
 }
 
 /**
- * Writes the customer of a completed checkout down, and changes the row unless the account is being deleted, or is deleted.
+ * Writes the customer, if there is one, down, and changes the row unless the account is being deleted, or is deleted.
  * Both with the row locked, so it waits for a wipe that is running, and a deletion that was asked for while it waited counts.
  */
-export async function addSubscription(developerId: string, customerId: string | null, change: (tx: Transaction) => Promise<unknown>): Promise<'active' | 'leaving' | 'unknown'> {
+export async function changeRowIfStaying(developerId: string, customerId: string | null, change: (tx: Transaction) => Promise<unknown>): Promise<'active' | 'leaving' | 'unknown'> {
   return db.transaction(async (tx) => {
     const account = await lockAccount(tx, developerId)
     if (!account) return 'unknown'
@@ -108,11 +107,12 @@ export async function callIfStaying<T>(developerId: string, call: (options: Stri
 }
 
 /**
- * Whether the event is a completed plan checkout of an account that is deleted, or being deleted. Then it is handled again
- * each time it comes: the server can stop after it noted the event and before it cancelled the subscription, and Stripe
- * sends an event again that got no answer.
+ * Whether the event is a completed plan checkout of an account that is deleted, or being deleted, or the payment of one that is
+ * to be given back. Then it is handled again each time it comes: the server can stop after it noted the event and before it
+ * cancelled the subscription or made the refund, and Stripe sends an event again that got no answer.
  */
-export async function isCheckoutOfLeaving(event: Stripe.Event): Promise<boolean> {
+export async function isForLeaving(event: Stripe.Event): Promise<boolean> {
+  if (event.type === 'invoice.paid') return isRefundDue(event.data.object.id)
   const session = event.type === 'checkout.session.completed' ? event.data.object : undefined
   const developerId = session?.mode === 'subscription' && session.metadata?.developerId
   if (!developerId) return false
@@ -294,9 +294,12 @@ export async function assertNoSubscriptions(account: Account): Promise<void> {
   if (ids.size > 0) throw new Error(`Subscriptions or checkouts were added during the deletion: ${[...ids].join(', ')}`)
 }
 
+/** Written down, under this id, before the invoice is read: so one that is paid meanwhile, or days later, is given back too. */
+const refundDueId = (invoiceId: string) => `plan-refund-due:${invoiceId}`
+
 /**
  * Gives back what a plan checkout took, if it was completed after the deletion of the account was asked for. `completedAt` is in
- * seconds, as Stripe has it. Safe to repeat: Stripe makes one refund for a checkout, and one that is refunded already counts as done.
+ * whole seconds, as Stripe has it. One in the same second as the request can be from just before it, and is given back too.
  */
 export async function refundIfLate(developerId: string, session: Stripe.Checkout.Session, completedAt: number): Promise<void> {
   const [{ askedAt }] = await db
@@ -304,19 +307,34 @@ export async function refundIfLate(developerId: string, session: Stripe.Checkout
     .from(complianceExports)
     .where(and(eq(complianceExports.entityId, developerId), eq(complianceExports.requestType, 'data-deletion')))
   if (askedAt === null || completedAt + 1 <= askedAt || session.amount_total === 0) return
-  const run = stripeCalls(CALL_MS)
   const invoiceId = typeof session.invoice === 'string' ? session.invoice : session.invoice?.id
-  const invoice = invoiceId ? await run((options) => getStripeClient().invoices.retrieve(invoiceId, {}, options)) : null
+  if (!invoiceId) return logger.error('billing.account_deletion.refund_by_hand', { sessionId: session.id })
+  await db.insert(processedWebhookEvents).values({ eventId: refundDueId(invoiceId), source: 'settlegrid', eventType: 'plan.refund_due' }).onConflictDoNothing()
+  await refundDue(invoiceId)
+}
+
+/** Whether the payment of this invoice is to be given back. */
+async function isRefundDue(invoiceId: string): Promise<boolean> {
+  const id = processedWebhookEvents.eventId
+  return (await db.select({ id }).from(processedWebhookEvents).where(eq(id, refundDueId(invoiceId)))).length > 0
+}
+
+/**
+ * Gives the payment of an invoice back, if that is due and it has been paid: a bank debit takes days, and Stripe sends `invoice.paid`
+ * then. Safe to repeat: Stripe makes one refund for an invoice, and one that is refunded already counts as done.
+ */
+export async function refundDue(invoiceId: string): Promise<void> {
+  if (!(await isRefundDue(invoiceId))) return
+  const run = stripeCalls(CALL_MS)
+  const invoice = await run((options) => getStripeClient().invoices.retrieve(invoiceId, {}, options))
+  if (invoice && invoice.status !== 'paid') return logger.info('billing.account_deletion.refund_waits_for_payment', { invoiceId })
+  if (invoice?.amount_paid === 0) return
   const payment = typeof invoice?.payment_intent === 'string' ? invoice.payment_intent : invoice?.payment_intent?.id
-  const details = { developerId, sessionId: session.id, invoiceId }
-  if (!payment || !invoice?.amount_paid) {
-    logger.error('billing.account_deletion.refund_by_hand', details) // for example a bank debit that is still on its way
-    return
-  }
+  if (!payment) return logger.error('billing.account_deletion.refund_by_hand', { invoiceId })
   try {
-    await run((options) => getStripeClient().refunds.create({ payment_intent: payment, reason: 'requested_by_customer', metadata: { developerId } }, { ...options, idempotencyKey: `late-plan-checkout:${session.id}` }))
+    await run((options) => getStripeClient().refunds.create({ payment_intent: payment, reason: 'requested_by_customer' }, { ...options, idempotencyKey: `late-plan-invoice:${invoiceId}` }))
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code !== 'charge_already_refunded') throw err
   }
-  logger.warn('billing.account_deletion.late_checkout_refunded', details)
+  logger.warn('billing.account_deletion.late_checkout_refunded', { invoiceId })
 }

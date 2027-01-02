@@ -633,6 +633,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
   })
 
   it('handles customer.subscription.updated event', async () => {
+    mockDb.where.mockReturnValueOnce(mockDb).mockReturnValueOnce([{ isLeaving: false }]) // the account
     mockStripeWebhooks.constructEvent.mockReturnValueOnce({
       type: 'customer.subscription.updated',
       data: {

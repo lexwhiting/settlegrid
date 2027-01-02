@@ -14,7 +14,7 @@ import {
   sendEmail,
 } from '@/lib/email'
 import { getStripeClient } from '@/lib/rails'
-import { addSubscription, cancelSubscriptions, customerOfCheckout, developerIsStaying, isCheckoutOfLeaving, refundIfLate } from '@/lib/account-subscriptions'
+import { cancelSubscriptions, changeRowIfStaying, customerOfCheckout, isForLeaving, refundDue, refundIfLate } from '@/lib/account-subscriptions'
 
 /** Valid paid plan tiers that map from Stripe subscription metadata.
  * 'starter' and 'growth' are legacy tiers — mapped to 'builder' internally. */
@@ -63,6 +63,13 @@ async function lookupConsumerAndTool(
     return null
   }
 }
+
+/** Takes the note off that the event was handled, so that it is when Stripe sends it again. */
+const forget = (event: Stripe.Event) =>
+  db
+    .delete(processedWebhookEvents)
+    .where(eq(processedWebhookEvents.eventId, event.id))
+    .catch((delErr) => logger.error('stripe.webhook.dedup_delete_failed', { eventId: event.id, eventType: event.type }, delErr as Error))
 
 export async function POST(request: NextRequest) {
   try {
@@ -118,7 +125,7 @@ export async function POST(request: NextRequest) {
         .onConflictDoNothing({ target: processedWebhookEvents.eventId })
         .returning({ eventId: processedWebhookEvents.eventId })
 
-      if (insertedRows.length === 0 && !(await isCheckoutOfLeaving(event))) {
+      if (insertedRows.length === 0 && !(await isForLeaving(event))) {
         logger.info('stripe.webhook.duplicate_event_skipped', {
           eventId: event.id,
           eventType: event.type,
@@ -158,7 +165,7 @@ export async function POST(request: NextRequest) {
             // rolls the write back instead of deleting-after-commit (DC-06).
             try {
               const customerId = await customerOfCheckout(session, subscriptionId)
-              const result = await addSubscription(developerId, customerId, async (tx) => {
+              const result = await changeRowIfStaying(developerId, customerId, async (tx) => {
                 await tx
                   .update(developers)
                   .set({
@@ -185,16 +192,7 @@ export async function POST(request: NextRequest) {
                 logger.warn('stripe.webhook.subscription_developer_not_found', { developerId, subscriptionId }) // not ours to cancel
               }
             } catch (handlerErr) {
-              await db
-                .delete(processedWebhookEvents)
-                .where(eq(processedWebhookEvents.eventId, event.id))
-                .catch((delErr) => {
-                  logger.error(
-                    'stripe.webhook.dedup_delete_failed',
-                    { eventId: event.id, eventType: event.type },
-                    delErr as Error,
-                  )
-                })
+              await forget(event)
               throw handlerErr
             }
           } else {
@@ -532,23 +530,27 @@ export async function POST(request: NextRequest) {
 
         if (developerId && isValidPaidTier(plan)) {
           const normalizedTier = normalizeTier(plan)
-          // A late event must not put a paid tier back on a deleted account.
-          const updated = await db
-            .update(developers)
-            .set({
-              tier: normalizedTier,
-              // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
-              updatedAt: new Date(),
-            })
-            .where(and(eq(developers.id, developerId), developerIsStaying(developerId)))
-            .returning({ id: developers.id })
+          // A late event must not put a paid tier back on a deleted account, or on one that is being deleted.
+          const result = await changeRowIfStaying(developerId, null, (tx) =>
+            tx
+              .update(developers)
+              .set({
+                tier: normalizedTier,
+                // Progressive take rate — calculated dynamically at payout time. See lib/pricing.ts
+                updatedAt: new Date(),
+              })
+              .where(eq(developers.id, developerId)),
+          ).catch(async (handlerErr) => {
+            await forget(event)
+            throw handlerErr
+          })
 
           logger.info('stripe.webhook.subscription_updated', {
             developerId,
             plan: normalizedTier,
             subscriptionId: subscription.id,
             status: subscription.status,
-            isLiveDeveloper: updated.length > 0,
+            isLiveDeveloper: result === 'active',
           })
         } else {
           logger.info('stripe.webhook.subscription_updated_no_action', {
@@ -557,6 +559,16 @@ export async function POST(request: NextRequest) {
             hasDeveloperId: !!developerId,
             plan,
           })
+        }
+        break
+      }
+
+      case 'invoice.paid': {
+        try {
+          await refundDue(event.data.object.id)
+        } catch (handlerErr) {
+          await forget(event)
+          throw handlerErr
         }
         break
       }
