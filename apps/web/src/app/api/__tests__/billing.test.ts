@@ -531,6 +531,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
           id: 'cs_sub_123',
           mode: 'subscription',
           subscription: 'sub_test_123',
+          customer: 'cus_test_123',
           metadata: {
             developerId: 'dev-123',
             plan: 'builder',
@@ -572,6 +573,7 @@ describe('Webhook (POST /api/billing/webhook)', () => {
           id: 'cs_sub_legacy',
           mode: 'subscription',
           subscription: 'sub_legacy_123',
+          customer: 'cus_legacy_123',
           metadata: {
             developerId: 'dev-456',
             plan: 'starter',

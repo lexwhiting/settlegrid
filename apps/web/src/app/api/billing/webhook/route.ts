@@ -14,7 +14,7 @@ import {
   sendEmail,
 } from '@/lib/email'
 import { getStripeClient } from '@/lib/rails'
-import { addSubscription, cancelSubscriptions, developerIsStaying, isCheckoutOfLeaving } from '@/lib/account-subscriptions'
+import { addSubscription, cancelSubscriptions, customerOfCheckout, developerIsStaying, isCheckoutOfLeaving, refundIfLate } from '@/lib/account-subscriptions'
 
 /** Valid paid plan tiers that map from Stripe subscription metadata.
  * 'starter' and 'growth' are legacy tiers — mapped to 'builder' internally. */
@@ -157,7 +157,8 @@ export async function POST(request: NextRequest) {
             // retry); the logger.info goes INSIDE so a throwing log-meta
             // rolls the write back instead of deleting-after-commit (DC-06).
             try {
-              const result = await addSubscription(developerId, subscriptionId, async (tx) => {
+              const customerId = await customerOfCheckout(session, subscriptionId)
+              const result = await addSubscription(developerId, customerId, async (tx) => {
                 await tx
                   .update(developers)
                   .set({
@@ -175,8 +176,10 @@ export async function POST(request: NextRequest) {
                 })
               })
               if (result === 'leaving') {
-                // The deletion may have looked already, so it is ended here. If Stripe fails, the event is replayed.
-                await cancelSubscriptions({ developerId, subscriptionId })
+                // The deletion may have looked already, so it is ended here, and what it cost is given back if it was paid after
+                // the deletion was asked for. If Stripe fails, the event is replayed.
+                await cancelSubscriptions({ developerId, customerId, subscriptionId })
+                await refundIfLate(developerId, session, event.created)
                 logger.warn('stripe.webhook.subscription_ended_for_deleted_developer', { developerId, subscriptionId })
               } else if (result === 'unknown') {
                 logger.warn('stripe.webhook.subscription_developer_not_found', { developerId, subscriptionId }) // not ours to cancel

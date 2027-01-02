@@ -68,7 +68,7 @@ vi.mock('@/lib/db/schema', () => ({
   },
 }))
 vi.mock('@/lib/account-subscriptions', () => ({
-  AccountClosing: class extends Error {}, isLeaving: () => false, developerIsStaying: () => true,
+  AccountClosing: class extends Error {}, isLeaving: () => false, noteCustomer: vi.fn(),
   callIfStaying: (_developerId: string, call: (options: object) => unknown) => call({ timeout: 8_000 }),
 }))
 vi.mock('@/lib/middleware/auth', () => ({

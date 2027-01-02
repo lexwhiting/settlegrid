@@ -1,12 +1,13 @@
 /**
- * Plan subscriptions and account deletion: ends a developer's Stripe subscriptions, and tells a deleted row from a live one.
+ * Plan subscriptions and account deletion: ends a developer's Stripe subscriptions and open checkouts, gives back what a checkout
+ * took after the deletion was asked for, and tells a deleted row from a live one.
  *
  * SERVER-ONLY: reaches Stripe through the shared client in lib/rails.ts.
  */
-import { eq, sql } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { db } from '@/lib/db'
-import { developers, processedWebhookEvents } from '@/lib/db/schema'
+import { complianceExports, developers, processedWebhookEvents } from '@/lib/db/schema'
 import { logger } from '@/lib/logger'
 import { getStripeClient } from '@/lib/rails'
 
@@ -22,12 +23,15 @@ export const isLeaving = (developerId: string) => sql<boolean>`(${developers.ema
 export const developerIsStaying = (developerId: string) => sql`NOT ${isLeaving(developerId)}`
 
 /**
- * Each subscription of a completed checkout is written down with the events, under this id. The deletion looks at all of
- * them, so it can't be completed while one still runs, also if a later event has replaced it in the row.
+ * Each Stripe customer of the account is written down with the events, under this id: when it is created, and when one of its
+ * checkouts is completed. The deletion looks at all of them, also if a later one has replaced it in the row. An account has
+ * few, however many subscriptions it had.
  */
-const notedId = (developerId: string, subscriptionId = '') => `plan-subscription:${developerId}:${subscriptionId}`
+const notedId = (developerId: string, customerId = '') => `plan-customer:${developerId}:${customerId}`
+export const noteCustomer = (tx: Transaction, developerId: string, customerId: string) =>
+  tx.insert(processedWebhookEvents).values({ eventId: notedId(developerId, customerId), source: 'settlegrid', eventType: 'plan.customer' }).onConflictDoNothing()
 /** As a column of a select: those that are written down, with commas. */
-export const notedSubscriptions = (developerId: string) => sql<string | null>`(SELECT string_agg(split_part(e.event_id, ':', 3), ',')
+export const notedCustomers = (developerId: string) => sql<string | null>`(SELECT string_agg(split_part(e.event_id, ':', 3), ',')
   FROM processed_webhook_events e WHERE starts_with(e.event_id, ${notedId(developerId)}))`
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
@@ -40,22 +44,28 @@ const isRow = (developerId: string) => eq(developers.id, developerId)
 export async function lockAccount(tx: Transaction, developerId: string) {
   await tx.select({ id: developers.id }).from(developers).where(isRow(developerId)).for('update')
   const [account] = await tx
-    .select({ isLeaving: isLeaving(developerId), customerId: developers.stripeCustomerId, subscriptionId: developers.stripeSubscriptionId, noted: notedSubscriptions(developerId) })
+    .select({ isLeaving: isLeaving(developerId), customerId: developers.stripeCustomerId, subscriptionId: developers.stripeSubscriptionId, noted: notedCustomers(developerId) })
     .from(developers)
     .where(isRow(developerId))
   return account
 }
 
+/** The customer of a completed plan checkout. Stripe names it in the event. If it doesn't, the subscription has it. */
+export async function customerOfCheckout({ customer }: Stripe.Checkout.Session, subscriptionId: string): Promise<string | null> {
+  if (customer) return typeof customer === 'string' ? customer : customer.id
+  const found = await stripeCalls(CALL_MS)((options) => getStripeClient().subscriptions.retrieve(subscriptionId, {}, options))
+  return customersOf([found])[0] ?? null
+}
+
 /**
- * Writes the subscription down, and changes the row unless the account is being deleted, or is deleted. Both with the row
- * locked, so it waits for a wipe that is running, and a deletion that was asked for while it waited counts.
+ * Writes the customer of a completed checkout down, and changes the row unless the account is being deleted, or is deleted.
+ * Both with the row locked, so it waits for a wipe that is running, and a deletion that was asked for while it waited counts.
  */
-export async function addSubscription(developerId: string, subscriptionId: string, change: (tx: Transaction) => Promise<unknown>): Promise<'active' | 'leaving' | 'unknown'> {
+export async function addSubscription(developerId: string, customerId: string | null, change: (tx: Transaction) => Promise<unknown>): Promise<'active' | 'leaving' | 'unknown'> {
   return db.transaction(async (tx) => {
     const account = await lockAccount(tx, developerId)
     if (!account) return 'unknown'
-    const note = { eventId: notedId(developerId, subscriptionId), eventType: 'plan.subscription' }
-    await tx.insert(processedWebhookEvents).values(note).onConflictDoNothing()
+    if (customerId) await noteCustomer(tx, developerId, customerId)
     if (account.isLeaving) return 'leaving'
     await change(tx)
     return 'active'
@@ -83,10 +93,16 @@ export async function changePlanIfStaying(developerId: string, change: (tx: Tran
 /** Thrown instead of starting a plan. */
 export class AccountClosing extends Error {}
 
-/** Runs one Stripe call for a new plan in the same way. A deletion waits for it, so it gets one attempt of at most 8 seconds. */
-export async function callIfStaying<T>(developerId: string, call: (options: Stripe.RequestOptions) => Promise<T>): Promise<T> {
+/**
+ * Runs one Stripe call for a new plan in the same way, and stores its answer with it. A deletion waits for it, so it gets one
+ * attempt of at most 8 seconds.
+ */
+export async function callIfStaying<T>(developerId: string, call: (options: Stripe.RequestOptions) => Promise<T>, store?: (tx: Transaction, answer: T) => Promise<unknown>): Promise<T> {
   const answers: T[] = []
-  const isCalled = await changePlanIfStaying(developerId, async () => answers.push(await call({ timeout: CALL_MS, maxNetworkRetries: 0 })))
+  const isCalled = await changePlanIfStaying(developerId, async (tx) => {
+    answers.push(await call({ timeout: CALL_MS, maxNetworkRetries: 0 }))
+    await store?.(tx, answers[0])
+  })
   if (!isCalled) throw new AccountClosing()
   return answers[0]
 }
@@ -111,18 +127,24 @@ export async function isCheckoutOfLeaving(event: Stripe.Event): Promise<boolean>
  */
 const BUDGET_MS = 25_000
 const CALL_MS = 8_000
+/** So many calls at a time. Stripe refuses calls above a rate, which is shared with everything else that we ask it. */
+const AT_ONCE = 10
+const FIRST_WAIT_MS = 250
+const isRateLimited = (err: unknown) => (err as { statusCode?: unknown } | null)?.statusCode === 429
 
 /** Every status of a subscription that has not ended. */
 const RUNNING = ['active', 'trialing', 'past_due', 'unpaid', 'paused', 'incomplete'] as const
 const runningIn = (found: Found) => found.flatMap((s) => (s && s.status !== 'canceled' && s.status !== 'incomplete_expired' ? [s.id] : []))
 
 /**
- * Gives a function that runs Stripe calls until the time is up, and then throws.
- * An object Stripe no longer has gives null, any other error is thrown.
+ * Gives a function that runs Stripe calls, a few at a time, until the time is up, and then throws. One that Stripe refuses
+ * because there are too many is made again, later each time. An object Stripe no longer has gives null, any other error is thrown.
  */
 function stripeCalls(budgetMs: number) {
   const deadline = Date.now() + budgetMs
-  return async <T>(call: (options: Stripe.RequestOptions) => Promise<T>): Promise<T | null> => {
+  const waiting: (() => void)[] = []
+  let free = AT_ONCE
+  const attempt = async <T>(call: (options: Stripe.RequestOptions) => Promise<T>): Promise<T | null> => {
     const timeout = Math.min(CALL_MS, deadline - Date.now())
     if (timeout <= 0) throw new Error('No time left to end the subscriptions; a retry ends the others')
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -139,11 +161,29 @@ function stripeCalls(budgetMs: number) {
       clearTimeout(timer)
     }
   }
+  return async <T>(call: (options: Stripe.RequestOptions) => Promise<T>): Promise<T | null> => {
+    if (free > 0) free--
+    else await new Promise<void>((next) => waiting.push(next))
+    try {
+      for (let wait = FIRST_WAIT_MS; ; wait *= 2) {
+        try {
+          return await attempt(call)
+        } catch (err) {
+          if (!isRateLimited(err) || Date.now() + wait >= deadline) throw err
+          await new Promise((resolve) => setTimeout(resolve, wait))
+        }
+      }
+    } finally {
+      const next = waiting.shift()
+      if (next) next()
+      else free++
+    }
+  }
 }
 
 type Run = ReturnType<typeof stripeCalls>
 type Found = (Stripe.Subscription | null)[]
-/** `noted`: what `notedSubscriptions` gives. */
+/** `noted`: what `notedCustomers` gives. */
 type Account = { developerId: string; customerId?: string | null; subscriptionId?: string | null; noted?: string | null }
 
 /**
@@ -161,27 +201,49 @@ async function* searchOurs(developerId: string, run: Run, status?: string) {
   } while (page)
 }
 
-/** Those we know: the stored one, and the ones of completed checkouts. */
-function retrieveKnown({ subscriptionId, noted }: Account, run: Run): Promise<Found> {
-  const ids = [...new Set([subscriptionId, ...(noted?.split(',') ?? [])])].filter((id) => typeof id === 'string')
-  return Promise.all(ids.map((id) => run((options) => getStripeClient().subscriptions.retrieve(id, {}, options))))
+/** The stored one. */
+async function retrieveStored({ subscriptionId }: Account, run: Run): Promise<Found> {
+  return subscriptionId ? [await run((options) => getStripeClient().subscriptions.retrieve(subscriptionId, {}, options))] : []
 }
 
-/** The customers of these subscriptions, ended or not, and the stored customer. */
-function customersOf(found: Found, customerId?: string | null): string[] {
+/** The customers of these subscriptions, ended or not, and those we know: the stored one, and the ones that are written down. */
+function customersOf(found: Found, { customerId, noted }: Partial<Account> = {}): string[] {
   const owners = found.map((s) => (typeof s?.customer === 'string' ? s.customer : s?.customer.id))
-  return [...new Set([customerId, ...owners])].filter((id) => typeof id === 'string')
+  return [...new Set([customerId, ...(noted?.split(',') ?? []), ...owners])].filter((id) => typeof id === 'string')
 }
 
-/** Up to 100 per status of each customer, asked for at the same time. Ended ones don't take up room. */
+/** Of each customer, the running ones of the first page that has any. Stripe leaves out cancelled ones, but not those that expired. */
 async function listRunning(customers: string[], run: Run): Promise<string[]> {
-  const calls = customers.flatMap((customer) => RUNNING.map((status) => ({ customer, status, limit: 100 })))
-  const pages = await Promise.all(calls.map((params) => run((options) => getStripeClient().subscriptions.list(params, options))))
+  const found = customers.map(async (customer) => {
+    for (let after: string | undefined; ; ) {
+      const page = await run((options) => getStripeClient().subscriptions.list({ customer, limit: 100, starting_after: after }, options))
+      const ids = runningIn(page?.data ?? [])
+      if (ids.length > 0 || !page?.has_more) return ids
+      after = page.data[page.data.length - 1].id
+    }
+  })
+  return (await Promise.all(found)).flat()
+}
+
+/** The checkouts of these customers that can still be paid, up to 100 of each. */
+async function listOpenCheckouts(customers: string[], run: Run): Promise<string[]> {
+  const pages = await Promise.all(customers.map((customer) => run((options) => getStripeClient().checkout.sessions.list({ customer, status: 'open', limit: 100 }, options))))
   return pages.flatMap((page) => page?.data.map(({ id }) => id) ?? [])
 }
 
+/** Ends a checkout, so that it can't be paid any more. Stripe refuses that for one that is completed or has expired: then it counts as done. */
+async function closeCheckout(id: string, run: Run) {
+  try {
+    await run((options) => getStripeClient().checkout.sessions.expire(id, {}, options))
+  } catch (err) {
+    const session = await run((options) => getStripeClient().checkout.sessions.retrieve(id, {}, options))
+    if (session?.status === 'open') throw err
+  }
+}
+
 /**
- * Cancels, immediately and without a refund, every subscription of this account that has not ended, until Stripe has none left.
+ * Ends every open checkout of this account, and cancels, immediately and without a refund, every subscription that has not
+ * ended, until Stripe has none left. A checkout that is paid in between leaves a subscription, which `assertNoSubscriptions` finds.
  *
  * Each step cancels what it finds before the next one looks for more: first those we know and all others of their customers
  * and of the stored customer, then those that a search shows as running, then the customers of the ended ones, page by
@@ -200,21 +262,25 @@ export async function cancelSubscriptions(account: Account): Promise<void> {
       logger.info('billing.account_deletion.subscription_ended', { subscriptionId: id })
     }
   }
-  const cancelWithCustomers = async (found: Found, customerId?: string | null) => {
+  const cancelWithCustomers = async (found: Found, known?: Account) => {
     await cancel(runningIn(found).filter((id) => !cancelled.has(id))) // a search can be behind
-    const customers = customersOf(found, customerId).filter((id) => !emptied.has(id))
-    for (let ids = await listRunning(customers, run); ids.length > 0; ids = await listRunning(customers, run)) await cancel(ids)
+    const customers = customersOf(found, known).filter((id) => !emptied.has(id))
+    const look = () => Promise.all([listRunning(customers, run), listOpenCheckouts(customers, run)])
+    for (let [ids, open] = await look(); ids.length + open.length > 0; [ids, open] = await look()) {
+      for (const id of open) await closeCheckout(id, run)
+      await cancel(ids)
+    }
     customers.forEach((id) => emptied.add(id))
   }
 
   const search = Promise.all(RUNNING.map(async (status) => (await searchOurs(account.developerId, run, status).next()).value ?? []))
   search.catch(() => {}) // thrown below, after those we know are cancelled
-  await cancelWithCustomers(await retrieveKnown(account, run), account.customerId)
+  await cancelWithCustomers(await retrieveStored(account, run), account)
   await cancelWithCustomers((await search).flat())
   for await (const page of searchOurs(account.developerId, run)) await cancelWithCustomers(page)
 }
 
-/** Throws if Stripe has a subscription of this account that has not ended, or can't tell in time. */
+/** Throws if Stripe has a subscription of this account that has not ended, or a checkout that is open, or can't tell in time. */
 export async function assertNoSubscriptions(account: Account): Promise<void> {
   const run = stripeCalls(CALL_MS)
   const searchAll = async () => {
@@ -222,7 +288,35 @@ export async function assertNoSubscriptions(account: Account): Promise<void> {
     for await (const page of searchOurs(account.developerId, run)) all.push(...page)
     return all
   }
-  const [known, ours] = await Promise.all([retrieveKnown(account, run), searchAll()])
-  const ids = [...new Set([...runningIn(known), ...(await listRunning(customersOf([...known, ...ours], account.customerId), run))])]
-  if (ids.length > 0) throw new Error(`Subscriptions were added during the deletion: ${ids.join(', ')}`)
+  const [stored, ours] = await Promise.all([retrieveStored(account, run), searchAll()])
+  const customers = customersOf([...stored, ...ours], account)
+  const ids = new Set([...runningIn(stored), ...(await Promise.all([listRunning(customers, run), listOpenCheckouts(customers, run)])).flat()])
+  if (ids.size > 0) throw new Error(`Subscriptions or checkouts were added during the deletion: ${[...ids].join(', ')}`)
+}
+
+/**
+ * Gives back what a plan checkout took, if it was completed after the deletion of the account was asked for. `completedAt` is in
+ * seconds, as Stripe has it. Safe to repeat: Stripe makes one refund for a checkout, and one that is refunded already counts as done.
+ */
+export async function refundIfLate(developerId: string, session: Stripe.Checkout.Session, completedAt: number): Promise<void> {
+  const [{ askedAt }] = await db
+    .select({ askedAt: sql<number | null>`extract(epoch FROM min(${complianceExports.createdAt}))::float8` })
+    .from(complianceExports)
+    .where(and(eq(complianceExports.entityId, developerId), eq(complianceExports.requestType, 'data-deletion')))
+  if (askedAt === null || completedAt + 1 <= askedAt || session.amount_total === 0) return
+  const run = stripeCalls(CALL_MS)
+  const invoiceId = typeof session.invoice === 'string' ? session.invoice : session.invoice?.id
+  const invoice = invoiceId ? await run((options) => getStripeClient().invoices.retrieve(invoiceId, {}, options)) : null
+  const payment = typeof invoice?.payment_intent === 'string' ? invoice.payment_intent : invoice?.payment_intent?.id
+  const details = { developerId, sessionId: session.id, invoiceId }
+  if (!payment || !invoice?.amount_paid) {
+    logger.error('billing.account_deletion.refund_by_hand', details) // for example a bank debit that is still on its way
+    return
+  }
+  try {
+    await run((options) => getStripeClient().refunds.create({ payment_intent: payment, reason: 'requested_by_customer', metadata: { developerId } }, { ...options, idempotencyKey: `late-plan-checkout:${session.id}` }))
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'charge_already_refunded') throw err
+  }
+  logger.warn('billing.account_deletion.late_checkout_refunded', details)
 }

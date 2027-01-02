@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server'
 import { z } from 'zod'
-import { and, eq } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import { db } from '@/lib/db'
 import { developers } from '@/lib/db/schema'
 import { requireDeveloper } from '@/lib/middleware/auth'
@@ -8,7 +8,7 @@ import { parseBody, successResponse, errorResponse, ParseBodyError } from '@/lib
 import { getAppUrl } from '@/lib/env'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
-import { AccountClosing, callIfStaying, developerIsStaying, isLeaving } from '@/lib/account-subscriptions'
+import { AccountClosing, callIfStaying, isLeaving, noteCustomer } from '@/lib/account-subscriptions'
 import { getStripeClient } from '@/lib/rails'
 import { withAutomaticTax } from '@/lib/stripe-tax'
 
@@ -135,7 +135,7 @@ export async function POST(request: NextRequest) {
     const stripe = getStripeClient()
     let stripeCustomerId = developer.stripeCustomerId
     // A deletion of the account waits for each Stripe call. If it came before the call, the call isn't made.
-    const ifStaying = <T>(call: Parameters<typeof callIfStaying<T>>[1]) => callIfStaying(auth.id, call)
+    const ifStaying = <T>(...work: [Parameters<typeof callIfStaying<T>>[1], Parameters<typeof callIfStaying<T>>[2]?]) => callIfStaying(auth.id, ...work)
 
     // Create or reuse Stripe customer
     if (!stripeCustomerId) {
@@ -158,13 +158,11 @@ export async function POST(request: NextRequest) {
               },
             }
           : {}),
-      }, options))
+      }, options), async (tx, { id }) => {
+        await tx.update(developers).set({ stripeCustomerId: id }).where(eq(developers.id, auth.id))
+        await noteCustomer(tx, auth.id, id)
+      })
       stripeCustomerId = customer.id
-
-      await db
-        .update(developers)
-        .set({ stripeCustomerId })
-        .where(and(eq(developers.id, auth.id), developerIsStaying(auth.id)))
     } else if (body.billing_address) {
       // Re-using an existing Stripe Customer — update its address so
       // Stripe Tax uses the freshly-collected value. A customer who

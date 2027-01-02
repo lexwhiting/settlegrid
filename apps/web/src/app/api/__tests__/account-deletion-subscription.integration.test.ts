@@ -1,13 +1,14 @@
 /**
  * Deleting an account ends its plan subscription at Stripe.
  *
- * Runs the real account routes, data-retention cron, billing webhook, change-plan and subscribe on pglite, with the schema's
- * tables. Stripe is a small in-memory stand-in; the login service, rate limiting, email, audit and logging are mocked.
+ * Runs the real account routes, data-retention cron, billing webhook, change-plan and subscribe on a PostgreSQL server of its
+ * own, with the schema's tables, so requests at the same time have a connection each. Stripe is a small in-memory stand-in; the login service, rate limiting, email, audit and logging are mocked.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
-import { drizzle } from 'drizzle-orm/pglite'
-import { eq, is, SQL } from 'drizzle-orm'
+import { drizzle as drizzleInProcess } from 'drizzle-orm/pglite'
+import { drizzle } from 'drizzle-orm/postgres-js'
+import { eq, is, sql, SQL } from 'drizzle-orm'
 import { getTableConfig, PgDialect, PgTable } from 'drizzle-orm/pg-core'
 import { NextRequest } from 'next/server'
 
@@ -42,9 +43,32 @@ const H = vi.hoisted(() => {
     return Object.assign(get(id), { price: items[0].price, metadata })
   })
   const customer = vi.fn(async () => ({ id: 'cus_1' }))
-  const checkout = vi.fn(async () => ({ id: 'cs_1', url: 'https://checkout.example' }))
-  const stripe = { customers: { create: customer, update: customer }, checkout: { sessions: { create: checkout } }, subscriptions: { list, retrieve, search, cancel, update }, webhooks: { constructEvent: (body: string) => JSON.parse(body) } }
-  return { db: null as unknown, customer, checkout, subs, list, retrieve, search, cancel, update, getStripeClient: vi.fn(() => stripe), deleteLogin: vi.fn() }
+  // A checkout that is open can be paid: then it has a subscription and an invoice, whose payment can be refunded.
+  const sessions = new Map<string, { id: string; customer: string; status: string; subscription?: string; invoice?: string }>()
+  const session = (id: string) => sessions.get(id) ?? (() => { throw missing() })()
+  const checkout = vi.fn(async ({ customer: of }: { customer: string }) => {
+    const id = `cs_${sessions.size + 1}`
+    sessions.set(id, { id, customer: of, status: 'open' })
+    return { id, url: `https://checkout.example/${id}` }
+  })
+  const open = vi.fn(async (params: { customer: string; status: string }) => ({ data: [...sessions.values()].filter((s) => s.customer === params.customer && s.status === params.status).slice(0, 2) }))
+  const expire = vi.fn(async (id: string) => {
+    if (session(id).status !== 'open') throw Object.assign(new Error('Only open checkouts can be expired'), { type: 'StripeInvalidRequestError', statusCode: 400 })
+    return Object.assign(session(id), { status: 'expired' })
+  })
+  const payments = new Map<string, { paid: number; refunded: number }>()
+  const keys = new Map<string, object>()
+  const refund = vi.fn(async ({ payment_intent: id }: { payment_intent: string }, { idempotencyKey }: { idempotencyKey: string }) => {
+    const payment = payments.get(id)!
+    if (keys.has(idempotencyKey)) return keys.get(idempotencyKey)!
+    if (payment.refunded === payment.paid) throw Object.assign(new Error('Charge has already been refunded'), { code: 'charge_already_refunded', statusCode: 400 })
+    payment.refunded = payment.paid
+    keys.set(idempotencyKey, { id: `re_${id}` })
+    return keys.get(idempotencyKey)!
+  })
+  const invoice = vi.fn(async (id: string) => ({ id, payment_intent: `pi_${id}`, amount_paid: payments.get(`pi_${id}`)?.paid ?? 0 }))
+  const stripe = { customers: { create: customer, update: customer }, checkout: { sessions: { create: checkout, list: open, expire, retrieve: async (id: string) => session(id) } }, invoices: { retrieve: invoice }, refunds: { create: refund }, subscriptions: { list, retrieve, search, cancel, update }, webhooks: { constructEvent: (body: string) => JSON.parse(body) } }
+  return { db: null as unknown, customer, checkout, sessions, open, expire, payments, keys, refund, invoice, subs, list, retrieve, search, cancel, update, getStripeClient: vi.fn(() => stripe), deleteLogin: vi.fn() }
 })
 
 vi.mock('@/lib/db', () => ({ get db() { return H.db } }))
@@ -73,15 +97,18 @@ import { POST as billingWebhook } from '@/app/api/billing/webhook/route'
 import { POST as changePlan } from '@/app/api/billing/change-plan/route'
 import { POST as subscribe } from '@/app/api/billing/subscribe/route'
 import * as schema from '@/lib/db/schema'
+import { logger } from '@/lib/logger'
+import { startPostgres } from '@/test-utils/real-postgres'
 
 const DEV = '00000000-0000-0000-0000-0000000000a1'
 const [CONSUMER, TOOL, LOGIN] = ['00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000c1', 'login-1']
 
-const [LIST, UPDATE, CANCEL, RETRIEVE, SEARCH] = [H.list.getMockImplementation()!, H.update.getMockImplementation()!, H.cancel.getMockImplementation()!, H.retrieve.getMockImplementation()!, H.search.getMockImplementation()!]
+const [LIST, UPDATE, CANCEL, RETRIEVE, SEARCH, OPEN, EXPIRE, REFUND] = [H.list.getMockImplementation()!, H.update.getMockImplementation()!, H.cancel.getMockImplementation()!, H.retrieve.getMockImplementation()!, H.search.getMockImplementation()!, H.open.getMockImplementation()!, H.expire.getMockImplementation()!, H.refund.getMockImplementation()!]
 
-let pg: PGlite
+let server: Awaited<ReturnType<typeof startPostgres>>
 let db: ReturnType<typeof drizzle>
-const queries: string[] = []
+
+const use = (next: typeof db) => void (H.db = db = next)
 
 /** SQL for the tables of lib/db/schema: columns, defaults and uniqueness, no indexes or foreign keys. */
 function tablesSql(): string {
@@ -97,34 +124,33 @@ function tablesSql(): string {
 }
 
 beforeAll(async () => {
-  pg = new PGlite()
-  db = drizzle(pg, { schema, logger: { logQuery: (query) => void queries.push(query) } })
-  await pg.exec(tablesSql())
-  H.db = db
+  server = await startPostgres()
+  use(drizzle(server.client, { schema }))
+  await db.execute(sql.raw(tablesSql()))
 }, 60_000)
 
-afterAll(() => pg.close())
+afterAll(() => server?.stop())
 
 beforeEach(async () => {
   vi.clearAllMocks()
   H.deleteLogin.mockReset().mockResolvedValue(undefined)
-  H.subs.clear()
+  for (const kept of [H.subs, H.sessions, H.payments, H.keys]) kept.clear()
   stripeAnswers()
-  await pg.exec('TRUNCATE developers, consumers, tools, compliance_exports, processed_webhook_events CASCADE')
+  await db.execute(sql`TRUNCATE developers, consumers, tools, compliance_exports, processed_webhook_events CASCADE`)
 })
 
 /** At once, and after a failure or delay. */
 function stripeAnswers() {
-  for (const [mock, answer] of [[H.list, LIST], [H.cancel, CANCEL], [H.retrieve, RETRIEVE], [H.search, SEARCH]] as [Mock, Mock][]) mock.mockReset().mockImplementation(answer)
+  for (const [mock, answer] of [[H.list, LIST], [H.cancel, CANCEL], [H.retrieve, RETRIEVE], [H.search, SEARCH], [H.open, OPEN], [H.expire, EXPIRE], [H.refund, REFUND]] as [Mock, Mock][]) mock.mockReset().mockImplementation(answer)
 }
 
 const url = 'http://localhost/api/test'
 const deleteRequest = () => new NextRequest(url, { method: 'DELETE', headers: { 'sec-fetch-site': 'same-origin' }, body: JSON.stringify({ confirm: 'DELETE' }) })
 const runCron = () => retentionCron(new NextRequest(url))
-const sendEvent = (id: string, type: string, object: Record<string, unknown>) =>
-  billingWebhook(new NextRequest(url, { method: 'POST', headers: { 'stripe-signature': 'sig' }, body: JSON.stringify({ id, type, data: { object } }) }))
-const checkoutCompleted = (eventId: string, subscription: string, developerId = DEV) =>
-  sendEvent(eventId, 'checkout.session.completed', { id: 'cs_1', mode: 'subscription', subscription, metadata: { developerId, plan: 'scale' } })
+const sendEvent = (id: string, type: string, object: Record<string, unknown>, created = Math.floor(Date.now() / 1000)) =>
+  billingWebhook(new NextRequest(url, { method: 'POST', headers: { 'stripe-signature': 'sig' }, body: JSON.stringify({ id, type, created, data: { object } }) }))
+const checkoutCompleted = (eventId: string, subscription: string, developerId = DEV, extra = {}) =>
+  sendEvent(eventId, 'checkout.session.completed', { id: 'cs_1', mode: 'subscription', subscription, customer: H.subs.get(subscription)?.customer, amount_total: 0, metadata: { developerId, plan: 'scale' }, ...extra })
 
 const addSub = (id: string, status = 'active', customer = 'cus_1') => H.subs.set(id, { id, customer, status, developer: DEV })
 const status = (id: string) => H.subs.get(id)?.status
@@ -181,12 +207,19 @@ describe('account deletion ends the plan subscription', () => {
     await expectWiped()
   })
 
-  it('finds a subscription of another customer that an older checkout has replaced in the row, and that no search shows yet', async () => {
+  it.each([['names', {}], ['does not name', { customer: null }]])('finds a subscription of another customer that an older checkout has replaced in the row, and that no search shows yet: its event %s the customer', async (_case, extra) => {
     await seed()
     addSub('sub_1', 'canceled')
     addSub('sub_new', 'active', 'cus_2')
-    for (const id of ['sub_new', 'sub_1']) expect((await checkoutCompleted(`evt_${id}`, id)).status).toBe(200)
+    for (const id of ['sub_new', 'sub_1']) expect((await checkoutCompleted(`evt_${id}`, id, DEV, extra)).status).toBe(200)
     expect([(await developer()).stripeSubscriptionId, status('sub_new')]).toEqual(['sub_1', 'active'])
+    expect([(await deleteDeveloper(deleteRequest())).status, status('sub_new')]).toEqual([200, 'canceled'])
+  })
+
+  it('finds a running subscription of the customer after pages of ones that expired, although no search shows it', async () => {
+    await seed({ stripeSubscriptionId: null })
+    for (let i = 0; i < 5; i++) addSub(`sub_expired_${i}`, 'incomplete_expired')
+    addSub('sub_new')
     expect([(await deleteDeveloper(deleteRequest())).status, status('sub_new')]).toEqual([200, 'canceled'])
   })
 
@@ -263,6 +296,17 @@ describe('when a step fails', () => {
 })
 
 describe('when Stripe is slow', () => {
+  // The clock is faked here, and can't wait for a server. pglite runs in this process.
+  let [pg, onServer]: [PGlite?, typeof db?] = []
+  beforeAll(async () => {
+    [pg, onServer] = [new PGlite(), db]
+    await pg.exec(tablesSql())
+    use(drizzleInProcess(pg, { schema }) as unknown as typeof db)
+  }, 60_000)
+  afterAll(() => {
+    use(onServer!)
+    return pg!.close()
+  })
   afterEach(() => void vi.useRealTimers())
 
   /** Moves the clock on to the next answer, or to when the call is given up, until the work is done. */
@@ -282,7 +326,7 @@ describe('when Stripe is slow', () => {
     for (let i = 1; i <= ended; i++) addSub(`sub_ended_${i}`, 'canceled')
     for (let i = 1; i <= 12; i++) addSub(`sub_${i}`, 'active', i < 12 ? 'cus_1' : 'cus_3')
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
-    for (const mock of [H.list, H.cancel, H.retrieve, H.search] as Mock[]) {
+    for (const mock of [H.list, H.cancel, H.retrieve, H.search, H.open] as Mock[]) {
       const answer = mock.getMockImplementation()!
       mock.mockImplementation((...args) => new Promise((resolve, reject) => setTimeout(() => answer(...args).then(resolve, reject), ms)))
     }
@@ -302,6 +346,38 @@ describe('when Stripe is slow', () => {
     stripeAnswers()
     await inFakeTime(runCron())
     expect(await deletionStatuses()).toEqual(['completed'])
+    await expectWiped()
+  })
+
+  it('an account with many ended subscriptions and customers is done after some retries, although Stripe refuses calls above 25 a second', async () => {
+    await seed()
+    for (let i = 1; i <= 300; i++) addSub(`sub_ended_${i}`, 'canceled', `cus_${i % 60}`)
+    for (let i = 0; i < 60; i++) {
+      addSub(`sub_new_${i}`, 'active', `cus_${i}`)
+      await checkoutCompleted(`evt_${i}`, `sub_new_${i}`)
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const made: number[] = []
+    let [atOnce, most, refused] = [0, 0, 0]
+    for (const mock of [H.list, H.cancel, H.retrieve, H.search, H.open] as Mock[]) {
+      const answer = mock.getMockImplementation()!
+      mock.mockImplementation(async (...args) => {
+        most = Math.max(most, ++atOnce)
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        atOnce--
+        if (made.filter((at) => at > Date.now() - 1000).length >= 25 && ++refused) throw Object.assign(new Error('Too many requests'), { statusCode: 429 })
+        made.push(Date.now())
+        return answer(...args)
+      })
+    }
+    const start = Date.now()
+    await inFakeTime(deleteDeveloper(deleteRequest()))
+    expect(Date.now() - start).toBeLessThanOrEqual(40_000)
+    for (let tries = 1; (await deletionStatuses())[0] !== 'completed'; tries++) {
+      expect(tries).toBeLessThan(5)
+      await inFakeTime(runCron())
+    }
+    expect([[...H.subs.values()].filter((s) => s.status !== 'canceled'), most <= 10, refused > 0]).toEqual([[], true, true])
     await expectWiped()
   })
 })
@@ -362,17 +438,50 @@ describe('other requests at the same time', () => {
     await expectWiped()
   })
 
-  it('the wipe, and an event, lock the account before the statement that reads what was written down', async () => {
+  /** Waits until a statement waits for a lock, or the work is over without that. */
+  const untilItWaits = async (work: Promise<unknown>) => {
+    let isOver = false
+    void work.then(() => { isOver = true })
+    while (!isOver && (await db.execute(sql`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)).length === 0) await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+
+  it('the last look before the wipe waits for an event that is being stored, and sees the customer that it wrote down', async () => {
     await seed()
     addSub('sub_1')
-    await deleteDeveloper(deleteRequest())
-    queries.length = 0
-    await checkoutCompleted('evt_late', 'sub_1')
-    await db.update(schema.complianceExports).set({ status: 'failed' })
-    await db.update(schema.developers).set({ email: 'person@example.com' })
+    addSub('sub_new', 'active', 'cus_9')
+    const transaction = db.transaction.bind(db)
+    let commit = () => {}
+    const held = new Promise<void>((resolve) => { commit = resolve })
+    const stored = new Promise<void>((isStored) => void vi.spyOn(db, 'transaction').mockImplementationOnce((work, config) => transaction(async (tx) => {
+      const result = await work(tx)
+      isStored()
+      await held
+      return result
+    }, config)))
+    const event = checkoutCompleted('evt_new', 'sub_new')
+    await stored
+    const deleting = deleteDeveloper(deleteRequest())
+    await untilItWaits(deleting)
+    commit()
+    expect([(await event).status, (await deleting).status, status('sub_new'), await deletionStatuses()]).toEqual([200, 500, 'active', ['failed']])
     await runCron()
-    const steps = queries.flatMap((q) => (q.endsWith('for update') ? [q.includes('processed_webhook_events') ? 'both' : 'lock'] : q.includes('split_part') ? ['read'] : []))
-    expect(steps).toEqual(['lock', 'read', 'read', 'lock', 'read']) // the event, then the start of the deletion and its wipe
+    expect([status('sub_new'), await deletionStatuses()]).toEqual(['canceled', ['completed']])
+    await expectWiped()
+  })
+
+  it('an event that waits for the row sees a deletion that was asked for meanwhile', async () => {
+    await seed({ stripeSubscriptionId: null })
+    await db.update(schema.developers).set({ tier: 'standard' })
+    addSub('sub_new')
+    let event: Promise<Response> | undefined
+    await db.transaction(async (tx) => {
+      await tx.update(schema.developers).set({ balanceCents: 5 }) // a sale
+      event = checkoutCompleted('evt_new', 'sub_new')
+      await untilItWaits(event)
+      await db.insert(schema.complianceExports).values({ requestType: 'data-deletion', entityType: 'provider', entityId: DEV, status: 'pending' })
+    })
+    expect([(await event)?.status, status('sub_new')]).toEqual([200, 'canceled'])
+    expect(await developer()).toMatchObject({ tier: 'standard', stripeSubscriptionId: null, balanceCents: 5 })
   })
 
   it('a request and the cron retry at the same time both end well', async () => {
@@ -490,6 +599,89 @@ describe.each([['a new', null], ['the stored', 'cus_1']])('starting a plan with 
   })
 })
 
+describe('an open checkout', () => {
+  const PRICE = 2900
+  const start = async () => {
+    const res = await subscribe(new NextRequest(url, { method: 'POST', body: JSON.stringify({ plan: 'scale' }) }))
+    return (await res.json()).checkoutUrl.split('/').pop() as string
+  }
+  /** The person pays on Stripe's page. Gives a function that sends the event, which says when that was. */
+  function pay(id: string, { amount = PRICE, at = Date.now(), isPaid = true } = {}) {
+    const session = Object.assign(H.sessions.get(id)!, { status: 'complete', subscription: `sub_new_${id}`, invoice: `in_${id}` })
+    addSub(session.subscription, 'active', session.customer)
+    if (isPaid && amount) H.payments.set(`pi_in_${id}`, { paid: amount, refunded: 0 })
+    const object = { ...session, mode: 'subscription', amount_total: amount, metadata: { developerId: DEV, plan: 'scale' } }
+    return () => sendEvent(`evt_${id}`, 'checkout.session.completed', object, Math.floor(at / 1000))
+  }
+  const paidAndRefunded = (id: string) => Object.values(H.payments.get(`pi_in_${id}`) ?? {})
+  beforeEach(() => seed({ stripeCustomerId: null, stripeSubscriptionId: null }))
+
+  it('of each customer can not be paid any more once the account is deleted', async () => {
+    const ids = [await start(), await start(), await start()]
+    await db.update(schema.developers).set({ stripeCustomerId: null })
+    H.customer.mockResolvedValueOnce({ id: 'cus_2' })
+    ids.push(await start())
+    expect([...H.sessions.values()].map((s) => s.customer)).toEqual(['cus_1', 'cus_1', 'cus_1', 'cus_2'])
+    H.deleteLogin.mockImplementationOnce(async () => expect(ids.map((id) => H.sessions.get(id)?.status)).toEqual(ids.map(() => 'expired')))
+    expect((await deleteDeveloper(deleteRequest())).status).toBe(200)
+    expect(H.deleteLogin).toHaveBeenCalledTimes(1)
+    await expectWiped()
+  })
+
+  it('that Stripe fails to end leaves the deletion for a retry', async () => {
+    const id = await start()
+    H.expire.mockRejectedValueOnce(new Error('Stripe is down'))
+    expect([(await deleteDeveloper(deleteRequest())).status, await deletionStatuses(), H.deleteLogin.mock.calls.length]).toEqual([500, ['failed'], 0])
+    await runCron()
+    expect([H.sessions.get(id)?.status, await deletionStatuses()]).toEqual(['expired', ['completed']])
+  })
+
+  it.each([
+    ['just before the deletion ends it', async (id: string, paid: () => void) => void H.expire.mockImplementationOnce(async () => { paid(); return EXPIRE(id) })],
+    ['while the login is removed, on a page that the deletion did not find', async (id: string, paid: () => void) => {
+      H.open.mockResolvedValue({ data: [] })
+      H.deleteLogin.mockImplementationOnce(async () => paid())
+    }],
+  ])('that is paid %s: no subscription is left, and the payment is given back once', async (_when, arrange) => {
+    const id = await start()
+    let send = async (): Promise<Response> => { throw new Error('not paid') }
+    await arrange(id, () => { send = pay(id) })
+    await deleteDeveloper(deleteRequest())
+    await runCron()
+    expect([await deletionStatuses(), status(`sub_new_${id}`), paidAndRefunded(id)]).toEqual([['completed'], 'canceled', [PRICE, 0]])
+    for (let i = 0; i < 2; i++) expect([(await send()).status, paidAndRefunded(id)]).toEqual([200, [PRICE, PRICE]])
+    expect(H.keys.size).toBe(1)
+    await expectWiped()
+  })
+
+  it.each([
+    ['Stripe fails to refund it at first', () => void H.refund.mockRejectedValueOnce(new Error('Stripe is down')), [500, 200]],
+    ['the answer to the refund is lost', () => void H.refund.mockImplementationOnce(async (...args) => Promise.reject([await REFUND(...args), new Error('no answer')][1])), [500, 200]],
+    ['it was refunded by hand', (id: string) => void Object.assign(H.payments.get(`pi_in_${id}`)!, { refunded: PRICE }), [200, 200]],
+  ])('that is paid after a deletion was asked for, and %s: the whole payment is given back once', async (_case, arrange, answers) => {
+    const id = await start()
+    H.deleteLogin.mockRejectedValueOnce(new Error('login service is down'))
+    H.open.mockResolvedValue({ data: [] })
+    expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
+    const send = pay(id)
+    arrange(id)
+    for (const answer of answers) expect((await send()).status).toBe(answer)
+    expect([status(`sub_new_${id}`), paidAndRefunded(id)]).toEqual(['canceled', [PRICE, PRICE]])
+  })
+
+  it.each([
+    ['before the deletion was asked for, with a late event', { at: Date.now() - 3600_000 }, [PRICE, 0], 0],
+    ['after it, for nothing', { amount: 0 }, [], 0],
+    ['after it, by a bank debit that is still on its way', { isPaid: false }, [], 1],
+  ])('that is completed %s: the subscription is cancelled, and nothing is given back', async (_case, how, money, byHand) => {
+    const id = await start()
+    H.open.mockResolvedValue({ data: [] })
+    await deleteDeveloper(deleteRequest())
+    expect([(await pay(id, how)()).status, status(`sub_new_${id}`), paidAndRefunded(id)]).toEqual([200, 'canceled', money])
+    expect(vi.mocked(logger.error).mock.calls.filter(([what]) => what === 'billing.account_deletion.refund_by_hand')).toHaveLength(byHand)
+  })
+})
+
 describe('late Stripe events', () => {
   const updated = (eventId: string) => sendEvent(eventId, 'customer.subscription.updated', { id: 'sub_1', status: 'active', metadata: { developerId: DEV, plan: 'scale' } })
 
@@ -522,7 +714,7 @@ describe('late Stripe events', () => {
     // It stops before anything but the event is written down, and for the other one just before the first call to Stripe.
     await db.insert(schema.processedWebhookEvents).values({ eventId: 'evt_a', eventType: 'checkout.session.completed' })
     H.retrieve.mockImplementationOnce(async () => {
-      expect(await events()).toEqual(['evt_a', 'evt_b', `plan-subscription:${DEV}:sub_b`])
+      expect(await events()).toEqual(['evt_a', 'evt_b', `plan-customer:${DEV}:cus_1`])
       for (const id of ['a', 'b']) expect([(await checkoutCompleted(`evt_${id}`, `sub_${id}`)).status, status(`sub_${id}`)]).toEqual([200, 'canceled'])
       throw new Error('stopped')
     })

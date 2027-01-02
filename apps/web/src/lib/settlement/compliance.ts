@@ -21,7 +21,7 @@ import { logger } from '@/lib/logger'
 import { deleteSupabaseAuthUser } from '@/lib/supabase/admin'
 import { isSystemPrincipal } from '@/lib/system-principal'
 import { isLedgerPayerAnonymizeEnabled } from '@/lib/env'
-import { afterPlanChange, assertNoSubscriptions, cancelSubscriptions, deletedDeveloperEmail, lockAccount, notedSubscriptions } from '@/lib/account-subscriptions'
+import { afterPlanChange, assertNoSubscriptions, cancelSubscriptions, deletedDeveloperEmail, lockAccount, notedCustomers } from '@/lib/account-subscriptions'
 
 // ---- Types ------------------------------------------------------------------
 
@@ -562,7 +562,7 @@ export async function processDataDeletion(
         supabaseUserId: developers.supabaseUserId,
         stripeCustomerId: developers.stripeCustomerId,
         stripeSubscriptionId: developers.stripeSubscriptionId,
-        noted: notedSubscriptions(developerId),
+        noted: notedCustomers(developerId),
         planChange: afterPlanChange(developerId),
       })
       .from(developers)
