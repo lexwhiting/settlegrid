@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServerClient } from '@supabase/ssr'
 import { ensureDeveloperTwin, ensureConsumerTwin } from '@/lib/auth/ensure-twin'
+import { needsSecondStep } from '@/lib/auth/second-step'
 
 export interface AuthenticatedDeveloper {
   id: string
@@ -110,6 +111,45 @@ function createSupabaseFromRequest(request: NextRequest) {
   )
 }
 
+/** Same client for server components: reads cookies() from next/headers. */
+async function createSupabaseFromCookies() {
+  const { cookies } = await import('next/headers')
+  const cookieStore = await cookies()
+  return createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        getAll() { return cookieStore.getAll() },
+        setAll(cookiesToSet) {
+          cookiesToSet.forEach(({ name, value, options }) => {
+            try { cookieStore.set(name, value, options) } catch {}
+          })
+        },
+      },
+    }
+  )
+}
+
+/**
+ * The Supabase user of a fully signed-in session, for both account types. Throws
+ * when there is no session, or when the account has a verified two-factor factor
+ * and this session hasn't given the code. Several routes recognise the
+ * "Authentication required" wording and answer 401, so both messages carry it.
+ */
+async function requireSessionUser(request?: NextRequest) {
+  const supabase = request ? createSupabaseFromRequest(request) : await createSupabaseFromCookies()
+  const { user } = (await supabase.auth.getUser()).data
+
+  if (!user) {
+    throw new Error('Authentication required. Please sign in.')
+  }
+  if (await needsSecondStep(supabase, user)) {
+    throw new Error('Authentication required. Enter your two-factor code to finish signing in.')
+  }
+  return user
+}
+
 /**
  * Authenticates via Supabase session and confirms a developer record exists.
  * Pass the NextRequest from the route handler.
@@ -117,38 +157,7 @@ function createSupabaseFromRequest(request: NextRequest) {
 export async function requireDeveloper(
   request?: NextRequest
 ): Promise<AuthenticatedDeveloper> {
-  let user = null
-
-  if (request) {
-    // Use request.cookies directly (reliable in all contexts)
-    const supabase = createSupabaseFromRequest(request)
-    const result = await supabase.auth.getUser()
-    user = result.data.user
-  } else {
-    // Fallback: use cookies() from next/headers
-    const { cookies } = await import('next/headers')
-    const cookieStore = await cookies()
-    const supabase = createServerClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-      {
-        cookies: {
-          getAll() { return cookieStore.getAll() },
-          setAll(cookiesToSet) {
-            cookiesToSet.forEach(({ name, value, options }) => {
-              try { cookieStore.set(name, value, options) } catch {}
-            })
-          },
-        },
-      }
-    )
-    const result = await supabase.auth.getUser()
-    user = result.data.user
-  }
-
-  if (!user) {
-    throw new Error('Authentication required. Please sign in.')
-  }
+  const user = await requireSessionUser(request)
 
   // SELF-HEAL the twin invariant: the developer row is normally created in
   // auth/callback, but callback-bypassing auth paths (password sign-in on /login,
@@ -176,36 +185,7 @@ export async function requireConsumer(
   request?: NextRequest,
   opts?: RequireConsumerOptions
 ): Promise<AuthenticatedConsumer | VerifiedAuthenticatedConsumer> {
-  let user = null
-
-  if (request) {
-    const supabase = createSupabaseFromRequest(request)
-    const result = await supabase.auth.getUser()
-    user = result.data.user
-  } else {
-    const { cookies } = await import('next/headers')
-    const cookieStore = await cookies()
-    const supabase = createServerClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-      {
-        cookies: {
-          getAll() { return cookieStore.getAll() },
-          setAll(cookiesToSet) {
-            cookiesToSet.forEach(({ name, value, options }) => {
-              try { cookieStore.set(name, value, options) } catch {}
-            })
-          },
-        },
-      }
-    )
-    const result = await supabase.auth.getUser()
-    user = result.data.user
-  }
-
-  if (!user) {
-    throw new Error('Authentication required. Please sign in.')
-  }
+  const user = await requireSessionUser(request)
 
   // SELF-HEAL the consumer twin (same rationale as requireDeveloper above). Also
   // relinks the no-login lead cohort's NULL-linked row (verified-email only),

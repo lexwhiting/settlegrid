@@ -765,7 +765,7 @@ export default function SettingsPage() {
         return
       }
       setMfaFactorId(data.factorId)
-      setMfaQrCode(data.qrCode)
+      setMfaQrCode(data.qrPicture)
       setMfaSecret(data.secret)
     } catch {
       toast('Network error', 'error')
@@ -821,12 +821,7 @@ export default function SettingsPage() {
         toast(data.error || 'Failed to disable MFA', 'error')
         return
       }
-      setMfaEnrolled(false)
-      // Factor removed → the deletion step-up reverts to the password/accept path;
-      // keep the delete-flow affordance in sync without a refetch.
-      setMfaHasVerifiedFactor(false)
-      setMfaFactorId('')
-      toast('Two-factor authentication disabled', 'success')
+      window.location.assign('/login') // every session has ended, this one too
     } catch {
       toast('Network error', 'error')
     } finally {
@@ -1660,19 +1655,20 @@ export default function SettingsPage() {
                   )}
 
                   {mfaQrCode && !mfaEnrolled && (
-                    <div className="space-y-4 p-4 border border-gray-200 dark:border-[#2A2D3E] rounded-lg bg-gray-50 dark:bg-[#1A1F3A]/50">
+                    // ph-no-capture keeps the picture and the secret out of analytics
+                    <div className="ph-no-capture space-y-4 p-4 border border-gray-200 dark:border-[#2A2D3E] rounded-lg bg-gray-50 dark:bg-[#1A1F3A]/50">
                       <p className="text-sm text-gray-700 dark:text-gray-300">
                         Scan this QR code with your authenticator app (e.g. Google Authenticator, Authy):
                       </p>
                       <div className="flex justify-center">
-                        {/* QR code rendered as a URI the user can scan. We use an img tag with a QR API. */}
+                        {/* The picture comes from Supabase as a data: URL. White edge so it scans in dark mode. */}
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img
-                          src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(mfaQrCode)}`}
+                          src={mfaQrCode}
                           alt="TOTP QR Code"
                           width={200}
                           height={200}
-                          className="rounded-md"
+                          className="rounded-md bg-white p-2"
                         />
                       </div>
                       <div>
@@ -1712,6 +1708,7 @@ export default function SettingsPage() {
                       <Button onClick={handleDisableMfa} disabled={mfaDisabling} variant="destructive" size="sm">
                         {mfaDisabling ? 'Disabling...' : 'Disable 2FA'}
                       </Button>
+                      <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">This signs you out on every device. You can sign in again right away.</p>
                     </div>
                   )}
                 </div>

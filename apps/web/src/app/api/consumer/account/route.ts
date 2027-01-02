@@ -10,6 +10,7 @@ import { logger } from '@/lib/logger'
 import { writeAuditLog } from '@/lib/audit'
 import { isSameOriginRequest, verifyStepUp, createRequestSupabase } from '@/lib/account-deletion'
 import { isSystemPrincipal } from '@/lib/system-principal'
+import { needsSecondStep } from '@/lib/auth/second-step'
 
 // A normal single-subject scrub completes well within this budget; set
 // explicitly so a serverless TIMEOUT mid-scrub is bounded + recoverable (the
@@ -65,14 +66,19 @@ export async function DELETE(request: NextRequest) {
     // ── 3. Authenticate + capture the shared Supabase auth user. We read the
     //    Supabase user directly (need `user.id` to resolve/ensure the developer
     //    twin) then confirm a consumers row exists (requireConsumer parity). ──
+    const supabase = createRequestSupabase(request)
     let user
     try {
-      user = (await createRequestSupabase(request).auth.getUser()).data.user
+      user = (await supabase.auth.getUser()).data.user
     } catch {
       return errorResponse('Authentication required. Please sign in.', 401, 'UNAUTHORIZED')
     }
     if (!user) {
       return errorResponse('Authentication required. Please sign in.', 401, 'UNAUTHORIZED')
+    }
+    // Same sign-in rule as requireConsumer. Step 6 asks for a code of its own.
+    if (await needsSecondStep(supabase, user)) {
+      return errorResponse('Authentication required. Enter your two-factor code to finish signing in.', 401, 'UNAUTHORIZED')
     }
 
     const [consumer] = await db

@@ -5,6 +5,7 @@ import { Footer } from '@/components/marketing/footer'
 import { createServerSupabaseClient } from '@/lib/supabase/server'
 import { SWITCHES } from '@/lib/feature-switches'
 import { AcademicSignupForm } from './academic-signup-form'
+import { needsSecondStep } from '@/lib/auth/second-step'
 
 // Reads the session (cookies) to gate the claim form → dynamic render.
 export const dynamic = 'force-dynamic'
@@ -129,6 +130,7 @@ export default async function AcademicPage() {
   const {
     data: { user },
   } = await supabase.auth.getUser()
+  const signedIn = !!user && !(await needsSecondStep(supabase, user))
 
   return (
     <>
@@ -191,7 +193,7 @@ export default async function AcademicPage() {
             <p className="text-center text-gray-600 dark:text-gray-400 mb-8">
               Sign in with your .edu or institutional email to activate your academic account.
             </p>
-            {user ? (
+            {signedIn ? (
               <AcademicSignupForm />
             ) : (
               <div className="text-center p-8 bg-white dark:bg-[#161822] rounded-xl border border-gray-200 dark:border-[#2A2D3E]">

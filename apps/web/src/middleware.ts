@@ -1,6 +1,8 @@
 import { createServerClient } from '@supabase/ssr'
 import { NextRequest, NextResponse } from 'next/server'
 import { getGateSecret, getGatePassword } from '@/lib/env'
+import { needsSecondStep, secondStepUrl } from '@/lib/auth/second-step'
+import { safeRelativePath } from '@/lib/safe-redirect'
 
 /**
  * Constant-time string comparison for Edge runtime (no Node crypto.timingSafeEqual).
@@ -159,8 +161,27 @@ export default async function middleware(request: NextRequest) {
     return NextResponse.redirect(loginUrl)
   }
 
+  const isSignInPage = pathname === '/login' || pathname === '/register'
+
+  // An account with two-factor authentication gives its code before it reaches
+  // these pages. The API routes check the same thing in requireDeveloper and
+  // requireConsumer. Public pages stay open.
+  if (
+    user &&
+    (isProtectedRoute || isSignInPage || pathname.startsWith('/admin')) &&
+    (await needsSecondStep(supabase, user))
+  ) {
+    const target = isSignInPage
+      ? safeRelativePath(request.nextUrl.searchParams.get('redirect'))
+      : pathname + request.nextUrl.search
+    const redirect = NextResponse.redirect(new URL(secondStepUrl(target), request.url))
+    // Keep a session that was renewed during this request.
+    supabaseResponse.cookies.getAll().forEach((cookie) => redirect.cookies.set(cookie))
+    return redirect
+  }
+
   // If user is logged in and visits /login or /register, redirect to /dashboard
-  if (user && (pathname === '/login' || pathname === '/register')) {
+  if (user && isSignInPage) {
     return NextResponse.redirect(new URL('/dashboard', request.url))
   }
 
