@@ -6,7 +6,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { is } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import { getTableConfig, PgTable } from 'drizzle-orm/pg-core'
@@ -289,7 +289,8 @@ describe('credit packs', () => {
     pg.exec(`INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at) VALUES ('${event}', 'stripe', '${type}', now() - interval '${ago}')`)
   const addEarlierCredit = (kind: string) => pg.exec(kind === 'a pack'
     ? `UPDATE consumers SET global_balance_cents = global_balance_cents + 2000 WHERE id = '${BUYER}'`
-    : `INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 2000);
+    : `INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 2000)
+       ON CONFLICT (consumer_id, tool_id) DO UPDATE SET balance_cents = consumer_tool_balances.balance_cents + 2000;
        UPDATE purchases SET status = 'completed', stripe_payment_intent_id = 'pi_1'`)
   /** What Stripe can still send about a checkout that an earlier version credited. */
   const LATER_EVENTS: [string, [string, string, string][]][] = [
@@ -423,13 +424,22 @@ describe('credit packs', () => {
     expect([(await send('evt_1', COMPLETED, checkout)).status, await total()]).toEqual([200, 3000])
   })
 
-  /** Stops every transaction at the given change, until the returned function is called. */
+  /** Stops every transaction at the given change, until the returned function is called, or the test ends. */
   async function holdAt(change: string) {
     const holder = await server.client.reserve()
     await holder`SELECT pg_advisory_lock(1)`
     await pg.exec(`CREATE OR REPLACE FUNCTION hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN COALESCE(NEW, OLD); END $$;
       CREATE TRIGGER hold BEFORE ${change} FOR EACH ROW EXECUTE FUNCTION hold();`)
-    return async () => { await holder`SELECT pg_advisory_unlock(1)`; holder.release(); await pg.exec('DROP FUNCTION hold CASCADE') }
+    let isHeld = true
+    const letGo = async () => {
+      if (!isHeld) return
+      isHeld = false
+      await holder`SELECT pg_advisory_unlock(1)`
+      holder.release()
+      await pg.exec('DROP FUNCTION hold CASCADE')
+    }
+    onTestFinished(letGo)
+    return letGo
   }
   /** Connections that the database makes wait: at the hold, or for another transaction to end. */
   const waiting = (where: 'hold' | 'transaction') => one(`SELECT count(*)::int v FROM pg_locks WHERE NOT granted AND locktype = '${where === 'hold' ? 'advisory' : 'transactionid'}'`)
