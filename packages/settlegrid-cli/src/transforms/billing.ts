@@ -62,12 +62,15 @@ function addBilling(j: JSCodeshift, root: Collection, code: string, ctx: Codemod
   for (const name of [...imported, ...(uses('CallStorage') ? ['CallStorage'] : []), 'sg', ...helpers.map((helper) => helper.name)]) {
     if (usesName(j, original, name)) throw new Error(`the file already uses the name "${name}"`)
   }
-  const scope = original.find(j.Program).paths()[0].scope // The helpers use these built-ins: the file's own would take their place.
-  const own = ['Array', 'Error', 'Math', 'Number', 'Object', 'Promise', 'String', 'Symbol', 'console', 'globalThis', 'queueMicrotask'].find((name) => uses(name) && scope?.declares(name))
+  const sources = helpers.map((helper) => helperSource(ctx.filename, helper))
+  const generated = j(sources.join('\n'))
+  const scope = original.find(j.Program).paths()[0].scope
+  const isOwn = (name: string) => scope?.declares(name) || [j.TSEnumDeclaration, j.TSModuleDeclaration, j.TSImportEqualsDeclaration].some((type) => original.find(type as typeof j.TSEnumDeclaration, { id: { name } }).length > 0)
+  const own = Object.getOwnPropertyNames(globalThis).find((name) => usesName(j, generated, name) && isOwn(name)) // It would take the place of the built-in that the helpers use.
   if (own) throw new Error(`the file has its own "${own}"`)
   const load = ([from, ...names]: string[]) => (commonJs ? `const { ${names.join(', ')} } = require('${from}')` : `import { ${names.join(', ')} } from '${from}'`)
   const parse = (statements: string) => j(statements).get().node.program.body
-  const added = [...parse(imports.map(load).join('\n')), buildSettlegridInitStatement(j, ctx.toolSlug), ...helpers.flatMap((helper) => parse(helperSource(ctx.filename, helper)))]
+  const added = [...parse(imports.map(load).join('\n')), buildSettlegridInitStatement(j, ctx.toolSlug), ...sources.flatMap(parse)]
 
   const body: ASTNode[] = root.get().node.program.body
   // Only the ones at the top: a later import can follow a route. `require(register())` isn't one: code that runs first can add a route.

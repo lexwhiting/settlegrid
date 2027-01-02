@@ -248,7 +248,7 @@ process.exit()
     const failing = "const failed = await client.callTool({ name: 'echo', arguments: { text: 'fail' }, _meta: { 'settlegrid-api-key': 'good' } })\nconsole.log(failed.isError, failed.content[0].text)\nprocess.exit()"
     expect(await bill(SERVER, calls.replace('process.exit()', failing))).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused', 'true echo fail']) // an error isn't charged
   }, 30_000)
-  it('Server in a file with its own `AbortSignal`: bills as usual', async () => expect(await bill(`${SERVER}class AbortSignal {}\n`, calls)).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused']), 30_000)
+  it.each(['AbortSignal', 'Boolean'])('Server in a file with its own `%s`: bills as usual', async (own) => expect(await bill(`${SERVER}class ${own} {}\n`, calls)).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused']), 30_000)
   it('Server in a .cts file with type imports: stays CommonJS', async () => {
     const source = SERVER.replace(/import (.*) from (.*)/g, 'const $1 = require($2)').replace('export default', 'module.exports =').replace('(request)', '(request: CallToolRequest)').replaceAll('arguments.', 'arguments!.')
     expect(await bill(`import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js'\n${source}`, calls.replace('./server.js', './server.cjs'), { file: 'server.cts', isTyped: true })).toEqual(['echo', 'metered call-tool 1', 'echo hi', 'refused', 'refused', 'refused'])
@@ -256,6 +256,7 @@ process.exit()
   const keyOfItsOwn = "{ ...extra, _meta: { 'settlegrid-api-key': 'good-2' } }"
   it.each([
     ['the x-api-key header', () => ({ source: SERVER }), {}, ['metered call-tool 1']],
+    ['the x-api-key header, in a file with its own `Boolean`', () => ({ source: `${SERVER}class Boolean {}\n` }), {}, ['metered call-tool 1']],
     ['the key in _meta, if the header has another', () => ({ source: SERVER }), { _meta: { 'settlegrid-api-key': 'good-2' } }, ['metered call-tool 1 to buyer-good-2 good-2']],
     ['the header, if the key in _meta is empty', () => ({ source: SERVER }), { _meta: { 'settlegrid-api-key': '' } }, ['metered call-tool 1']],
     ['both keys, if _meta has an empty one and the header of the second call another', () => ({ source: forward("{ ...extra, requestInfo: { headers: { 'x-api-key': ['good-2'] } } }"), others: { 'tools.ts': TOOLS } }), { _meta: { 'settlegrid-api-key': '' } }, ['metered echo 1 to buyer-good-2 good-2', 'metered call-tool 1']],

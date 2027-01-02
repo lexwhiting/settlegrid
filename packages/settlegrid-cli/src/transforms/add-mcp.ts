@@ -9,7 +9,7 @@ import type { Codemod } from './runner.js'
  * `AbortSignal` in every `extra`, and no JSON that a caller sends can be one. */
 const HELPER_BODY = `    // Only the server's own argument has a signal. Another last argument can be what the caller entered for the tool.
     const { _meta: metadata, requestInfo, signal } = args.slice(-1).find((last) => last?.signal instanceof globalThis.AbortSignal) ?? {}
-    const apiKey = [metadata?.['settlegrid-api-key'], metadata?.['x-api-key'], [requestInfo?.headers['x-api-key']].flat()[0]].map((key) => String(key ?? '')).find(Boolean) ?? '' // the one key that is checked and charged
+    const apiKey = [metadata?.['settlegrid-api-key'], metadata?.['x-api-key'], [requestInfo?.headers['x-api-key']].flat()[0]].map((key) => String(key ?? '')).find((key) => key) ?? '' // the one key that is checked and charged
     const outer = running.getStore()
     if (signal && outer?.signal === signal && outer.isRunning && (!apiKey || outer.apiKey === apiKey)) return handler(...args)
     const call = { apiKey, signal, isRunning: true }

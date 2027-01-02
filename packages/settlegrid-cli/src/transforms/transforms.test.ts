@@ -551,7 +551,17 @@ app.listen(3000)
   it('stops instead of declaring a name the file already uses', () => {
     const before = "import { Hono } from 'hono'\nconst sg = 1\nnew Hono().get('/things', handler)\n"
     expect(() => addRestTransform(before, { filename: 'app.js', toolSlug: 'x' })).toThrow('already uses the name "sg"')
-    for (const own of ["import { Error } from './errors.js'", 'class Error {}', 'const { Error } = errors', 'function Error() {}']) expect(() => addRestTransform(before.replace('const sg = 1', own), { filename: 'app.js', toolSlug: 'x' })).toThrow('has its own "Error"')
+    for (const own of ["import { Error } from './errors.js'", 'class Error {}', 'const { Error } = errors', 'function Error() {}', 'enum Error { a }', 'namespace Error { export const a = 1 }', "import Error = require('./errors.cjs')", 'export import Error = errors.Error']) expect(() => addRestTransform(before.replace('const sg = 1', own), { filename: 'app.ts', toolSlug: 'x' })).toThrow('has its own "Error"')
+  })
+  it.each([
+    ['hono', addRestTransform, "import { Hono } from 'hono'\nnew Hono().get('/a', run)", 'Error Math Number'],
+    ['express', addRestTransform, "import express from 'express'\nexpress().get('/a', run)", 'Array Error Infinity Object Promise Symbol console queueMicrotask'],
+    ['mcp', addMcpTransform, `${MCP}\nnew McpServer(info).tool('a', run)`, 'Error String Symbol globalThis'],
+  ])('leaves a file as it is that has its own of a built-in that the %s helper uses, and no other', (_name, change, source, used) => {
+    const convert = (own: string[]) => change(`${source}\n${own.map((name) => `class ${name} {}`).join('\n')}`, { filename: 'a.ts', toolSlug: 'x' })
+    const isUsed = (name: string) => used.split(' ').includes(name)
+    for (const name of used.split(' ')) expect(() => convert([name])).toThrow(`has its own "${name}"`)
+    expect(convert(Object.getOwnPropertyNames(globalThis).filter((name) => !isUsed(name) && !['undefined', 'eval'].includes(name)))).toContain('billed(')
   })
 
   it('add-langchain: AST idempotency ignores comments mentioning "sg.wrap("', () => {
