@@ -109,7 +109,7 @@ vi.mock('drizzle-orm', () => ({
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   inArray: vi.fn().mockImplementation((col: unknown, vals: unknown[]) => ({ inArray: [col, vals] })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
-  ...{ gte: vi.fn(), lte: vi.fn(), or: vi.fn() },
+  ...{ exists: vi.fn(), lte: vi.fn(), or: vi.fn() },
   sql: Object.assign(
     vi.fn().mockImplementation((strings: TemplateStringsArray, ...values: unknown[]) => ({
       sql: strings,
@@ -383,7 +383,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
-      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([]).mockResolvedValueOnce([]) // key, no refusal and no unsettled fraud check
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }]) // key, and its state: checked just now, no refusal since
 
     mockDb.for.mockResolvedValueOnce([{ balanceCents: 5000, limitCents: null, spentCents: 0, resetAt: null }])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }]) // invocation insert
@@ -410,7 +410,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
     const [consumerId, toolId, keyId] = [0, 1, 2].map((n) => `550e8400-e29b-41d4-a716-44665544000${n}`)
     mockDetectFraud.mockResolvedValue({ flagged: true, reasons: ['r'], signals: [], riskScore: 96 })
     for (const row of [{ id: keyId, consumerId, toolId, status: 'active' }, { developerId: 'dev-1' }, { lastUsedAt: new Date() }]) mockDb.limit.mockResolvedValueOnce([row])
-    mockDb.limit.mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    mockDb.limit.mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }])
     mockDb.for.mockResolvedValueOnce([{ balanceCents: 5000, limitCents: null, spentCents: 0, resetAt: null }])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
     const reply = await meter(makeRequest('/api/sdk/meter', { toolSlug: 'my-tool', consumerId, toolId, keyId, method: 'm', costCents: 5 }, { 'x-api-key': 'sg_live_meter_test_key_000000000' }))
@@ -424,7 +424,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'standard', developerIsFoundingMember: true }])
-      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([]).mockResolvedValueOnce([]) // key, no refusal and no unsettled fraud check
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }]) // key, and its state: checked just now, no refusal since
     mockDb.for.mockResolvedValueOnce([{ balanceCents: 5000, limitCents: null, spentCents: 0, resetAt: null }])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }]) // invocation insert
 
@@ -449,7 +449,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
-      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([]).mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }])
     mockDb.for.mockResolvedValueOnce([{ balanceCents: 4, limitCents: null, spentCents: 0, resetAt: null }]).mockResolvedValueOnce([])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 
@@ -473,7 +473,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
-      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([]).mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }])
     mockDb.for.mockResolvedValueOnce([]).mockResolvedValueOnce([])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 

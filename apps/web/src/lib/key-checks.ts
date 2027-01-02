@@ -65,7 +65,7 @@ async function keyState(tx: Tx, consumerId: string, keyId: string, lastUsedAt: D
   const isUnsettled = exists(tx.select({ id: invocations.id }).from(invocations)
     .where(and(eq(invocations.consumerId, consumerId), minutesBefore(2), isOwn(invocations), sql`${metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`, or(isNoted, isOverdue))))
   const isStored = sql`coalesce(${at(refusedId(consumerId))} >= key.checked_at + ${sql.raw(`interval '${REFUSED_MS} milliseconds'`)}, false)`
-  const [state] = await tx.select({ checkedAt: checkedMs, isRefused: sql<boolean>`${isStored} OR ${isUnsettled}` }).from(key)
+  const [state] = await tx.select({ checkedAt: checkedMs, isRefused: sql<boolean>`${isStored} OR ${isUnsettled}` }).from(key).limit(1)
   return state
 }
 
