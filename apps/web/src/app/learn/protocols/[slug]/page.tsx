@@ -245,13 +245,13 @@ const compare = sg.wrap(async (args: { products: string[] }) => {
     name: 'ACP',
     fullName: 'Agentic Commerce Protocol',
     backer: 'OpenAI + Stripe',
-    status: 'Ready',
+    status: 'Pending',
     overview:
       'ACP (Agentic Commerce Protocol) is a joint initiative by OpenAI and Stripe to enable AI agents to purchase goods and services autonomously. It combines OpenAI\'s agent framework with Stripe\'s payment infrastructure to create a seamless commerce layer where agents can discover, evaluate, and pay for services on behalf of their users.',
     howItWorks:
       'ACP defines a three-party model: the Consumer Agent (acting on behalf of a user), the Service Provider (offering a tool or service), and the Payment Facilitator (Stripe). The consumer agent discovers available services through ACP-compatible registries, evaluates them based on price, quality, and trust signals, and initiates a transaction.\n\nWhen the agent decides to purchase, it sends an ACP transaction request containing the service ID, the user\'s payment authorization, and any negotiated terms. Stripe processes the payment, the service provider fulfills the request, and the agent receives the result — all in a single round-trip.\n\nACP includes built-in dispute resolution, refund flows, and trust scoring. Agents build reputation over time based on payment history and behavior, which service providers can use to offer preferential pricing or priority access.',
     integration:
-      "SettleGrid integrates with ACP as a service provider. Your tool is registered in ACP-compatible registries with pricing metadata, and when an OpenAI-powered agent initiates a transaction, SettleGrid validates the ACP payment authorization with Stripe, executes your tool, and meters the invocation. Revenue settles through Stripe Connect alongside all other SettleGrid payouts.",
+      "SettleGrid's ACP support is in development and switched off. The hosted proxy recognizes an ACP request, but it does not accept ACP payments yet.",
     detectionHeader: 'Authorization: ACP <transaction-id>',
     identityType: 'acp-transaction',
     paymentType: 'stripe-acp',
@@ -268,7 +268,7 @@ const sg = settlegrid.init({
       'full-review': { costCents: 50 },
     },
   },
-  // ACP transactions are validated automatically
+  // Buyers pay with their SettleGrid API key; ACP isn't accepted yet
 })
 
 const securityScan = sg.wrap(async (args: { repoUrl: string }) => {

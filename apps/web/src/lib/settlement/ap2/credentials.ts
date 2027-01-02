@@ -99,6 +99,12 @@ export function getEligiblePaymentMethods(
 // ---- Skill: provision_credentials -------------------------------------------
 
 /**
+ * Signs the credentials that can be used once. Earlier versions signed with the secret itself, and a settlement of theirs doesn't
+ * show its credential. So their credentials are refused now, and these ones are refused by an earlier version that is still running.
+ */
+export const ap2CredentialKey = () => crypto.createHmac('sha256', getAp2SigningSecret()).update('ap2-credential:once').digest('hex')
+
+/**
  * Creates a tokenized credential (VDC) for a consumer.
  * Returns a credential reference and a signed JWT.
  */
@@ -111,7 +117,7 @@ export function provisionCredentials(
 ): { credentialRef: string; vdc: string } {
   // Fail-closed via the single hardened getter (G0-2) — never the public
   // 'ap2-dev-secret' fallback that made these VDCs forgeable.
-  const secretKey = getAp2SigningSecret()
+  const secretKey = ap2CredentialKey()
 
   const claims: VDCClaims = {
     iss: 'settlegrid.ai',

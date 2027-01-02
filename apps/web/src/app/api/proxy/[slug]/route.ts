@@ -31,9 +31,9 @@ import { executeCircleNanoSettlement, circleNanoOperationId } from '@/lib/settle
 import { settlementEntryId } from '@/lib/settlement/ledger'
 import { minimizeInvocationMetadata } from '@/lib/settlement/invocations-payer-min'
 import { parseCircleNanoProof } from '@settlegrid/mcp'
-import { isAp2Request, validateAp2Payment, generateAp2_402Response } from '@/lib/ap2-proxy'
+import { isAp2Request } from '@/lib/ap2-proxy'
 import { isVisaTapRequest, validateVisaTapPayment, generateVisaTap402Response } from '@/lib/visa-tap-proxy'
-import { isAcpRequest, validateAcpPayment, generateAcp402Response } from '@/lib/acp-proxy'
+import { isAcpRequest } from '@/lib/acp-proxy'
 import { isUcpRequest, isUcpEnabled, validateUcpPayment, generateUcp402Response } from '@/lib/ucp-proxy'
 import { isMastercardRequest, isMastercardEnabled, mastercardAdapter, validateMastercardPayment, generateMastercard402Response } from '@/lib/mastercard-proxy'
 import { isCircleNanoRequest, validateCircleNanoCredentialString, generateCircleNano402Response } from '@/lib/circle-nano-proxy'
@@ -51,10 +51,7 @@ import {
   getX402PaymentAddress,
   X402_MAINNET_NETWORK,
   isCircleNanoKernelEnabled,
-  isAp2Enabled,
   isVisaTapEnabled,
-  isAcpEnabled,
-  isAp2SettlementEnabled,
   isUcpSettlementEnabled,
   isDrainSettlementEnabled,
   isVisaTapSettlementEnabled,
@@ -489,9 +486,10 @@ async function tryUnifiedAdapterDispatch(
   const enabledMap: EnabledMap = {
     mpp: isMppEnabled,
     x402: isX402Enabled,
-    ap2: isAp2Enabled,
+    // AP2 and ACP are refused, whether or not their keys are set. So are they in the chain below.
+    ap2: () => true,
     'visa-tap': isVisaTapEnabled,
-    acp: isAcpEnabled,
+    acp: () => true,
     ucp: isUcpEnabled,
     'mastercard-vi': isMastercardEnabled,
     // B1.1: circle-nano keys on the recipient (settlement-capability) gate so the
@@ -542,11 +540,11 @@ async function tryUnifiedAdapterDispatch(
     case 'x402':
       return handleX402Proxy(request, slug, requestId, startTime)
     case 'ap2':
-      return handleAp2Proxy(request, slug, requestId, startTime)
+      return refuseRail('ap2', slug, requestId)
     case 'visa-tap':
       return handleVisaTapProxy(request, slug, requestId, startTime)
     case 'acp':
-      return handleAcpProxy(request, slug, requestId, startTime)
+      return refuseRail('acp', slug, requestId)
     case 'ucp':
       return handleProtocolProxy(request, slug, requestId, startTime, 'ucp')
     case 'mastercard-vi':
@@ -656,13 +654,13 @@ async function handleProxy(
     }
 
     // 5. AP2 (Google Agentic Payments Protocol)
-    if (isAp2Enabled() && isAp2Request(request)) {
-      return handleAp2Proxy(request, slug, requestId, startTime)
+    if (isAp2Request(request)) {
+      return refuseRail('ap2', slug, requestId)
     }
 
     // 6. ACP (Agentic Commerce Protocol — Stripe + OpenAI)
-    if (isAcpEnabled() && isAcpRequest(request)) {
-      return handleAcpProxy(request, slug, requestId, startTime)
+    if (isAcpRequest(request)) {
+      return refuseRail('acp', slug, requestId)
     }
 
     // 7. UCP (Universal Commerce Protocol)
@@ -2445,64 +2443,6 @@ async function handleCircleNanoProxy(
   )
 }
 
-// ─── AP2 Proxy Handler ──────────────────────────────────────────────────────
-
-async function handleAp2Proxy(
-  request: NextRequest,
-  slug: string,
-  requestId: string,
-  startTime: number
-): Promise<NextResponse> {
-  // G3-8 CREDIT-BOUNDARY dark-gate. AP2 validates a self-issued HS256 JWT and
-  // collects NO external money, yet forwardAndBill credits the WITHDRAWABLE
-  // developers.balanceCents. Refuse before validating (mirrors x402's
-  // isX402SettlementEnabled shape) until a real settlement path exists. Keyed on
-  // AP2_SETTLEMENT_ENABLED — NOT the routing gate isAp2Enabled (set in prod).
-  if (!isAp2SettlementEnabled()) {
-    logger.info('proxy.ap2_settlement_not_configured', { slug, requestId })
-    return errorResponse('AP2 settlement is not currently available on this SettleGrid instance.', 503, 'SETTLEMENT_NOT_CONFIGURED', requestId)
-  }
-
-  const lookup = await lookupToolBySlug(slug, requestId)
-  if (!lookup.ok) return lookup.error
-  const { toolRow } = lookup
-
-  const costCents = getCostCents(toolRow.pricingConfig)
-
-  const ap2Result = await validateAp2Payment(request, {
-    slug: toolRow.slug,
-    costCents,
-    displayName: toolRow.name,
-    merchantId: 'settlegrid_platform',
-  })
-
-  if (!ap2Result.valid) {
-    logger.info('proxy.ap2_payment_required', {
-      slug,
-      costCents,
-      errorCode: ap2Result.error?.code,
-      requestId,
-    })
-
-    const ap2Response = generateAp2_402Response(toolRow.slug, costCents, toolRow.name)
-    const body = await ap2Response.text()
-    const headers = new Headers(ap2Response.headers)
-    if (requestId) headers.set('x-request-id', requestId)
-    return new NextResponse(body, { status: 402, headers })
-  }
-
-  return forwardAndBill(
-    request, toolRow, 'ap2', costCents, slug, requestId, startTime,
-    ap2Result.transactionId,
-    ap2Result.consumerId,
-    {},
-    {
-      ap2PaymentMethod: ap2Result.paymentMethod ?? null,
-      ap2MandateType: ap2Result.mandateType ?? null,
-    }
-  )
-}
-
 // ─── Visa TAP Proxy Handler ─────────────────────────────────────────────────
 
 async function handleVisaTapProxy(
@@ -2565,54 +2505,10 @@ async function handleVisaTapProxy(
   )
 }
 
-// ─── ACP Proxy Handler ──────────────────────────────────────────────────────
-
-async function handleAcpProxy(
-  request: NextRequest,
-  slug: string,
-  requestId: string,
-  startTime: number
-): Promise<NextResponse> {
-  const lookup = await lookupToolBySlug(slug, requestId)
-  if (!lookup.ok) return lookup.error
-  const { toolRow } = lookup
-
-  const costCents = getCostCents(toolRow.pricingConfig)
-
-  const acpResult = await validateAcpPayment(request, {
-    slug: toolRow.slug,
-    costCents,
-    displayName: toolRow.name,
-    recipientId: process.env.ACP_RECIPIENT_ID,
-  })
-
-  if (!acpResult.valid) {
-    logger.info('proxy.acp_payment_required', {
-      slug,
-      costCents,
-      errorCode: acpResult.error?.code,
-      requestId,
-    })
-
-    const acpResponse = generateAcp402Response(toolRow.slug, costCents, toolRow.name)
-    const body = await acpResponse.text()
-    const headers = new Headers(acpResponse.headers)
-    if (requestId) headers.set('x-request-id', requestId)
-    return new NextResponse(body, { status: 402, headers })
-  }
-
-  return forwardAndBill(
-    request, toolRow, 'acp', costCents, slug, requestId, startTime,
-    acpResult.paymentIntentId ?? acpResult.checkoutSessionId,
-    acpResult.customerId,
-    {
-      ...(acpResult.checkoutSessionId ? { 'X-SettleGrid-ACP-Session-Id': acpResult.checkoutSessionId } : {}),
-    },
-    {
-      acpCheckoutSessionId: acpResult.checkoutSessionId ?? null,
-      acpPaymentIntentId: acpResult.paymentIntentId ?? null,
-    }
-  )
+/** The proxy takes no ACP or AP2 payment, whichever keys and switches are set: it has no code that bills one. Stripe and the tool aren't called. */
+function refuseRail(rail: 'acp' | 'ap2', slug: string, requestId: string): NextResponse {
+  logger.info(`proxy.${rail}_settlement_not_configured`, { slug, requestId })
+  return errorResponse(`${rail.toUpperCase()} settlement is not currently available on this SettleGrid instance.`, 503, 'SETTLEMENT_NOT_CONFIGURED', requestId)
 }
 
 // ─── Generic Protocol Proxy Handler (UCP, Mastercard, Circle Nano) ──────────
