@@ -4,6 +4,7 @@
  * @see packages/mcp/src/adapters/ap2.ts
  */
 
+import { createHash } from 'node:crypto'
 import {
   AP2Adapter,
   isAp2Request as isAp2RequestCore,
@@ -12,7 +13,8 @@ import {
   generateAp2_402Response as generateAp2_402ResponseCore,
 } from '@settlegrid/mcp'
 import type { Ap2PaymentResult, Ap2ToolConfig, Ap2ErrorCode, AdapterLogger } from '@settlegrid/mcp'
-import { isAp2Enabled, getAp2SigningSecret, getAppUrl } from './env'
+import { isAp2Enabled, getAppUrl } from './env'
+import { ap2CredentialKey } from './settlement/ap2/credentials'
 import { createSanitizingAdapterLogger } from './sanitizing-adapter-logger'
 
 const ap2Adapter = new AP2Adapter()
@@ -35,10 +37,15 @@ export async function validateAp2Payment(
   return validateAp2PaymentCore(request, {
     enabled,
     toolConfig,
-    signingSecret: enabled ? getAp2SigningSecret() : '',
+    signingSecret: enabled ? ap2CredentialKey() : '',
     logger: appLogger,
   })
 }
+
+/**
+ * Made from the credential, so one that is sent again is the same transaction. A valid credential has one spelling only: the validator
+ * compares the text of its signature with the one it makes, and that signs the text of the other two parts. */
+export const ap2TransactionId = (credential: string) => createHash('sha256').update(`ap2:${credential}`).digest('hex')
 
 /**
  * P5 — credential-string variant of {@link validateAp2Payment} for the
@@ -46,6 +53,7 @@ export async function validateAp2Payment(
  * which receive the VDC in `paymentContext.payment.proof` rather than in
  * request headers. Injects the same env-derived secret + enablement +
  * logger as the request-based wrapper, so both paths validate identically.
+ * Verify and settle accept a transaction id once.
  */
 export async function validateAp2CredentialString(
   credential: string | null,
@@ -53,12 +61,13 @@ export async function validateAp2CredentialString(
 ): Promise<Ap2PaymentResult> {
   // Same enablement-gated fetch as validateAp2Payment (see note there).
   const enabled = isAp2Enabled()
-  return validateAp2CredentialStringCore(credential, {
+  const result = await validateAp2CredentialStringCore(credential, {
     enabled,
     toolConfig,
-    signingSecret: enabled ? getAp2SigningSecret() : '',
+    signingSecret: enabled ? ap2CredentialKey() : '',
     logger: appLogger,
   })
+  return result.valid && credential ? { ...result, transactionId: ap2TransactionId(credential) } : result
 }
 
 export function generateAp2_402Response(
