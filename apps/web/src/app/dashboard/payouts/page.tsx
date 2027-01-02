@@ -26,6 +26,7 @@ import { developers, payouts as payoutsTable } from '@/lib/db/schema'
 import { requireDeveloper } from '@/lib/middleware/auth'
 import { getStripeClient } from '@/lib/rails'
 import { logger } from '@/lib/logger'
+import { payableCents } from '@/lib/earnings-review'
 import ScheduleForm from './schedule-form'
 import TriggerPayoutButton from './trigger-button'
 import { SCHEDULE_TTL_MS, nextPayoutDates } from './_lib'
@@ -225,6 +226,7 @@ export default async function PayoutsPage() {
       payoutScheduleSyncedAt: developers.payoutScheduleSyncedAt,
       payoutMinimumCents: developers.payoutMinimumCents,
       balanceCents: developers.balanceCents,
+      underReviewCents: developers.underReviewCents,
       onboardingPaused: developers.onboardingPaused,
       onboardingPausedReason: developers.onboardingPausedReason,
     })
@@ -233,6 +235,8 @@ export default async function PayoutsPage() {
     .limit(1)
 
   if (!dev) unauthorized()
+  const payable = payableCents(dev.balanceCents, dev.underReviewCents)
+  const waiting = dev.balanceCents - payable
 
   // Spec: cache schedule with 1-hour TTL. Refresh from Stripe lazily
   // when stale; fall back to cached value on Stripe error.
@@ -376,18 +380,24 @@ export default async function PayoutsPage() {
               initialWeekday={initialWeekday}
               initialMonthDay={dev.payoutScheduleMonthDay ?? null}
             />
+            {waiting > 0 && (
+              <p className="text-sm text-gray-700 dark:text-gray-300">
+                <strong>${(waiting / 100).toFixed(2)}</strong> of your balance was paid from granted credit. It waits
+                for a review by SettleGrid and is paid out after that.
+              </p>
+            )}
             {/* Manual trigger — only when Connect is active and balance
                 meets the threshold. Server-side eligibility checks
                 are still authoritative; we hide the button when we
                 already know it'd 400. */}
             {dev.stripeConnectStatus === 'active' &&
-              dev.balanceCents >= dev.payoutMinimumCents && (
+              payable >= dev.payoutMinimumCents && (
                 <div className="border-t border-gray-200 dark:border-[#2A2D3E] pt-4">
                   <h3 className="text-sm font-semibold text-indigo dark:text-gray-100 mb-2">
                     Or pay out now
                   </h3>
                   <TriggerPayoutButton
-                    balanceCents={dev.balanceCents}
+                    balanceCents={payable}
                     payoutMinimumCents={dev.payoutMinimumCents}
                   />
                 </div>

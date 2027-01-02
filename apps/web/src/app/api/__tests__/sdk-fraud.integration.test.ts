@@ -128,7 +128,7 @@ const TABLES = `
     CREATE TABLE developers (id uuid PRIMARY KEY, slug text, tier text DEFAULT 'free', is_founding_member boolean DEFAULT false, balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz);
     CREATE TABLE tools (id uuid PRIMARY KEY, developer_id uuid, slug text, name text, category text, proxy_endpoint text, status text DEFAULT 'active', pricing_config jsonb,
       total_invocations integer DEFAULT 0, total_revenue_cents integer DEFAULT 0, verified boolean DEFAULT false, updated_at timestamptz);
-    CREATE TABLE consumers (id uuid PRIMARY KEY, email text, global_balance_cents integer NOT NULL DEFAULT 0);
+    CREATE TABLE consumers (id uuid PRIMARY KEY, email text, global_balance_cents integer NOT NULL DEFAULT 0, academic_granted_at timestamptz);
     CREATE TABLE consumer_tool_balances (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid, tool_id uuid,
       balance_cents integer NOT NULL, spending_limit_cents integer, spending_limit_period text, current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz);
     CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text NOT NULL, event_type text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now());

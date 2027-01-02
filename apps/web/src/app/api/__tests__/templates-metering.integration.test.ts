@@ -84,7 +84,7 @@ beforeAll(async () => {
   await pg.exec(`
     CREATE TABLE developers (
       id uuid PRIMARY KEY, tier text NOT NULL DEFAULT 'free', is_founding_member boolean NOT NULL DEFAULT false,
-      balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now()
+      balance_cents integer NOT NULL DEFAULT 0, under_review_cents integer NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now()
     );
     CREATE TABLE tools (
       id uuid PRIMARY KEY, developer_id uuid NOT NULL, slug text NOT NULL, status text NOT NULL DEFAULT 'active',
@@ -92,7 +92,7 @@ beforeAll(async () => {
       total_revenue_cents integer NOT NULL DEFAULT 0, verified boolean NOT NULL DEFAULT false,
       updated_at timestamptz NOT NULL DEFAULT now()
     );
-    CREATE TABLE consumers (id uuid PRIMARY KEY, global_balance_cents integer NOT NULL DEFAULT 0);
+    CREATE TABLE consumers (id uuid PRIMARY KEY, global_balance_cents integer NOT NULL DEFAULT 0, academic_granted_at timestamptz);
     CREATE TABLE consumer_tool_balances (
       id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid NOT NULL, tool_id uuid NOT NULL,
       balance_cents integer NOT NULL DEFAULT 0, spending_limit_cents integer, spending_limit_period text,

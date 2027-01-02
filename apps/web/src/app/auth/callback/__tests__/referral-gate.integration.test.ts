@@ -40,6 +40,7 @@ CREATE TABLE "developers" (
   "stripe_customer_id" text,
   "stripe_subscription_id" text,
   "balance_cents" integer NOT NULL DEFAULT 0,
+  "under_review_cents" integer NOT NULL DEFAULT 0,
   "payout_schedule" text NOT NULL DEFAULT 'monthly',
   "payout_minimum_cents" integer NOT NULL DEFAULT 2500,
   "notification_preferences" jsonb NOT NULL DEFAULT '{}',

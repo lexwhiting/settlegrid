@@ -51,6 +51,7 @@ import { writeAuditLog } from '@/lib/audit'
 import { logger } from '@/lib/logger'
 import { payoutNotificationEmail, sendEmail } from '@/lib/email'
 import { calculateMonthlyMarginalTakeCents } from '@/lib/pricing'
+import { payableCents } from '@/lib/earnings-review'
 
 /**
  * Payout statuses whose gross counts toward the developer's month-to-date
@@ -232,6 +233,7 @@ export async function processPayout(
           email: developers.email,
           name: developers.name,
           balanceCents: developers.balanceCents,
+          underReviewCents: developers.underReviewCents,
           stripeConnectId: developers.stripeConnectId,
           stripeConnectStatus: developers.stripeConnectStatus,
           payoutMinimumCents: developers.payoutMinimumCents,
@@ -270,16 +272,17 @@ export async function processPayout(
         }
       }
 
-      if (developer.balanceCents < developer.payoutMinimumCents) {
+      // Earnings under review stay in the balance.
+      const grossCents = payableCents(developer.balanceCents, developer.underReviewCents)
+      if (grossCents < developer.payoutMinimumCents) {
+        const waiting = developer.balanceCents - grossCents
         return {
           ok: false as const,
           errorCode: 'BELOW_MINIMUM' as const,
-          errorMessage: `Balance ($${(developer.balanceCents / 100).toFixed(2)}) is below the minimum payout threshold ($${(developer.payoutMinimumCents / 100).toFixed(2)}).`,
+          errorMessage: `Balance ($${(grossCents / 100).toFixed(2)}) is below the minimum payout threshold ($${(developer.payoutMinimumCents / 100).toFixed(2)}).${waiting > 0 ? ` Another $${(waiting / 100).toFixed(2)} waits for a review.` : ''}`,
           httpStatus: 400,
         }
       }
-
-      const grossCents = developer.balanceCents
 
       // Derive periodStart from the previous COMPLETED payout's periodEnd.
       // This eliminates overlap between consecutive payouts that the old
@@ -358,7 +361,7 @@ export async function processPayout(
 
       await tx
         .update(developers)
-        .set({ balanceCents: 0, updatedAt: now })
+        .set({ balanceCents: developer.balanceCents - grossCents, updatedAt: now })
         .where(eq(developers.id, developer.id))
 
       return {

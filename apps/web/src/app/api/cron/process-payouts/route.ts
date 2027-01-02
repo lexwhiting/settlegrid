@@ -40,6 +40,7 @@ import { getStripeSecretKey } from '@/lib/env'
 import { verifyCronAuth } from '@/lib/cron-auth'
 import { logger } from '@/lib/logger'
 import { processPayout } from '@/lib/payouts/process'
+import { payableCents } from '@/lib/earnings-review'
 import { calculateTakeCents } from '@/lib/pricing'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
@@ -292,7 +293,7 @@ export async function GET(request: NextRequest) {
     //
     // SQL filter:
     //   stripe_connect_status = 'active'
-    //   balance_cents >= payout_minimum_cents
+    //   balance_cents - under_review_cents >= payout_minimum_cents
     //   NOT EXISTS (recent payouts row for this developer in the last
     //               23h with status processing|completed|unknown)
     //
@@ -311,12 +312,13 @@ export async function GET(request: NextRequest) {
       .select({
         id: developers.id,
         balanceCents: developers.balanceCents,
+        underReviewCents: developers.underReviewCents,
       })
       .from(developers)
       .where(
         and(
           eq(developers.stripeConnectStatus, 'active'),
-          gte(developers.balanceCents, developers.payoutMinimumCents),
+          gte(sql`${developers.balanceCents} - ${developers.underReviewCents}`, developers.payoutMinimumCents),
           sql`NOT EXISTS (
             SELECT 1 FROM ${payoutsTable}
             WHERE ${payoutsTable.developerId} = ${developers.id}
@@ -354,8 +356,8 @@ export async function GET(request: NextRequest) {
     // transfer at or above what will actually be sent, so the check
     // stays conservative without a per-developer month-to-date query.
     const totalEligibleCents = eligible.reduce((sum, d) => {
-      const net = d.balanceCents - calculateTakeCents(d.balanceCents)
-      return sum + net
+      const gross = payableCents(d.balanceCents, d.underReviewCents)
+      return sum + gross - calculateTakeCents(gross)
     }, 0)
     try {
       const stripe = getStripe()

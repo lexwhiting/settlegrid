@@ -77,7 +77,7 @@ beforeAll(async () => {
     CREATE TABLE developers (
       id uuid PRIMARY KEY, email text NOT NULL DEFAULT 'dev@example.com', name text,
       stripe_connect_id text, stripe_connect_status text NOT NULL,
-      balance_cents integer NOT NULL, payout_minimum_cents integer NOT NULL DEFAULT 100,
+      balance_cents integer NOT NULL, under_review_cents integer NOT NULL DEFAULT 0, payout_minimum_cents integer NOT NULL DEFAULT 100,
       created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
     );
     CREATE TABLE payouts (

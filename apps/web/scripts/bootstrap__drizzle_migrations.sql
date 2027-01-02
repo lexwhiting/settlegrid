@@ -133,6 +133,11 @@ INSERT INTO "drizzle"."__drizzle_migrations" (hash, created_at)
 SELECT 'd11954736be2138fbd239e3099c3d6db9747e69937646cfc5e356bc0ff8cb9be', 1783185585000
 WHERE NOT EXISTS (SELECT 1 FROM "drizzle"."__drizzle_migrations" WHERE hash = 'd11954736be2138fbd239e3099c3d6db9747e69937646cfc5e356bc0ff8cb9be');
 
+-- 0019_earnings_under_review  (hand-written, not in journal; 2026-12-31 — APPLY-THEN-DEPLOY: apply the .sql via SQL Editor + seed this row BEFORE the code that reads the column deploys; see the 0019 header)
+INSERT INTO "drizzle"."__drizzle_migrations" (hash, created_at)
+SELECT 'cde387add259e9a0a237adc156f5326b0389f6ce6d74eecb3a73bd7a72cc27a5', 1798675200000
+WHERE NOT EXISTS (SELECT 1 FROM "drizzle"."__drizzle_migrations" WHERE hash = 'cde387add259e9a0a237adc156f5326b0389f6ce6d74eecb3a73bd7a72cc27a5');
+
 COMMIT;
 
 -- POST-RUN VERIFICATION (run separately after the bootstrap):
@@ -140,6 +145,6 @@ COMMIT;
 --   FROM "drizzle"."__drizzle_migrations"
 --   ORDER BY created_at;
 --
--- Expected: 19 rows. MAX(created_at) = 1783185585000 (0018_email_suppressions).
+-- Expected: 20 rows. MAX(created_at) = 1798675200000 (0019_earnings_under_review).
 -- All three journal folderMillis (1773459112883, 1776513600000, 1777737600000)
 -- are < MAX, so drizzle-kit migrate will correctly skip them.

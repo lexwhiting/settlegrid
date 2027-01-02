@@ -22,6 +22,7 @@ import {
   logFailoverEvent,
 } from '@/lib/failover'
 import { SWITCHES } from '@/lib/feature-switches'
+import { addToReview } from '@/lib/earnings-review'
 import { safeFetch, assertSafeUrlSync, SsrfBlockedError } from '@/lib/safe-egress'
 import { isMppRequest, validateMppPayment, generateMpp402Response } from '@/lib/mpp'
 import { isX402Request, validateX402Payment, generateX402_402Response } from '@/lib/x402-proxy'
@@ -353,13 +354,13 @@ const LIMIT_REACHED = 'Spending budget exceeded for this billing period.'
  * tool, or else whole from general credit, and never past the buyer's limit for the
  * tool. Both are checked as the money moves, so overlapping calls can leave nothing
  * to take. `cents` is what was really taken; callers credit the developer with that,
- * never with the price.
+ * never with the price, and pass `isGranted` on to `addToReview`.
  */
 async function collectFromBuyer(params: {
   consumerId: string
   toolId: string
   costCents: number
-}): Promise<{ cents: number; from: 'per_tool' | 'global' | 'none'; limitReached?: boolean }> {
+}): Promise<{ cents: number; from: 'per_tool' | 'global' | 'none'; limitReached?: boolean; isGranted?: boolean }> {
   const { consumerId, toolId, costCents } = params
   const held = heldForTool(consumerId, toolId)
 
@@ -387,11 +388,11 @@ async function collectFromBuyer(params: {
       .update(consumers)
       .set({ globalBalanceCents: sql`${consumers.globalBalanceCents} - ${costCents}` })
       .where(and(eq(consumers.id, consumerId), sql`${consumers.globalBalanceCents} >= ${costCents}`))
-      .returning({ globalBalanceCents: consumers.globalBalanceCents })
+      .returning({ grantedAt: consumers.academicGrantedAt })
     if (!globalDebit) return { cents: 0, from: 'none' }
 
     if (row) await tx.update(consumerToolBalances).set(countInPeriod(costCents)).where(held)
-    return { cents: costCents, from: 'global' }
+    return { cents: costCents, from: 'global', isGranted: !!globalDebit.grantedAt }
   })
 }
 
@@ -917,6 +918,7 @@ async function handleProxy(
               }).where(eq(tools.id, auth.toolId)),
               db.update(developers).set({
                 balanceCents: sql`${developers.balanceCents} + ${costCents}`,
+                ...addToReview(costCents, collected.isGranted),
                 updatedAt: new Date(),
               }).where(eq(developers.id, auth.tool.developerId)),
             ])
@@ -1127,11 +1129,13 @@ async function handleProxy(
     // on `actualCost > 0` regardless of whether the money actually moved.
     let collectedCents = 0
     let collectedFrom: 'per_tool' | 'global' | 'none' = 'none'
+    let isGranted = false
 
     if (actualCost > 0) {
       const collected = await collectFromBuyer({ consumerId: auth.consumerId, toolId: auth.toolId, costCents: actualCost })
       collectedCents = collected.cents
       collectedFrom = collected.from
+      isGranted = !!collected.isGranted
 
       if (collectedCents === 0) {
         // Nothing was taken — a concurrent invocation used the consumer's
@@ -1170,6 +1174,7 @@ async function handleProxy(
               .update(developers)
               .set({
                 balanceCents: sql`${developers.balanceCents} + ${collectedCents}`,
+                ...addToReview(collectedCents, isGranted),
                 updatedAt: new Date(),
               })
               .where(eq(developers.id, auth.tool.developerId)),
@@ -2819,9 +2824,9 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
     const actualCost = !isTestKey ? costCents : 0
 
     // Bill at original tool's rate, and credit only what was collected.
-    const { cents: collectedCents, from: collectedFrom, limitReached } = actualCost > 0
+    const { cents: collectedCents, from: collectedFrom, limitReached, isGranted } = actualCost > 0
       ? await collectFromBuyer({ consumerId, toolId, costCents: actualCost })
-      : { cents: 0, from: 'none' as const, limitReached: false }
+      : { cents: 0, from: 'none' as const, limitReached: false, isGranted: false }
 
     if (collectedCents > 0) {
       // Credit the original developer
@@ -2835,6 +2840,7 @@ async function attemptFailover(params: FailoverParams): Promise<NextResponse | n
           }).where(eq(tools.id, toolId)),
           db.update(developers).set({
             balanceCents: sql`${developers.balanceCents} + ${collectedCents}`,
+            ...addToReview(collectedCents, isGranted),
             updatedAt: new Date(),
           }).where(eq(developers.id, developerId)),
         ])

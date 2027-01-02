@@ -30,10 +30,10 @@ import {
 // ── (A) manifest ↔ schema.ts (drizzle runtime metadata) ────────────────────────
 
 describe('money-schema manifest ↔ schema.ts (DC-24 teeth)', () => {
-  it('manifest covers exactly the 13 load-bearing money columns (FOLD 8)', () => {
+  it('manifest covers exactly the 14 load-bearing money columns (FOLD 8)', () => {
     // A guard so a column silently dropped from the manifest (un-guarding a money
     // column) is loud. Update this count deliberately when the money set changes.
-    expect(MONEY_COLUMNS.length).toBe(13)
+    expect(MONEY_COLUMNS.length).toBe(14)
   })
 
   it.each(MONEY_COLUMNS.map((c) => [`${c.table}.${c.column}`, c] as const))(

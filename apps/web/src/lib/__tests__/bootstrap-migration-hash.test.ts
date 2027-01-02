@@ -46,3 +46,7 @@ describe('0018_email_suppressions migration ledger-hash parity', () => {
     expect(bootstrap).not.toContain('41ac48c4cfb2d2b158171de0ce368754b74927e8630980fb1ad9d87b7fada4ed')
   })
 })
+
+it('0019_earnings_under_review: the seeded hash equals the current file sha256', () => {
+  expect(bootstrap.split(fileSha256('drizzle/0019_earnings_under_review.sql'))).toHaveLength(3)
+})
