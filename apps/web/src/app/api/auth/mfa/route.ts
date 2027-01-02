@@ -6,7 +6,6 @@ import { successResponse, errorResponse, internalErrorResponse, parseBody } from
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
 import { FACTOR_NAME, isEarlierSetUp } from '@/lib/auth/second-step'
-import { deleteSupabaseFactor } from '@/lib/supabase/admin'
 
 export const maxDuration = 30
 
@@ -41,7 +40,7 @@ export async function GET(request: NextRequest) {
 
     // List enrolled factors to get factor details
     const { data: factorsData } = await supabase.auth.mfa.listFactors()
-    const totpFactors = (factorsData?.totp ?? []).filter((f) => !isEarlierSetUp(f))
+    const totpFactors = factorsData?.totp ?? []
 
     return successResponse({
       enrolled: totpFactors.length > 0,
@@ -83,9 +82,6 @@ export async function POST(request: NextRequest) {
     }
 
     const supabase = createSupabaseFromRequest(request)
-    const { data: { user } } = await supabase.auth.getUser()
-    for (const earlier of user?.factors?.filter(isEarlierSetUp) ?? []) await deleteSupabaseFactor(user!.id, earlier.id)
-
     const { data, error } = await supabase.auth.mfa.enroll({
       factorType: 'totp',
       friendlyName: FACTOR_NAME,

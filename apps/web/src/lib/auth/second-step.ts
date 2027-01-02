@@ -15,9 +15,9 @@ export function secondStepUrl(redirect: string): string {
 }
 
 /**
- * Set-ups made with the earlier settings page have this name. That page got its QR picture in another way, so they are replaced and
- * not carried over. They count as no set-up at all: sign-in never asked for them, and the settings page offers to set up again,
- * which removes them.
+ * Set-ups made with the earlier settings page have this name. They are not carried over. A finished one is not accepted as a second
+ * step, and not ignored either: the account stays closed, whatever else it has, until support has checked who is asking and has
+ * removed the set-up. So this name never opens anything.
  */
 const EARLIER_NAME = 'SettleGrid'
 export const FACTOR_NAME = 'SettleGrid authenticator'
@@ -33,15 +33,17 @@ function tokenClaims(token: string): { sub?: unknown; aal?: unknown; amr?: unkno
 }
 
 /**
- * True when the account has a verified factor and this session hasn't given the
- * code (assurance level below aal2).
+ * True when the account has a verified factor and this session hasn't given a
+ * code for it: its level is below aal2, or its last code is from before the
+ * account's present set-ups, so it was for one that has been removed. Always true
+ * with a finished set-up of the earlier page.
  *
  * Pass the user that `getUser()` returned on the same client. Supabase Auth
  * answered that call, so the factor list is current and the access token is
  * genuine; no further request is needed to read the level from it. The copy of
  * the user inside the session cookie is not used. The token can be renewed
  * between the two calls, so it also has to belong to the same user. A level that
- * can't be read counts as "code not given".
+ * or a time that can't be read counts as "code not given".
  *
  * Supabase leaves `factors` out for an account without any.
  */
@@ -51,22 +53,27 @@ export async function needsSecondStep(
 ): Promise<boolean> {
   const { factors } = user
   if (factors === undefined || factors === null) return false
-  if (Array.isArray(factors) && !factors.some((f) => f?.status === 'verified' && !isEarlierSetUp(f))) return false
+  if (!Array.isArray(factors)) return true
+  const verified = factors.filter((f) => f?.status === 'verified')
+  if (verified.length === 0) return false
+  if (verified.some(isEarlierSetUp)) return true
 
   try {
     const { data } = await supabase.auth.getSession()
-    const claims = tokenClaims(data.session?.access_token ?? '')
-    return claims.aal !== 'aal2' || claims.sub !== user.id
+    const { sub, aal, amr } = tokenClaims(data.session?.access_token ?? '')
+    // Supabase gives the time of the session's last code in whole seconds, and keeps it when the session is renewed.
+    const setUpAt = Math.floor(Math.min(...verified.map((f) => Date.parse(f.created_at))) / 1000)
+    const hasCode = Array.isArray(amr) && amr.some((m) => m?.method === 'totp' && m.timestamp >= setUpAt)
+    return aal !== 'aal2' || sub !== user.id || !hasCode
   } catch {
     return true
   }
 }
 
-/** The authenticator apps this account can give a code from. */
+/** The authenticator apps this account can give a code from. None with a finished set-up of the earlier page: no code helps then. */
 export function verifiedTotpIds(user: Pick<User, 'factors'>): string[] {
-  return (user.factors ?? [])
-    .filter((f) => f.status === 'verified' && f.factor_type === 'totp' && !isEarlierSetUp(f))
-    .map((f) => f.id)
+  const verified = (user.factors ?? []).filter((f) => f.status === 'verified')
+  return verified.some(isEarlierSetUp) ? [] : verified.filter((f) => f.factor_type === 'totp').map((f) => f.id)
 }
 
 export type SecondStepResult = { ok: true; usedPassword: boolean } | { ok: false; message: string }

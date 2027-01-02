@@ -87,7 +87,7 @@ function VerifyForm() {
         <h1 className="text-2xl font-bold text-indigo dark:text-gray-100">Two-factor authentication</h1>
         <p className="text-sm text-gray-500 dark:text-gray-400 mt-2">
           {noAuthenticator
-            ? 'This account uses a second step that isn’t available here. Please write to support.'
+            ? 'The two-factor set-up of this account has to be renewed. Please write to support, and we will help you back in.'
             : 'Enter the 6-digit code from your authenticator app to finish signing in.'}
         </p>
       </div>
@@ -132,7 +132,7 @@ function VerifyForm() {
       </form>
 
       <p className="mt-6 text-center text-sm text-gray-500 dark:text-gray-400">
-        Lost your device? Write to{' '}
+        {noAuthenticator ? 'Write to' : 'Lost your device? Write to'}{' '}
         <a href="mailto:support@settlegrid.ai" className="font-medium text-brand hover:text-brand-dark dark:text-brand-light">
           support@settlegrid.ai
         </a>

@@ -1,6 +1,5 @@
 import { NextRequest } from 'next/server'
 import { createServerClient } from '@supabase/ssr'
-import { isEarlierSetUp } from '@/lib/auth/second-step'
 
 /**
  * Shared account-deletion controls for the GDPR Art. 17 erasure doors.
@@ -141,7 +140,7 @@ export async function verifyStepUp(
       message: 'Could not verify your authenticator right now. Please try again.',
     }
   }
-  const verifiedFactors = (listed.data?.totp ?? []).filter((f) => f.status === 'verified' && !isEarlierSetUp(f))
+  const verifiedFactors = (listed.data?.totp ?? []).filter((f) => f.status === 'verified')
 
   if (verifiedFactors.length > 0) {
     // Shape guard BEFORE any SDK round-trip (mirrors the PUT mfa-verify zod schema).

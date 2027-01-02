@@ -52,20 +52,23 @@ import * as mfa from '@/app/api/auth/mfa/route'
 import { GET as consumerMe } from '@/app/api/auth/consumer/me/route'
 import { GET as consumerSchedules } from '@/app/api/consumer/schedules/route'
 import { DELETE as deleteConsumer } from '@/app/api/consumer/account/route'
+import { DELETE as deleteDeveloper } from '@/app/api/dashboard/developer/account/route'
 import { GET as authCallback } from '@/app/auth/callback/route'
 
 const SUPABASE = 'https://proj.supabase.test'
 const COOKIE = 'sb-proj-auth-token'
 const USER_ID = '11111111-1111-4111-8111-111111111111'
 const EMAIL = 'dev@example.com'
-const VERIFIED = { id: 'factor-1', factor_type: 'totp', status: 'verified' }
+const SET_UP_AT = '2026-02-01T00:00:00.700Z'
+const VERIFIED = { id: 'factor-1', factor_type: 'totp', status: 'verified', created_at: SET_UP_AT }
 const UNVERIFIED = { id: 'factor-2', factor_type: 'totp', status: 'unverified' }
 /** Made with the earlier settings page, which gave every set-up this name. */
-const EARLIER = { id: '22222222-2222-4222-8222-222222222222', factor_type: 'totp', friendly_name: 'SettleGrid', status: 'verified' }
+const EARLIER = { id: '22222222-2222-4222-8222-222222222222', factor_type: 'totp', friendly_name: 'SettleGrid', status: 'verified', created_at: '2026-01-15T00:00:00Z' }
 const QR = 'data:image/svg+xml;utf-8,<svg xmlns="http://www.w3.org/2000/svg"/>'
 
 const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
-const token = (aal: string | undefined, sub = USER_ID, amr = [{ method: 'password' }]) =>
+/** With aal2, the session has given a code: now, or at the time in `amr`. */
+const token = (aal: string | undefined, sub = USER_ID, amr: unknown = [...(aal === 'aal2' ? [{ method: 'totp', timestamp: Math.floor(Date.now() / 1000) }] : []), { method: 'password', timestamp: 1 }]) =>
   `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub, aal, amr, exp: Math.floor(Date.now() / 1000) + 3600 })}.c2ln`
 
 /** What Supabase Auth answers in the current test, by "METHOD /path". */
@@ -153,9 +156,12 @@ describe.each([['requireDeveloper', requireDeveloper], ['requireConsumer', requi
     auth['GET /user'] = { body: userWith([VERIFIED]) }
     await expect(requireUser(request('/api/x', cookieFor(session(token('aal1'), []))))).rejects.toThrow(/two-factor code/)
   })
-  it.each([['no factors', undefined], ['an empty list', []], ['only an unfinished set-up', [UNVERIFIED]], ['only a set-up of the earlier page', [EARLIER]]])('changes nothing for an account with %s', async (_label, factors) => {
+  it.each([['no factors', undefined], ['an empty list', []], ['only an unfinished set-up', [UNVERIFIED]], ['only an unfinished set-up of the earlier page', [{ ...EARLIER, status: 'unverified' }]]])('changes nothing for an account with %s', async (_label, factors) => {
     expect((await requireUser(request('/api/x', signedIn('aal1', factors)))).email).toBe(EMAIL)
     expect(calls).toEqual(['GET /user'])
+  })
+  it.each([['aal1', [EARLIER]], ['aal2', [EARLIER]], ['aal1', [EARLIER, VERIFIED]], ['aal2', [VERIFIED, EARLIER]]])('refuses every session with a finished set-up of the earlier page: level %s, set-ups %j', async (aal, factors) => {
+    await expect(requireUser(request('/api/x', signedIn(aal, factors)))).rejects.toThrow(/two-factor code/)
   })
   it('refuses when the level is missing from the token', async () => {
     await expect(requireUser(request('/api/x', signedIn(undefined, [VERIFIED])))).rejects.toThrow(/two-factor code/)
@@ -171,8 +177,18 @@ describe('needsSecondStep when the level cannot be determined', () => {
     expect(await needsSecondStep(reader(async () => { throw new Error('offline') }), user)).toBe(true)
     expect(await needsSecondStep(reader(async () => ({ data: { session: null } })), user)).toBe(true)
     expect(await needsSecondStep(withToken('not-a-token'), user)).toBe(true)
-    expect(await needsSecondStep(withToken(token('aal2')), { id: USER_ID, factors: 'unexpected' })).toBe(false)
-    expect(await needsSecondStep(withToken(token('aal1')), { id: USER_ID, factors: 'unexpected' })).toBe(true)
+    expect(await needsSecondStep(withToken(token('aal2')), { id: USER_ID, factors: 'unexpected' })).toBe(true)
+    for (const created_at of [undefined, 'no date']) expect(await needsSecondStep(withToken(token('aal2')), { id: USER_ID, factors: [{ ...VERIFIED, created_at }] })).toBe(true)
+    for (const amr of [undefined, 'totp', [], [null], [{ method: 'totp' }], [{ method: 'password', timestamp: Date.now() }]]) {
+      expect(await needsSecondStep(withToken(token('aal2', USER_ID, amr ?? null)), user)).toBe(true)
+    }
+  })
+  it('a code from before the set-up was for another one, which has been removed: it does not count', async () => {
+    const at = Math.floor(Date.parse(SET_UP_AT) / 1000)
+    const older = { ...VERIFIED, id: 'factor-0', created_at: '2026-01-20T00:00:00Z' }
+    const isNeeded = (timestamp: number, factors: unknown) => needsSecondStep(withToken(token('aal2', USER_ID, [{ method: 'totp', timestamp }])), { id: USER_ID, factors })
+    expect([await isNeeded(at - 1, [VERIFIED]), await isNeeded(at, [VERIFIED])]).toEqual([true, false])
+    expect([await isNeeded(at - 1, [VERIFIED, older]), await isNeeded(at - 1, [VERIFIED, { ...older, status: 'unverified' }])]).toEqual([false, true])
   })
   it('only takes the level from a token of the same user', async () => {
     expect(await needsSecondStep(withToken(token('aal2')), user)).toBe(false)
@@ -197,6 +213,14 @@ describe('route handlers without the code', () => {
   })
 })
 
+describe.each([['developer', '/api/dashboard/developer/account', deleteDeveloper], ['buyer', '/api/consumer/account', deleteConsumer]] as const)('deleting the %s account', (_n, path, remove) => {
+  it.each(['aal1', 'aal2'])('is refused with a finished set-up of the earlier page: level %s', async (aal) => {
+    const body = { confirm: 'DELETE', password: 'right', mfaCode: '123456' }
+    const res = await remove(request(path, signedIn(aal, [EARLIER]), { method: 'DELETE', body }))
+    expect([res.status, (await res.json()).code, new Set(calls)]).toEqual([401, 'UNAUTHORIZED', new Set(['GET /user'])])
+  })
+})
+
 describe('/api/auth/mfa set-up', () => {
   it('returns the picture drawn by Supabase', async () => {
     const cookie = signedIn('aal1')
@@ -206,39 +230,30 @@ describe('/api/auth/mfa set-up', () => {
   })
   const picture = { body: { id: 'factor-1', type: 'totp', totp: { qr_code: '<svg/>', secret: 'S', uri: 'otpauth://totp/x' } } }
   const enroll = (cookie: string) => mfa.POST(request('/api/auth/mfa', cookie, { method: 'POST' }))
-  const REMOVE = `DELETE /admin/users/${USER_ID}/factors/${EARLIER.id}`
 
-  it('takes the place of a set-up of the earlier page, which counts as none', async () => {
-    const cookie = signedIn('aal1', [EARLIER])
-    const status = await (await mfa.GET(request('/api/auth/mfa', cookie))).json()
-    expect(status).toMatchObject({ enrolled: false, factors: [] })
-
-    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service')
-    // As Supabase does: nobody can add a set-up without the code while there is a verified one.
-    let isRemoved = false
-    auth[REMOVE] = () => { isRemoved = true; return { body: EARLIER } }
-    auth['POST /factors'] = () => (isRemoved ? picture : { status: 403, body: { error_code: 'insufficient_aal', msg: 'x' } })
-    expect((await enroll(cookie)).status).toBe(200)
+  it('starts next to an unfinished one of the earlier page, under another name', async () => {
+    auth['POST /factors'] = picture
+    expect((await enroll(signedIn('aal1', [{ ...EARLIER, status: 'unverified' }]))).status).toBe(200)
     expect(sent['POST /factors'].friendly_name).not.toBe(EARLIER.friendly_name)
   })
-  it('leaves a set-up of this page alone, and stops if the earlier one cannot be removed', async () => {
-    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service')
-    auth['POST /factors'] = picture
-    expect((await enroll(signedIn('aal2', [{ ...VERIFIED, friendly_name: 'SettleGrid authenticator' }]))).status).toBe(200)
-    expect(calls.filter((c) => c.includes('/admin/'))).toEqual([])
-    auth[REMOVE] = { status: 500, body: { msg: 'x' } }
-    calls = []
-    expect((await enroll(signedIn('aal1', [EARLIER]))).status).toBe(500)
-    expect(calls).not.toContain('POST /factors')
+  it.each(['aal1', 'aal2'])('changes nothing at Supabase while there is a finished one of the earlier page: level %s', async (aal) => {
+    const cookie = signedIn(aal, [EARLIER, VERIFIED])
+    const answers = [await mfa.GET(request('/api/auth/mfa', cookie)), await enroll(cookie)]
+    for (const factorId of [EARLIER.id, VERIFIED.id]) {
+      answers.push(await mfa.PUT(request('/api/auth/mfa', cookie, { method: 'PUT', body: { factorId, code: '123456' } })))
+      answers.push(await mfa.DELETE(request('/api/auth/mfa', cookie, { method: 'DELETE', body: { factorId } })))
+    }
+    expect(answers.map((r) => r.status)).toEqual(Array(6).fill(401))
+    expect(new Set(calls)).toEqual(new Set(['GET /user']))
   })
   it('does not switch on a set-up that the earlier page began', async () => {
     const begun = { ...EARLIER, status: 'unverified' }
     const res = await mfa.PUT(request('/api/auth/mfa', signedIn('aal1', [begun]), { method: 'PUT', body: { factorId: begun.id, code: '123456' } }))
     expect([res.status, calls.some((c) => c.includes('/challenge'))]).toEqual([409, false])
   })
-  it('a set-up of this page is asked for, also next to one of the earlier page', async () => {
-    await expect(requireDeveloper(request('/api/x', signedIn('aal1', [EARLIER, VERIFIED])))).rejects.toThrow(/two-factor code/)
-    expect(verifiedTotpIds(userWith([EARLIER, VERIFIED]) as never)).toEqual([VERIFIED.id])
+  it('offers no code for an account with a finished one of the earlier page', () => {
+    for (const factors of [[EARLIER], [EARLIER, VERIFIED]]) expect(verifiedTotpIds(userWith(factors) as never)).toEqual([])
+    expect(verifiedTotpIds(userWith([{ ...EARLIER, status: 'unverified' }, VERIFIED]) as never)).toEqual([VERIFIED.id])
   })
   it('hands the browser the session that Supabase issues for the first code', async () => {
     const cookie = signedIn('aal1', [UNVERIFIED])
@@ -269,6 +284,9 @@ describe('middleware', () => {
     ['/register', '/login/verify?redirect=%2Fdashboard'],
   ])('sends %s to the code page', async (path, target) => {
     expect(locationOf(await middleware(request(path, signedIn('aal1', [VERIFIED]))))).toBe(target)
+  })
+  it.each(['aal1', 'aal2'])('sends an account with a finished set-up of the earlier page there: level %s', async (aal) => {
+    expect(locationOf(await middleware(request('/dashboard', signedIn(aal, [EARLIER, VERIFIED]))))).toBe('/login/verify?redirect=%2Fdashboard')
   })
   it.each(['/login/verify', '/docs'])('leaves %s open without the code', async (path) => {
     expect(locationOf(await middleware(request(path, signedIn('aal1', [VERIFIED]))))).toBeUndefined()
