@@ -116,13 +116,13 @@ async function inferLanguage(
 
     const isEsModule = pkg?.type === 'module'
     if (isEsModule) {
-      const tsFiles = await fg('**/*.{ts,tsx}', { cwd: rootDir, ...GLOB_BASE })
+      const tsFiles = await fg('**/*.{ts,tsx,mts,cts}', { cwd: rootDir, ...GLOB_BASE })
       if (tsFiles.length > 0) return 'ts'
     }
 
     // Fall through to js unless the directory is truly empty of source
     // files and has no package.json — in which case the repo is unknown.
-    const anyJsFamily = await fg('**/*.{js,jsx,mjs,cjs,ts,tsx}', {
+    const anyJsFamily = await fg('**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}', {
       cwd: rootDir,
       ...GLOB_BASE,
     })
@@ -207,7 +207,7 @@ async function scanSourcesFor(
   const deadline = Date.now() + SCAN_TIMEOUT_MS
   let files: string[]
   try {
-    files = await fg(['**/*.{ts,tsx,js,jsx,mjs,cjs}'], {
+    files = await fg(['**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}'], {
       cwd: rootDir,
       ...GLOB_BASE,
       absolute: false,

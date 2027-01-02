@@ -20,7 +20,7 @@
       "expectedType": "mcp-server",
       "expectedLanguage": "ts",
       "expectedMinChangedFiles": 1,
-      "notes": "modelcontextprotocol/servers#src/filesystem — single-file MCP server built on McpServer + the higher-level `server.tool(...)` API. Exercises the 'new McpServer() but no setRequestHandler' path — import + init land at the top of the entry file, no handler wraps get emitted."
+      "notes": "modelcontextprotocol/servers#src/filesystem — single-file MCP server built on McpServer + the higher-level `server.registerTool(...)` API. Exercises the callbacks of registerTool()."
     },
     {
       "name": "mcp-memory",

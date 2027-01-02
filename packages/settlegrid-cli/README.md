@@ -5,7 +5,7 @@
 `settlegrid add` detects the repo shape, wraps its handlers with
 [SettleGrid](https://settlegrid.ai) per-call billing, and optionally opens a
 pull request with the changes. Supports local paths and GitHub repos, runs
-in dry-run mode by default, and degrades gracefully to a patch file when no
+without writing files if you pass `--dry-run`, and degrades gracefully to a patch file when no
 GitHub token is available.
 
 ---
@@ -98,21 +98,15 @@ $ settlegrid add --path ./fixtures/mcp-sample --dry-run
 │                   - src/index.ts
 │  skipped files:  (none)
 │  deps to add:   @settlegrid/mcp@^0.5.0
-│  env required:  SETTLEGRID_API_KEY
+│  env required:  (none)
 │
 ◇  preview: src/index.ts
 │
 │  import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-│  import { settlegrid } from '@settlegrid/mcp';
+│  import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 │
-│  const sg = settlegrid.init({
-│    toolSlug: 'mcp-sample',
-│    pricing: { defaultCostCents: 1 }
-│  });
-│
-│  const server = new Server({ name: 'mcp-sample', version: '0.0.0' })
-│
-│  export { server }
+│  import { settlegrid } from '@settlegrid/mcp'
+│  …
 │
 └  dry-run complete — re-run without --dry-run to write changes and update package.json.
 ```
@@ -121,7 +115,7 @@ With `--json`, the same run emits a single line to stdout for scripting:
 
 ```
 $ settlegrid add --path ./fixtures/mcp-sample --dry-run --json
-{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.5.0"},"envVarsRequired":["SETTLEGRID_API_KEY"]},"pr":null,"patchFile":null,"error":null}
+{"status":"dry-run-complete","mode":"dry-run","resolvedDir":"/path/to/fixtures/mcp-sample","detect":{"type":"mcp-server","confidence":0.95,"language":"ts","entryPoints":["src/index.ts"],"reasons":["package.json dependencies declare @modelcontextprotocol/sdk"]},"transform":{"changedFiles":[…],"skipped":[],"addedDependencies":{"@settlegrid/mcp":"^0.5.0"},"envVarsRequired":[]},"pr":null,"patchFile":null,"error":null}
 ```
 
 `detect` and `transform` match the shapes returned by `detectRepoType()`
@@ -139,7 +133,7 @@ settlegrid add https://github.com/acme/mcp-server --out-branch monetize/v1
 
 Runs the codemod on a freshly-cloned copy, pushes the changes to the
 branch, and opens a PR against `main` with a summary body (changed
-files, added dep, required env vars, how-to-remove instructions). Forks
+files, added dep, how billing works, how-to-remove instructions). Forks
 the upstream automatically if the token lacks push access.
 
 ### Example — local repo, no token
@@ -168,7 +162,7 @@ for any script that wants to drive `settlegrid add` programmatically.
 
 | Detected type | Pattern | Transformation |
 |---|---|---|
-| `mcp-server` | `@modelcontextprotocol/sdk` in `package.json.dependencies` OR an `import` of it in source | Wraps `server.setRequestHandler(schema, handler)` with `sg.wrap(handler, { method })`, adds `settlegrid.init({ toolSlug, pricing })` before the first `new Server(...)` |
+| `mcp-server` | `@modelcontextprotocol/sdk` in `package.json.dependencies` OR an `import` of it in source | Bills each tool call: the handlers of `server.tool()` and `server.registerTool()`, if the file shows that `server` is an `McpServer` (by how it is created or by its type), and the handler for the `CallToolRequestSchema` of the MCP SDK. Clients send their SettleGrid API key as `settlegrid-api-key` in `_meta`, or in the `x-api-key` header over HTTP; the server needs version 1.11 or later of the MCP SDK for the first, and 1.14 for the second. Listing tools stays free, and so does a call whose handler throws, returns `isError: true`, or is still running when the client's cancellation reaches it (a stateless HTTP server doesn't pass one on). A result that the MCP SDK rejects after the handler is done, such as one that doesn't fit the tool's `outputSchema`, has been charged by then. If the handler for all calls runs a tool from another file with the `extra` it was given, or with its `signal`, and the same key or none, the two are charged once, as `call-tool`. A request of its own, such as one through an MCP client, needs a key and is charged as well. What looks like a tool but isn't converted, such as `registerToolTask()`, `server.tool()` on an untyped parameter or class field, or a new handler for a registered tool, is listed under "skipped files" for you to change by hand. So is an `update()` that gives a registered tool another name: its calls stay billed under the first one. Check that no tool is missing: one that is registered indirectly can be left out of the list |
 | `langchain-tool` | `@langchain/core` / `langchain` dep AND a class extending `StructuredTool` / `DynamicStructuredTool` / `Tool` | Wraps each class's `_call` / `invoke` method body with `return await sg.wrap(async () => {...}, { method: this.name })()` |
 | `rest-api` | `express` / `fastify` / `hono` / `koa` / `@hono/node-server` in deps | Bills every `app.<verb>(path, …, handler)` (including `app.route(path).<verb>(handler)` chains) except `options`, if the file shows that `app` is a router: by how it is created (`express()`, `new Hono()`) or by its type (`app: Express`). Other calls with a path like `'/x'` and a function, for example on an untyped parameter or class field, on a variable that is also given something else, or on an import from another file, are listed under "skipped files" for you to change by hand. So are Fastify and Koa routes, Express routes that end with an error handler (four parameters), and routes on a router whose handler is a list. An error handler that is imported from another file can't be told from a handler: that route isn't billed, and the app says so when it starts, so change it by hand. If a list is imported, its last handler that is not an error handler is billed; the ones before it run without a charge. A list without such a handler is like an imported error handler. Routes made in another way, such as with `app.on()` in Hono or `app.route({ … })` in Fastify, are neither converted nor listed. Callers send their SettleGrid API key in the `x-api-key` header; a call without a valid key gets a 401, one without enough credit a 402 (if middleware already sent the headers, the reply is cut off instead). A call that the handler answers is charged, unless the answer has an error status (400 or above) or the handler passed the request on with `next()` first. In Hono, the handler's own answer counts, even if middleware replaces it after the handler is done. Remove `billed()` from routes that should stay free, such as a health check. In TypeScript, a Hono handler that uses types from its path or a validator may need them written out |
 | `unknown` | No match on the above | Exits 1 unless `--force` is passed |

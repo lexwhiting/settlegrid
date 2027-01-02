@@ -191,7 +191,7 @@ export async function runTransform(
       changedFiles,
       skipped,
       addedDependencies: {},
-      envVarsRequired: ['SETTLEGRID_API_KEY'],
+      envVarsRequired: [],
     }
   }
 
@@ -201,7 +201,7 @@ export async function runTransform(
   // included because the glob covers all JS/TS family files.
   let files: string[]
   try {
-    files = await fg(['**/*.{ts,tsx,js,jsx,mjs,cjs}'], {
+    files = await fg(['**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}'], {
       cwd: absRoot,
       onlyFiles: true,
       ignore: IGNORE_GLOBS,
@@ -246,6 +246,8 @@ export async function runTransform(
   // permissions) would leave the target repo half-wrapped with no
   // package.json update.
   const actuallyChanged: TransformOutput['changedFiles'] = []
+  // Also with the files of an earlier run, which may have failed to write package.json.
+  const usesSdk = () => (input.dryRun ? changedFiles : actuallyChanged).length > 0 || skipped.some(({ reason }) => reason === 'already-wrapped')
   if (!input.dryRun) {
     for (const entry of changedFiles) {
       try {
@@ -264,7 +266,7 @@ export async function runTransform(
     // we record the failure but still return the successful writes so
     // the user knows what landed.
     try {
-      await addPackageDependency(
+      if (usesSdk()) await addPackageDependency(
         absRoot,
         '@settlegrid/mcp',
         SETTLEGRID_MCP_RANGE,
@@ -278,7 +280,7 @@ export async function runTransform(
   return {
     changedFiles: input.dryRun ? changedFiles : actuallyChanged,
     skipped,
-    addedDependencies: { '@settlegrid/mcp': SETTLEGRID_MCP_RANGE },
-    envVarsRequired: ['SETTLEGRID_API_KEY'],
+    addedDependencies: usesSdk() ? { '@settlegrid/mcp': SETTLEGRID_MCP_RANGE } : {},
+    envVarsRequired: [],
   }
 }
