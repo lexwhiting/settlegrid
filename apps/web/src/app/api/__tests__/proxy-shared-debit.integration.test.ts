@@ -29,6 +29,7 @@ vi.mock('@/lib/redis', () => ({
   }),
   tryRedis: async (fn: () => Promise<unknown>) => fn().catch(() => null),
 }))
+vi.mock('@/lib/feature-switches', () => ({ SWITCHES: { academicCredit: true, referralCredit: true, reroute: true } })) // off for now
 vi.mock('@/lib/crypto', () => ({ apiKeyHashCandidates: (key: string) => [key] }))
 vi.mock('@/lib/fraud', () => ({
   isIpBlocked: async () => false,

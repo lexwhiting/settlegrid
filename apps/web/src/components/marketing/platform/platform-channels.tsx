@@ -37,7 +37,7 @@ export function PlatformChannels() {
             Distribution
           </p>
           <h2 className="text-3xl sm:text-4xl lg:text-5xl font-medium tracking-tight text-foreground text-balance">
-            10 channels. Zero manual listings.
+            9 channels. Zero manual listings.
           </h2>
           <p className="text-base text-muted-foreground leading-relaxed max-w-2xl mt-2">
             Every tool you publish is automatically distributed through these
@@ -272,24 +272,10 @@ export function PlatformChannels() {
             </div>
           </StaggerContainer>
 
-          {/* 7. Failover */}
-          <StaggerContainer staggerDelay={0.15}>
-            <div className="rounded-lg border border-border bg-card p-6 lg:p-8 flex flex-col gap-3 transition-all duration-200 hover:border-muted-foreground/50 hover:-translate-y-0.5">
-              <span className="text-sm font-mono text-[#E5A336]">07</span>
-              <h3 className="text-lg font-medium text-foreground">
-                Failover
-              </h3>
-              <p className="text-sm text-muted-foreground leading-relaxed">
-                When a competing tool goes down, SettleGrid routes their traffic
-                to yours. Your effective uptime is better than yours alone.
-              </p>
-            </div>
-          </StaggerContainer>
-
-          {/* 8. Framework Integrations */}
+          {/* 7. Framework Integrations */}
           <StaggerContainer staggerDelay={0.2}>
             <div className="rounded-lg border border-border bg-card p-6 lg:p-8 flex flex-col gap-3 transition-all duration-200 hover:border-muted-foreground/50 hover:-translate-y-0.5">
-              <span className="text-sm font-mono text-[#E5A336]">08</span>
+              <span className="text-sm font-mono text-[#E5A336]">07</span>
               <h3 className="text-lg font-medium text-foreground">
                 Framework Integrations
               </h3>
@@ -300,10 +286,10 @@ export function PlatformChannels() {
             </div>
           </StaggerContainer>
 
-          {/* 9. Trending & Spotlight */}
+          {/* 8. Trending & Spotlight */}
           <StaggerContainer staggerDelay={0.2}>
             <div className="rounded-lg border border-border bg-card p-6 lg:p-8 flex flex-col gap-3 transition-all duration-200 hover:border-muted-foreground/50 hover:-translate-y-0.5">
-              <span className="text-sm font-mono text-[#E5A336]">09</span>
+              <span className="text-sm font-mono text-[#E5A336]">08</span>
               <h3 className="text-lg font-medium text-foreground">
                 Trending & Spotlight
               </h3>
@@ -315,10 +301,10 @@ export function PlatformChannels() {
             </div>
           </StaggerContainer>
 
-          {/* 10. Priority Listing */}
-          <StaggerContainer className="md:col-span-2">
+          {/* 9. Priority Listing */}
+          <StaggerContainer>
             <div className="rounded-lg border border-border bg-card p-6 lg:p-8 flex flex-col gap-3 transition-all duration-200 hover:border-muted-foreground/50 hover:-translate-y-0.5">
-              <span className="text-sm font-mono text-[#E5A336]">10</span>
+              <span className="text-sm font-mono text-[#E5A336]">09</span>
               <h3 className="text-lg font-medium text-foreground">
                 Priority Listing
               </h3>

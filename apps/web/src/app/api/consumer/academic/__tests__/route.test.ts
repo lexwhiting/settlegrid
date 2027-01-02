@@ -27,6 +27,7 @@ const { mockDb, mockCheckRateLimit, mockRequireConsumer, mockSendEmail, mockLogg
   }
 })
 
+vi.mock('@/lib/feature-switches', () => ({ SWITCHES: { academicCredit: true, referralCredit: true, reroute: true } })) // off for now
 vi.mock('@/lib/db', () => ({ db: mockDb }))
 
 vi.mock('@/lib/db/schema', () => ({

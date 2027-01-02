@@ -28,9 +28,9 @@ const channels = [
       "One script tag in your GitHub README. Visitors see a live badge with your price, call count, and a direct link to try your tool.",
   },
   {
-    title: "Failover Means You Gain Traffic",
+    title: "One Address for Your Tool",
     description:
-      "Every tool gets a permanent, cached, failover-backed URL. When competing tools go down, SettleGrid routes their traffic to yours automatically.",
+      "Every tool in the marketplace has its own page, and a tool behind our proxy also has its own URL that buyers call with their API key.",
   },
 ]
 
@@ -44,7 +44,7 @@ export function Distribution() {
             Distribution
           </p>
           <h2 className="text-3xl sm:text-4xl lg:text-5xl font-medium tracking-tight text-foreground text-balance">
-            You built a great tool. Now 10 channels sell it for you.
+            You built a great tool. Now 9 channels sell it for you.
           </h2>
           <p className="text-base text-muted-foreground leading-relaxed max-w-2xl mt-2">
             Most platforms stop at listing. SettleGrid actively distributes your
