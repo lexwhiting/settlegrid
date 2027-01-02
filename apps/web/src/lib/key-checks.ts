@@ -57,14 +57,14 @@ async function keyState(tx: Tx, consumerId: string, keyId: string, lastUsedAt: D
   const at = (id: string) => sql`(SELECT processed_at FROM processed_webhook_events WHERE event_id = ${id})`
   // Without a time of its own, the key has not been used since the release that stores it: then its last use was before that.
   const key = sql`(SELECT coalesce(${at(passedId(keyId))}, ${lastUsedAt?.toISOString() ?? null}::timestamptz, 'epoch') AS checked_at) AS key`
-  const minutesBefore = (minutes: number) => sql`${createdAt} >= key.checked_at - ${sql.raw(`interval '${minutes} minutes'`)}`
+  const minutesBefore = (minutes: number) => sql`${createdAt} >= key.checked_at - ${minutes}::int * interval '1 minute'`
   const checkedMs = sql<number>`round(extract(epoch FROM key.checked_at) * 1000)::float8`
   const isNoted = sql`(${metadata} #>> '{settlegrid,fraudCheck,until}')::float8 >= ${checkedMs} + ${REFUSED_MS}::float8`
   // The check of a call from up to a minute before can still have been at work when the key passed: a request runs for a minute at most.
   const isOverdue = and(minutesBefore(1), lte(createdAt, new Date(now - RESULT_MS)))
   const isUnsettled = exists(tx.select({ id: invocations.id }).from(invocations)
     .where(and(eq(invocations.consumerId, consumerId), minutesBefore(2), isOwn(invocations), sql`${metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`, or(isNoted, isOverdue))))
-  const isStored = sql`coalesce(${at(refusedId(consumerId))} >= key.checked_at + ${sql.raw(`interval '${REFUSED_MS} milliseconds'`)}, false)`
+  const isStored = sql`coalesce(${at(refusedId(consumerId))} >= key.checked_at + ${REFUSED_MS}::int * interval '1 millisecond', false)`
   const [state] = await tx.select({ checkedAt: checkedMs, isRefused: sql<boolean>`${isStored} OR ${isUnsettled}` }).from(key).limit(1)
   return state
 }
