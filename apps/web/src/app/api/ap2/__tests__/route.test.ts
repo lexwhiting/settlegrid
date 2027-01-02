@@ -34,6 +34,7 @@ const {
 vi.mock('@/lib/db', () => ({ db: mockDb }))
 vi.mock('@/lib/db/schema', () => ({
   tools: {
+    id: 'id',
     name: 'name',
     slug: 'slug',
     status: 'status',
@@ -47,20 +48,12 @@ vi.mock('@/lib/rate-limit', () => ({
   apiLimiter: {},
   checkRateLimit: mockCheckRateLimit,
 }))
-vi.mock('@/lib/env', () => ({ isAp2Enabled: mockIsAp2Enabled }))
+vi.mock('@/lib/env', () => ({ isAp2Enabled: mockIsAp2Enabled, isAp2SettlementEnabled: () => true })) // off by default
 vi.mock('@/lib/ap2-proxy', () => ({
   validateAp2CredentialString: mockValidate,
+  ap2TransactionId: () => 'tx-9',
 }))
-vi.mock('@/lib/settlement/ledger', () => ({
-  recordSettlementEntry: mockRecordSettlement,
-}))
-// after() runs the ledger write off-response; mock it to invoke the callback
-// synchronously so the (now durable) write is exercised in-test, preserving the
-// real NextRequest export the routes import from 'next/server'.
-vi.mock('next/server', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('next/server')>()),
-  after: vi.fn((cb: () => unknown) => cb()),
-}))
+vi.mock('@/lib/ap2-admission', () => ({ admitOnce: async () => true, isAdmitted: async () => true, findSettled: async () => null, settleOnce: mockRecordSettlement }))
 vi.mock('drizzle-orm', () => ({
   eq: vi.fn((a: unknown, b: unknown) => ({ a, b })),
 }))
@@ -69,6 +62,7 @@ import { POST as verifyPOST } from '@/app/api/ap2/verify/route'
 import { POST as settlePOST } from '@/app/api/ap2/settle/route'
 
 const ACTIVE_TOOL = {
+  id: 'tool-uuid-1',
   name: 'Demo Tool',
   slug: 'demo',
   status: 'active',
@@ -109,11 +103,7 @@ const SETTLE_ENVELOPE = {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  // The route now chains recordSettlementEntry(...).catch(...) inside after(), so
-  // the writer mock MUST resolve a Promise (a bare vi.fn() returns undefined →
-  // undefined.catch → TypeError → 500). Set globally so every write-reaching test
-  // (:175/:187 assert 200/operationId; :219/:255 assert the recorded row) is covered.
-  mockRecordSettlement.mockResolvedValue(undefined)
+  mockRecordSettlement.mockImplementation(async (_call, costCents) => costCents) // the first use of the credential
   mockCheckRateLimit.mockResolvedValue({
     success: true,
     limit: 1000,
@@ -229,35 +219,27 @@ describe('POST /api/ap2/settle', () => {
     expect(res.status).toBe(404)
   })
 
-  // ─── P3.K4 (A1) unified-ledger write ──────────────────────────────────
-  it("records a 'settled' ledger entry keyed by the VDC operationId on success", async () => {
+  // ─── The record of the settled call ───────────────────────────────────
+  it("records the settled call, keyed by the VDC operationId, on success", async () => {
     mockValidate.mockResolvedValue({ valid: true, transactionId: 'tx-9' })
     const res = await settlePOST(makeReq('/api/ap2/settle', SETTLE_ENVELOPE))
     expect(res.status).toBe(200)
     expect(mockRecordSettlement).toHaveBeenCalledTimes(1)
     expect(mockRecordSettlement).toHaveBeenCalledWith(
-      expect.objectContaining({
-        invocationId: 'tx-9',
-        rail: 'ap2',
-        protocol: 'ap2',
-        amountCents: 50,
-        currency: 'USD',
-        takeBps: 0,
-        status: 'settled',
-        accountId: 'dev-uuid-1',
-      }),
+      { operationId: 'tx-9', toolId: 'tool-uuid-1', method: 'demo.invocation', key: undefined },
+      50,
     )
   })
 
-  it('does NOT write the ledger when costCents resolves to 0', async () => {
+  it('settles nothing and records nothing when costCents resolves to 0', async () => {
     setTool({ ...ACTIVE_TOOL, pricingConfig: null })
     mockValidate.mockResolvedValue({ valid: true, transactionId: 'tx-0' })
     const res = await settlePOST(makeReq('/api/ap2/settle', SETTLE_ENVELOPE))
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(409)
     expect(mockRecordSettlement).not.toHaveBeenCalled()
   })
 
-  it('does NOT write the ledger when settle-time re-verification fails', async () => {
+  it('records nothing when settle-time re-verification fails', async () => {
     mockValidate.mockResolvedValue({
       valid: false,
       error: { code: 'AP2_CREDENTIAL_EXPIRED', message: 'expired' },
@@ -266,11 +248,11 @@ describe('POST /api/ap2/settle', () => {
     expect(mockRecordSettlement).not.toHaveBeenCalled()
   })
 
-  it('mints a UUID ledger key when the validator returns no transactionId', async () => {
+  it('mints a UUID for the record when the validator returns no transactionId', async () => {
     mockValidate.mockResolvedValue({ valid: true })
     await settlePOST(makeReq('/api/ap2/settle', SETTLE_ENVELOPE))
     const arg = mockRecordSettlement.mock.calls[0]?.[0]
-    expect(arg.invocationId).toMatch(
+    expect(arg.operationId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
     )
   })

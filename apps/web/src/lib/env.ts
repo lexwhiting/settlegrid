@@ -383,8 +383,8 @@ export function getDrainChannelAddress(): string | undefined {
 // Setting one true ASSERTS SettleGrid collects real external money for that rail.
 // NO such integration exists today for any of these rails — flipping one re-opens a
 // self-exploitable phantom-credit → real-withdrawal path. The honest state is dark.
-export function isAp2SettlementEnabled(): boolean {
-  return process.env.AP2_SETTLEMENT_ENABLED === 'true'
+export function isAp2SettlementEnabled(value = process.env.AP2_SETTLEMENT_ENABLED): boolean {
+  return value === 'true'
 }
 export function isUcpSettlementEnabled(): boolean {
   return process.env.UCP_SETTLEMENT_ENABLED === 'true'

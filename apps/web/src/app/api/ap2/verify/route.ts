@@ -27,8 +27,9 @@ import { resolveOperationCost } from '@settlegrid/mcp'
 import { parseBody, successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
-import { isAp2Enabled } from '@/lib/env'
-import { validateAp2CredentialString } from '@/lib/ap2-proxy'
+import { isAp2Enabled, isAp2SettlementEnabled } from '@/lib/env'
+import { ap2TransactionId, validateAp2CredentialString } from '@/lib/ap2-proxy'
+import { admitOnce } from '@/lib/ap2-admission'
 import { db } from '@/lib/db'
 import { tools } from '@/lib/db/schema'
 import { logger } from '@/lib/logger'
@@ -58,9 +59,8 @@ const verifySchema = z.object({
 /**
  * Resolve the tool's registered cost for `method`. Defensive against an
  * unexpected jsonb shape — resolveOperationCost throws on a null/garbage
- * pricing config, so guard + fall back to 0. (Fail-open on cost is
- * acceptable: the signature / issuer / expiry checks remain the real gate,
- * and a 0 cost only means any positive VDC amount is "sufficient".)
+ * pricing config, so guard + fall back to 0, which the route refuses: a
+ * credential is taken only for a method that has a price.
  */
 function resolveCostCents(pricingConfig: unknown, method: string): number {
   if (!pricingConfig || typeof pricingConfig !== 'object') return 0
@@ -90,7 +90,8 @@ export const POST = withCors(async function POST(request: NextRequest) {
 
     // valid:false at HTTP 200 (not a non-2xx): the kernel reads `valid`; a
     // non-2xx body would be misread as a facilitator outage (503).
-    if (!isAp2Enabled()) {
+    // Off by default: a key alone does not turn AP2 on (AP2_SETTLEMENT_ENABLED does).
+    if (!isAp2Enabled() || !isAp2SettlementEnabled()) {
       return successResponse({
         valid: false,
         error: 'AP2 payments are not configured on this SettleGrid instance.',
@@ -103,6 +104,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     // tool's REGISTERED cost resolved here, never a client-supplied value.
     const [toolRow] = await db
       .select({
+        id: tools.id,
         name: tools.name,
         slug: tools.slug,
         status: tools.status,
@@ -121,6 +123,10 @@ export const POST = withCors(async function POST(request: NextRequest) {
     }
 
     const costCents = resolveCostCents(toolRow.pricingConfig, method)
+    // Settle refuses it, so the tool must not run for it.
+    if (costCents <= 0) {
+      return successResponse({ valid: false, error: 'This method has no price, so it takes no AP2 credential.', code: 'AP2_NO_PRICE' })
+    }
     const credential =
       typeof paymentContext.payment.proof === 'string'
         ? paymentContext.payment.proof
@@ -144,6 +150,12 @@ export const POST = withCors(async function POST(request: NextRequest) {
         error: result.error?.message ?? 'AP2 verification failed.',
         code: result.error?.code ?? 'AP2_PAYMENT_FAILED',
       })
+    }
+
+    // The tool runs after this answer, so a credential that is sent again has to be refused here.
+    if (!credential || !(await admitOnce(ap2TransactionId(credential), toolRow.id, method))) {
+      logger.info('ap2.verify_rejected', { toolSlug, method, code: 'AP2_CREDENTIAL_USED' })
+      return successResponse({ valid: false, error: 'This AP2 credential has been used.', code: 'AP2_CREDENTIAL_USED' })
     }
 
     return successResponse({ valid: true })
