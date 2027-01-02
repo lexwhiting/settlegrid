@@ -287,6 +287,10 @@ process.exit()`
     const output = await bill(source, calls.replace('process.exit()', direct).replace("import server from", 'import server, { settings } from'))
     expect(output).toEqual(['echo,ping', ...['metered echo 1,echo hi', 'metered ping 1,pong'].flatMap((ran) => [...ran.split(','), 'refused', 'refused', 'refused']), 'refused', 'refused'])
   }, 30_000)
+  it('McpServer: a tool that gets another name is billed under its first one', async () => {
+    const source = `${APP}const added = app.registerTool('old', {}, async () => ({ content: [{ type: 'text', text: 'ran' }] }))\nadded.update({ name: 'new' })`
+    expect(await bill(source, calls)).toEqual(['new', 'metered old 1', 'ran', 'refused', 'refused', 'refused'])
+  }, 30_000)
   const TOOLS = `${APP}app.registerTool('echo', { inputSchema: { text: z.string(), params: z.any() } }, async ({ text }) => ({ content: [{ type: 'text', text: 'echo ' + text }], isError: text === 'fail' }))` // The handler for all calls is in one file, and the tool it runs in another
   const forward = (extra: string) => `import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { app } from './tools.js'; const run = (app.server as any)._requestHandlers.get('tools/call')
