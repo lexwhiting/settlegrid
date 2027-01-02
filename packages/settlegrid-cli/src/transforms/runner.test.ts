@@ -148,7 +148,7 @@ describe('runTransform — dispatch + dry-run contract', () => {
     await withTmp(async (dir) => {
       const src = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 const server = new Server({ name: 'x', version: '0.0.0' })
-server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
+server.setRequestHandler('tools/call', async () => ({ content: [] }))
 export { server }
 `
       await fsp.writeFile(
@@ -164,7 +164,7 @@ export { server }
       }
       const result = await runTransform(input)
       expect(result.changedFiles.length).toBeGreaterThan(0)
-      expect(result.envVarsRequired).toContain('SETTLEGRID_API_KEY')
+      expect(result.envVarsRequired).toEqual([])
       expect(result.addedDependencies).toEqual({
         '@settlegrid/mcp': SETTLEGRID_MCP_RANGE,
       })
@@ -214,11 +214,33 @@ const server = new Server({ name: 'x', version: '0.0.0' })
     })
   })
 
+  it('leaves package.json alone when it converts nothing', async () => {
+    await withTmp(async (dir) => {
+      const manifest = JSON.stringify({ name: 'tgt', dependencies: { koa: '^3.0.0' } })
+      await fsp.writeFile(path.join(dir, 'package.json'), manifest)
+      await fsp.writeFile(path.join(dir, 'app.ts'), "import Router from '@koa/router'\nnew Router().get('/x', (ctx) => {})\n")
+      expect(await runTransform({ rootDir: dir, detect: detect('rest-api'), dryRun: false })).toMatchObject({ changedFiles: [], addedDependencies: {}, skipped: [{ path: 'app.ts' }] })
+      expect(await fsp.readFile(path.join(dir, 'package.json'), 'utf-8')).toBe(manifest)
+    })
+  })
+  it('adds the dependency in a second run if the first one could not write package.json', async () => {
+    await withTmp(async (dir) => {
+      const manifest = path.join(dir, 'package.json')
+      await fsp.writeFile(manifest, '{}')
+      await fsp.writeFile(path.join(dir, 'server.ts'), "server.setRequestHandler('tools/call', async () => ({ content: [] }))\n")
+      await fsp.chmod(manifest, 0o444)
+      const run = () => runTransform({ rootDir: dir, detect: detect('mcp-server'), dryRun: false })
+      expect(await run()).toMatchObject({ changedFiles: [{ path: 'server.ts' }], skipped: [{ path: 'package.json' }] })
+      await fsp.chmod(manifest, 0o644)
+      expect(await run()).toMatchObject({ changedFiles: [], skipped: [{ path: 'server.ts' }] })
+      expect(JSON.parse(await fsp.readFile(manifest, 'utf-8'))).toEqual({ dependencies: { '@settlegrid/mcp': SETTLEGRID_MCP_RANGE } })
+    })
+  })
   it('does NOT write to disk when dryRun is true (mtime unchanged)', async () => {
     await withTmp(async (dir) => {
       const src = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 const server = new Server({ name: 'x', version: '0.0.0' })
-server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
+server.setRequestHandler('tools/call', async () => ({ content: [] }))
 `
       const pkgRaw = JSON.stringify({ name: 'tgt', dependencies: {} }) + '\n'
       const serverPath = path.join(dir, 'server.ts')
@@ -267,7 +289,7 @@ server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
       const readonly = path.join(dir, 'readonly.ts')
       const src = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 const server = new Server({ name: 'x', version: '0.0.0' })
-server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
+server.setRequestHandler('tools/call', async () => ({ content: [] }))
 `
       await fsp.writeFile(writable, src)
       await fsp.writeFile(readonly, src)
@@ -313,7 +335,7 @@ server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
     await withTmp(async (dir) => {
       const src = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 const server = new Server({ name: 'x', version: '0.0.0' })
-server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
+server.setRequestHandler('tools/call', async () => ({ content: [] }))
 `
       await fsp.writeFile(
         path.join(dir, 'package.json'),
@@ -336,7 +358,7 @@ server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
     await withTmp(async (dir) => {
       const src = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 const server = new Server({ name: 'x', version: '0.0.0' })
-server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
+server.setRequestHandler('tools/call', async () => ({ content: [] }))
 `
       // Package.json with a "version" but no "name" field.
       await fsp.writeFile(
@@ -358,7 +380,7 @@ server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
     await withTmp(async (dir) => {
       const src = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 const server = new Server({ name: 'x', version: '0.0.0' })
-server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
+server.setRequestHandler('tools/call', async () => ({ content: [] }))
 `
       // Weird-but-valid package name: uppercase, underscores, dots.
       await fsp.writeFile(
@@ -441,7 +463,7 @@ export { T }
     await withTmp(async (dir) => {
       const src = `import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 const server = new Server({ name: 'x', version: '0.0.0' })
-server.setRequestHandler(ListToolsSchema, async () => ({ tools: [] }))
+server.setRequestHandler('tools/call', async () => ({ content: [] }))
 `
       await fsp.writeFile(
         path.join(dir, 'package.json'),
