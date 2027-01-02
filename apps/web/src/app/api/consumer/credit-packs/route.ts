@@ -22,34 +22,35 @@ interface CreditPack {
   discountPct: number
 }
 
+/** Packs cost what they are worth. The Stripe webhook checks the paid amount against its own copy. */
 const CREDIT_PACKS: CreditPack[] = [
   {
     id: 'pack_20',
     label: '$20 Starter Pack',
     creditAmountCents: 2000,
-    priceCents: 2000,   // $20 (no discount — low-commitment entry)
+    priceCents: 2000,
     discountPct: 0,
   },
   {
     id: 'pack_100',
     label: '$100 Credit Pack',
     creditAmountCents: 10000,
-    priceCents: 9500,   // $95 (5% off)
-    discountPct: 5,
+    priceCents: 10000,
+    discountPct: 0,
   },
   {
     id: 'pack_500',
     label: '$500 Credit Pack',
     creditAmountCents: 50000,
-    priceCents: 45000,  // $450 (10% off)
-    discountPct: 10,
+    priceCents: 50000,
+    discountPct: 0,
   },
   {
     id: 'pack_1000',
     label: '$1000 Credit Pack',
     creditAmountCents: 100000,
-    priceCents: 85000,  // $850 (15% off)
-    discountPct: 15,
+    priceCents: 100000,
+    discountPct: 0,
   },
 ]
 
@@ -170,6 +171,8 @@ export async function POST(request: NextRequest) {
     const session = await stripe.checkout.sessions.create({
       customer: customerId,
       mode: 'payment',
+      // Paid at once, like the other credit checkout.
+      payment_method_types: ['card'],
       line_items: [
         {
           price_data: {

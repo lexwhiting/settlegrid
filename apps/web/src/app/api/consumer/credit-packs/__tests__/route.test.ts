@@ -1,6 +1,6 @@
 /**
- * POST /api/consumer/credit-packs — the Stripe line item description names
- * a discount only for packs that have one.
+ * POST /api/consumer/credit-packs — every pack costs what it is worth, and its
+ * Stripe line item names no discount.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { NextRequest } from 'next/server'
@@ -53,10 +53,6 @@ function buy(packId: string): Promise<Response> {
   )
 }
 
-function lineItemDescription(): string {
-  return mockSessionsCreate.mock.calls[0][0].line_items[0].price_data.product_data.description
-}
-
 beforeEach(() => {
   vi.clearAllMocks()
   mockDb.limit.mockResolvedValue([{ stripeCustomerId: 'cus_1', email: 'buyer@example.com' }])
@@ -64,15 +60,16 @@ beforeEach(() => {
 })
 
 describe('credit pack checkout line item', () => {
-  it('omits the discount for the no-discount pack', async () => {
-    const res = await buy('pack_20')
+  it.each([
+    ['pack_20', 2000, '$20.00'],
+    ['pack_100', 10000, '$100.00'],
+    ['pack_500', 50000, '$500.00'],
+    ['pack_1000', 100000, '$1000.00'],
+  ])('sells %s at face value', async (packId, cents, dollars) => {
+    const res = await buy(packId)
     expect(res.status).toBe(200)
-    expect(lineItemDescription()).toBe('$20.00 in SettleGrid credits')
-  })
-
-  it('names the discount for a discounted pack', async () => {
-    const res = await buy('pack_100')
-    expect(res.status).toBe(200)
-    expect(lineItemDescription()).toBe('$100.00 in SettleGrid credits (5% discount)')
+    const { line_items, metadata } = mockSessionsCreate.mock.calls[0][0]
+    expect([line_items[0].price_data.unit_amount, metadata.creditAmountCents]).toEqual([cents, String(cents)])
+    expect(line_items[0].price_data.product_data.description).toBe(`${dollars} in SettleGrid credits`)
   })
 })

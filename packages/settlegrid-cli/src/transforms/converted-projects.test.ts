@@ -353,3 +353,70 @@ app.tool(definition.name, run); app.registerTool(current, config(), run)`
     expect((await bill(source, calls)).filter((line) => line !== 'refused')).toEqual(['read-1,first', 'metered read-1 1', 'ran', 'metered first 1', 'ran'])
   }, 30_000)
 })
+
+describe('converted LangChain tools', () => {
+  it.each([
+    ['_call', 'StructuredTool', 'schema = z.object({ text: z.string() })'],
+    ['invoke', 'Tool', ''],
+  ])('%s: charges the key that configurable.settlegridKey gives, and nothing if the tool fails or the key is refused', async (method, base, schema) => {
+    const output = await convertAndRun({
+      type: 'langchain-tool',
+      file: 'tool.ts',
+      source: `import { ${base} } from '@langchain/core/tools'
+import { z } from 'zod'
+export class EchoTool extends ${base} {
+  name = 'echo'
+  description = 'd'
+  ${schema}
+  async ${method}(input) {
+    if (input.text === 'fail') throw new Error('failed')
+    return 'echo ' + input.text
+  }
+}
+`,
+    }, `
+import { EchoTool } from './tool.js'
+const tool = new EchoTool()
+for (const key of ['good', undefined, 'wrong', 'no-credit']) {
+  console.log(await tool.invoke({ text: 'hi' }, { configurable: { settlegridKey: () => key } }).catch(() => 'refused'))
+}
+console.log(await tool.invoke({ text: 'fail' }, { configurable: { settlegridKey: () => 'good' } }).catch((err) => err.message))
+console.log(await tool.withConfig({ configurable: { settlegridKey: () => 'good-2' } }).invoke({ text: 'again' }))
+`)
+    expect(output).toEqual(['metered echo 1', 'echo hi', 'refused', 'refused', 'refused', 'failed', 'metered echo 1 to buyer-good-2 good-2', 'echo again'])
+  }, 30_000)
+
+  it('no callback or tracer gets the key, and a tool that runs itself again or is overridden is charged nothing', async () => {
+    const output = await convertAndRun({
+      type: 'langchain-tool',
+      file: 'tool.ts',
+      source: `import { StructuredTool } from '@langchain/core/tools'
+import { z } from 'zod'
+abstract class Base extends StructuredTool { description = 'd'; schema = z.object({ text: z.string() }) }
+export class EchoTool extends Base { name = 'echo'; async ['_call']({ text }) { return 'echo ' + text } }
+export class OuterTool extends Base { name = 'outer'; async _call(input, _run, config) { return 'outer ' + (await new EchoTool().invoke(input, config)) } }
+export class AgainTool extends Base { name = 'again'; async _call({ text }, _run, config) { return text === 'hi' ? super.invoke({ text: 'twice' }, config) : text } }
+export class FirstTool extends Base { name = 'first'; async _call() { return 'first' } }
+export class SecondTool extends FirstTool { name = 'second'; async ['_call']() { return 'second' } }
+`,
+    }, `
+import { RunnableLambda } from '@langchain/core/runnables'
+import { BaseTracer } from '@langchain/core/tracers/base'
+import { inspect } from 'node:util'
+import * as tools from './tool.js'
+const seen = []
+class Tracer extends BaseTracer { name = 'tracer'; async persistRun(run) { seen.push(run) } }
+const callbacks = [new Tracer(), { handleToolStart: (...all) => { seen.push(all) }, handleChainStart: (...all) => { seen.push(all) } }]
+const config = { callbacks, configurable: { settlegridKey: () => 'good-2', thread: 'seen' } }
+const input = { text: 'hi' }
+console.log(await new tools.EchoTool().invoke(input, config))
+console.log(await new tools.OuterTool().withConfig(config).invoke(input))
+console.log(await RunnableLambda.from((given, passed) => new tools.EchoTool().invoke(given, passed)).invoke(input, config))
+for (const name of ['AgainTool', 'FirstTool', 'SecondTool']) console.log(await new tools[name]().invoke(input, config))
+const all = inspect(seen, { depth: 20, maxArrayLength: null }) + JSON.stringify(seen)
+console.log(seen.length > 10, all.includes("thread: 'seen'"), all.includes('good-2'))
+`)
+    const charge = (name: string) => `metered ${name} 1 to buyer-good-2 good-2`
+    expect(output).toEqual([charge('echo'), 'echo hi', charge('echo'), charge('outer'), 'outer echo hi', charge('echo'), 'echo hi', 'twice', 'first', 'second', 'true true false'])
+  }, 30_000)
+})

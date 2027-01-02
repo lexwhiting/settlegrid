@@ -71,6 +71,28 @@ const forget = (event: Stripe.Event) =>
     .where(eq(processedWebhookEvents.eventId, event.id))
     .catch((delErr) => logger.error('stripe.webhook.dedup_delete_failed', { eventId: event.id, eventType: event.type }, delErr as Error))
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+/**
+ * Records the event and its checkout in the transaction that adds the credit, so none of them is ever there without the others.
+ * False: one of them is recorded already. Another request with the same event waits here until this transaction has ended.
+ * The checkout has a record of its own because Stripe can make two events about one completed checkout.
+ */
+async function isFirstCredit(tx: Transaction, event: Stripe.Event, sessionId: string): Promise<boolean> {
+  for (const eventId of [event.id, `credited:${sessionId}`]) {
+    const added = await tx
+      .insert(processedWebhookEvents)
+      .values({ eventId, source: 'stripe', eventType: event.type })
+      .onConflictDoNothing({ target: processedWebhookEvents.eventId })
+      .returning({ eventId: processedWebhookEvents.eventId })
+    if (added.length === 0) {
+      logger.info('stripe.webhook.duplicate_event_skipped', { eventId: event.id, eventType: event.type, sessionId })
+      return false
+    }
+  }
+  return true
+}
+
 export async function POST(request: NextRequest) {
   try {
     // Light rate limiting to prevent DoS (high limit since Stripe sends bursts)
@@ -118,7 +140,9 @@ export async function POST(request: NextRequest) {
     // constraint on event_id rejects the insert, the event has already
     // been processed — ACK 200 and skip. ON CONFLICT DO NOTHING makes
     // the check atomic (no SELECT-then-INSERT race).
-    try {
+    // Bought credit is recorded together with the credit instead: see isFirstCredit.
+    const isCredit = event.type === 'checkout.session.completed' && (event.data.object as Stripe.Checkout.Session).mode !== 'subscription'
+    if (!isCredit) try {
       const insertedRows = await db
         .insert(processedWebhookEvents)
         .values({ eventId: event.id, source: 'stripe', eventType: event.type })
@@ -206,6 +230,17 @@ export async function POST(request: NextRequest) {
           break
         }
 
+        // Checkouts for credit take cards only, and a card is paid when the checkout completes. A pack's checkout from before
+        // that rule can still be completed with a payment that takes days. It gets no credit, and a person refunds it.
+        if (session.payment_status !== 'paid') {
+          logger.error('stripe.webhook.checkout_not_paid', {
+            sessionId: session.id,
+            paymentStatus: session.payment_status,
+            message: 'A checkout for credit was completed without a payment, so no credit was added. If the payment arrives later, refund it in Stripe.',
+          })
+          break
+        }
+
         // ── Consumer credit pack purchase ──────────────────────────────
         if (session.metadata?.type === 'credit_pack') {
           const cpConsumerId = session.metadata.consumerId
@@ -214,16 +249,18 @@ export async function POST(request: NextRequest) {
 
           // Server-side validation: verify the actual amount paid matches expected pack price.
           // This prevents manipulation of the checkout session metadata.
-          const PACK_PRICES: Record<string, { priceCents: number; creditCents: number }> = {
-            pack_100: { priceCents: 9500, creditCents: 10000 },
-            pack_500: { priceCents: 45000, creditCents: 50000 },
-            pack_1000: { priceCents: 85000, creditCents: 100000 },
+          // A checkout opened before the packs went to face value still has the earlier price.
+          const PACK_PRICES: Record<string, { priceCents: number; earlierPriceCents: number; creditCents: number }> = {
+            pack_20: { priceCents: 2000, earlierPriceCents: 2000, creditCents: 2000 },
+            pack_100: { priceCents: 10000, earlierPriceCents: 9500, creditCents: 10000 },
+            pack_500: { priceCents: 50000, earlierPriceCents: 45000, creditCents: 50000 },
+            pack_1000: { priceCents: 100000, earlierPriceCents: 85000, creditCents: 100000 },
           }
 
           const expectedPack = packId ? PACK_PRICES[packId] : null
           const amountPaid = session.amount_total ?? 0
 
-          if (expectedPack && amountPaid !== expectedPack.priceCents) {
+          if (expectedPack && amountPaid !== expectedPack.priceCents && amountPaid !== expectedPack.earlierPriceCents) {
             logger.error('stripe.webhook.credit_pack_amount_mismatch', {
               sessionId: session.id,
               packId,
@@ -246,17 +283,18 @@ export async function POST(request: NextRequest) {
           }
 
           if (cpConsumerId && creditAmountCents > 0) {
-            // Retry-safety (G3-5): see the subscription path above — tx-wrap
-            // the credit + its log, delete the dedup marker on failure, and
-            // re-throw so Stripe's retry re-credits (exactly once).
-            try {
-              await db.transaction(async (tx) => {
-                await tx
+            // If this fails, nothing is recorded, and Stripe sends the event again.
+            const isCredited = await db.transaction(
+              async (tx) => {
+                if (!(await isFirstCredit(tx, event, session.id))) return false
+                const credited = await tx
                   .update(consumers)
                   .set({
                     globalBalanceCents: sql`${consumers.globalBalanceCents} + ${creditAmountCents}`,
                   })
                   .where(eq(consumers.id, cpConsumerId))
+                  .returning({ id: consumers.id })
+                if (credited.length === 0) throw new Error(`No buyer for the paid checkout ${session.id}. Refund it in Stripe.`)
 
                 logger.info('stripe.webhook.credit_pack_completed', {
                   consumerId: cpConsumerId,
@@ -264,20 +302,10 @@ export async function POST(request: NextRequest) {
                   creditAmountCents,
                   sessionId: session.id,
                 })
-              })
-            } catch (handlerErr) {
-              await db
-                .delete(processedWebhookEvents)
-                .where(eq(processedWebhookEvents.eventId, event.id))
-                .catch((delErr) => {
-                  logger.error(
-                    'stripe.webhook.dedup_delete_failed',
-                    { eventId: event.id, eventType: event.type },
-                    delErr as Error,
-                  )
-                })
-              throw handlerErr
-            }
+                return true
+              },
+            )
+            if (!isCredited) return successResponse({ received: true, duplicate: true })
           } else {
             logger.error('stripe.webhook.credit_pack_missing_metadata', {
               sessionId: session.id,
@@ -311,17 +339,12 @@ export async function POST(request: NextRequest) {
           return successResponse({ received: true })
         }
 
-        // Retry-safety (G3-5): wrap the purchase-status update + the credit
-        // upsert (and its success log) in ONE tx, then delete the dedup
-        // marker on failure and re-throw so Stripe's retry re-credits. The
-        // tx also NARROWS DC-01: the purchases + balance writes become
-        // atomic. The credit is the last write, but the logger.info goes
-        // INSIDE the tx so a throwing log-meta rolls the credit back instead
-        // of deleting-the-marker-after-commit → double-credit (DC-06).
-        try {
-          await db.transaction(async (tx) => {
+        // The purchase and its credit, in one transaction. If it fails, nothing is recorded, and Stripe sends the event again.
+        const isCredited = await db.transaction(
+          async (tx) => {
+            if (!(await isFirstCredit(tx, event, session.id))) return false
             // Update purchase status to completed
-            await tx
+            const completed = await tx
               .update(purchases)
               .set({
                 status: 'completed',
@@ -330,6 +353,8 @@ export async function POST(request: NextRequest) {
                   : session.payment_intent?.id ?? null,
               })
               .where(eq(purchases.id, purchaseId))
+              .returning({ id: purchases.id })
+            if (completed.length === 0) throw new Error(`No purchase for the paid checkout ${session.id}. Refund it in Stripe.`)
 
             // Upsert consumer tool balance: add credits
             const [existingBalance] = await tx
@@ -345,12 +370,14 @@ export async function POST(request: NextRequest) {
 
             if (existingBalance) {
               // Increment existing balance
-              await tx
+              const added = await tx
                 .update(consumerToolBalances)
                 .set({
                   balanceCents: sql`${consumerToolBalances.balanceCents} + ${amountCents}`,
                 })
                 .where(eq(consumerToolBalances.id, existingBalance.id))
+                .returning({ id: consumerToolBalances.id })
+              if (added.length === 0) throw new Error('The balance was removed meanwhile.')
             } else {
               // Create new balance record
               await tx
@@ -368,20 +395,10 @@ export async function POST(request: NextRequest) {
               toolId,
               amountCents,
             })
-          })
-        } catch (handlerErr) {
-          await db
-            .delete(processedWebhookEvents)
-            .where(eq(processedWebhookEvents.eventId, event.id))
-            .catch((delErr) => {
-              logger.error(
-                'stripe.webhook.dedup_delete_failed',
-                { eventId: event.id, eventType: event.type },
-                delErr as Error,
-              )
-            })
-          throw handlerErr
-        }
+            return true
+          },
+        )
+        if (!isCredited) return successResponse({ received: true, duplicate: true })
 
         // Fire-and-forget credit purchase confirmation email
         lookupConsumerAndTool(consumerId, toolId).then((info) => {

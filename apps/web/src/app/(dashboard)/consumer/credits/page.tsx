@@ -128,7 +128,7 @@ export default function ConsumerCreditsPage() {
         <div>
           <h1 className="text-2xl font-bold text-indigo dark:text-gray-100">Credit Packs</h1>
           <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-            Purchase credits in bulk at a discount. Credits apply across all tools.
+            Buy credit that applies across all tools.
           </p>
         </div>
         <div className="text-right">

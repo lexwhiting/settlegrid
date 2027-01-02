@@ -982,7 +982,7 @@ export default function ConsumerDashboardPage() {
               </div>
               <div>
                 <p className="text-sm font-medium text-gray-900 dark:text-gray-100">Credit Packs</p>
-                <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">Buy credits in bulk at a discount</p>
+                <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">Buy credit that applies across all tools</p>
               </div>
             </CardContent>
           </Card>

@@ -21,6 +21,7 @@ import {
   addFailoverHeaders,
   logFailoverEvent,
 } from '@/lib/failover'
+import { SWITCHES } from '@/lib/feature-switches'
 import { safeFetch, assertSafeUrlSync, SsrfBlockedError } from '@/lib/safe-egress'
 import { isMppRequest, validateMppPayment, generateMpp402Response } from '@/lib/mpp'
 import { isX402Request, validateX402Payment, generateX402_402Response } from '@/lib/x402-proxy'
@@ -1019,7 +1020,7 @@ async function handleProxy(
       )
 
       // ── SLA Failover on upstream error ──────────────────────────────
-      if (shouldAttemptFailover(0, isAbort)) {
+      if (SWITCHES.reroute && shouldAttemptFailover(0, isAbort)) {
         const pricingConfig = auth.tool.pricingConfig as Record<string, unknown> | null
         const toolCategory = typeof pricingConfig?.category === 'string'
           ? pricingConfig.category
@@ -1081,7 +1082,7 @@ async function handleProxy(
     const upstreamOk = upstreamStatus >= 200 && upstreamStatus < 300
 
     // ── SLA Failover on 5xx response ──────────────────────────────────
-    if (!upstreamOk && shouldAttemptFailover(upstreamStatus, false)) {
+    if (SWITCHES.reroute && !upstreamOk && shouldAttemptFailover(upstreamStatus, false)) {
       const effectiveCategory = await getToolCategory(auth.toolId)
       if (effectiveCategory) {
         const canAfford = auth.isTestKey || costCents <= 0 || await consumerCanAffordFailover(auth.consumerId, costCents)

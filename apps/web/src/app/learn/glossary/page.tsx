@@ -98,7 +98,7 @@ const glossaryTerms = [
   {
     name: 'Fallback Chain',
     definition:
-      'An ordered list of alternative AI service providers that are tried in sequence when the primary provider is unavailable or fails. SettleGrid automatically manages failover, retries, and billing across the fallback chain without consumer-side code changes.',
+      'An ordered list of alternative AI service providers that are tried in sequence when the primary provider is unavailable or fails. SettleGrid does not switch providers for a call: when a tool fails, the caller gets the error, isn’t charged, and can try another tool.',
     link: '/explore',
   },
   {

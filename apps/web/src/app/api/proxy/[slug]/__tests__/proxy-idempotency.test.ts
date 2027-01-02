@@ -70,6 +70,7 @@ const H = vi.hoisted(() => {
 })
 
 vi.mock('@/lib/db', () => ({ db: H.db }))
+vi.mock('@/lib/feature-switches', () => ({ SWITCHES: { academicCredit: true, referralCredit: true, reroute: true } })) // off for now
 vi.mock('@/lib/redis', () => ({
   getRedis: () => ({
     set: async (k: string, v: string, opts?: { nx?: boolean; ex?: number }) => {

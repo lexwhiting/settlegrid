@@ -6,6 +6,7 @@ import { requireConsumer } from '@/lib/middleware/auth'
 import { successResponse, errorResponse, internalErrorResponse, parseBody, ParseBodyError } from '@/lib/api'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { logger } from '@/lib/logger'
+import { SWITCHES } from '@/lib/feature-switches'
 import { z } from 'zod'
 
 export const maxDuration = 60
@@ -37,6 +38,10 @@ export async function POST(request: NextRequest) {
 
     const userRl = await checkRateLimit(apiLimiter, `consumer-referral-apply:uid:${auth.id}`)
     if (!userRl.success) return errorResponse('Too many requests.', 429, 'RATE_LIMIT_EXCEEDED')
+
+    if (!SWITCHES.referralCredit) {
+      return errorResponse('Referral credit is not available right now.', 403, 'OFFER_CLOSED')
+    }
 
     // Parse and validate body
     let parsed: z.infer<typeof applyReferralSchema>
