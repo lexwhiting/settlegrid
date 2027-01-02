@@ -5,6 +5,7 @@ import { db } from '@/lib/db'
 import { apiKeys, tools } from '@/lib/db/schema'
 import { apiKeyHashCandidates } from '@/lib/crypto'
 import { parseBody, successResponse, errorResponse, internalErrorResponse } from '@/lib/api'
+import { storeKeyUse } from '@/lib/key-checks'
 import { sdkLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { withCors, OPTIONS as corsOptions } from '@/lib/middleware/cors'
 
@@ -66,12 +67,7 @@ export const POST = withCors(async function POST(request: NextRequest) {
     }
 
     // Test mode: always valid, no real balance check
-    // Update lastUsedAt in the background (non-blocking)
-    db.update(apiKeys)
-      .set({ lastUsedAt: new Date() })
-      .where(eq(apiKeys.id, row.keyId))
-      .then(() => {})
-      .catch(() => {})
+    void storeKeyUse(row.keyId)
 
     return successResponse({
       valid: true,

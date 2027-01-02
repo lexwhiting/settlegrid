@@ -29,7 +29,7 @@ vi.mock('@/lib/fraud', () => ({
   detectFraud: async () => ({ flagged: false, reasons: [], signals: [], riskScore: 0 }),
   isIpBlocked: async () => false,
   trackFailedAuth: async () => undefined,
-  areKeyChecksRefused: async () => false, refuseKeyChecks: async () => undefined, claimDailyWarning: async () => false, REFUSED_SECONDS: 60,
+  areKeyChecksRefused: async () => false, areKeyChecksRefusedInRedis: async () => false, refuseKeyChecks: async () => undefined, claimDailyWarning: async () => false, REFUSED_SECONDS: 60,
 }))
 vi.mock('@/lib/rate-limit', () => ({
   sdkLimiter: {},
@@ -99,6 +99,7 @@ beforeAll(async () => {
     CREATE TABLE consumer_tool_balances (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), consumer_id uuid NOT NULL,
       tool_id uuid NOT NULL, balance_cents integer NOT NULL, spending_limit_cents integer, spending_limit_period text,
       current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz);
+    CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text NOT NULL, event_type text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE api_keys (id uuid PRIMARY KEY, consumer_id uuid NOT NULL, tool_id uuid NOT NULL, key_hash text NOT NULL,
       status text NOT NULL DEFAULT 'active', is_test_key boolean NOT NULL DEFAULT false, ip_allowlist jsonb,
       last_used_at timestamptz, created_at timestamptz NOT NULL DEFAULT now());
@@ -129,12 +130,12 @@ beforeEach(async () => {
   providerCalls = 0
   providerIsDown = creditGoesAfterCheck = firstReplyIsLost = false
   await pg.exec(`
-    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations;
+    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, processed_webhook_events, invocations;
     INSERT INTO developers (id) VALUES ('${DEV}');
     INSERT INTO tools (id, developer_id, slug) VALUES ('${TOOL}', '${DEV}', 'my-tool');
     INSERT INTO consumers (id) VALUES ('${BUYER}');
     INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 1000);
-    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
+    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}', now());
   `)
   vi.stubEnv('SEARCH_ENDPOINT', 'https://search.example')
   vi.stubGlobal('fetch', async (input: string | URL, init: RequestInit = {}) => {
