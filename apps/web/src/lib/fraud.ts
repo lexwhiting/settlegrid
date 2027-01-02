@@ -1,7 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { and, eq, sql } from 'drizzle-orm'
 import { db } from './db'
-import { invocations } from './db/schema'
 import { getRedis, tryRedis as tryRedisForLong } from './redis'
 import { isRefused, REFUSED_MS } from './key-checks'
 import { logger } from './logger'
