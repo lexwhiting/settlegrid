@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest'
 
 // ─── Module mocks ───────────────────────────────────────────────────────────
 
@@ -17,6 +17,13 @@ vi.mock('@/lib/rate-limit', () => ({
   sdkLimiter: {},
   checkRateLimit: vi.fn().mockResolvedValue({ success: true, limit: 100, remaining: 99, reset: Date.now() + 60000 }),
 }))
+
+// The real switch, except in the one test where AP2 is on.
+const ap2 = vi.hoisted(() => ({ on: false }))
+vi.mock('@/lib/env', async (original) => {
+  const env = await original<typeof import('@/lib/env')>()
+  return { ...env, isAp2SettlementEnabled: () => ap2.on || env.isAp2SettlementEnabled() }
+})
 
 // ─── Imports ────────────────────────────────────────────────────────────────
 
@@ -37,6 +44,7 @@ import {
   verifyIntentMandate,
   verifyCartMandate,
   signJwt,
+  ap2CredentialKey,
   verifyJwt,
 } from '@/lib/settlement/ap2/credentials'
 
@@ -244,10 +252,10 @@ describe('provisionCredentials', () => {
       'USD',
       TEST_MERCHANT_ID
     )
-    // provisionCredentials now signs with the fail-closed getter's secret
+    // provisionCredentials signs with a key made from the fail-closed getter's secret
     // (the vitest.config-injected AP2_SIGNING_SECRET), not the removed
     // 'ap2-dev-secret' fallback. Verify against the same injected value.
-    const claims = verifyJwt(result.vdc, process.env.AP2_SIGNING_SECRET!)
+    const claims = verifyJwt(result.vdc, ap2CredentialKey())
     expect(claims).not.toBeNull()
     expect(claims!.iss).toBe('settlegrid.ai')
     expect(claims!.sub).toBe(TEST_CONSUMER_ID)
@@ -823,9 +831,10 @@ describe('GET /api/a2a (Agent Card)', () => {
     const data = await res.json()
 
     expect(data.name).toBe('SettleGrid Settlement')
-    expect(data.skills).toHaveLength(4)
+    // No credentials while AP2 is off
+    expect(data.skills).toEqual(['get_eligible_payment_methods', 'verify_intent_mandate', 'verify_cart_mandate'])
     expect(data.skills).not.toContain('process_payment')
-    expect(data.ap2_roles).toContain('credentials-provider')
+    expect(data.ap2_roles).toEqual([])
     expect(data.url).toContain('settlegrid')
   })
 
@@ -879,7 +888,9 @@ describe('POST /api/a2a/skills', () => {
     expect(data.data.methods[0].type).toBe('settlegrid_balance')
   })
 
-  it('dispatches provision_credentials', async () => {
+  it('dispatches provision_credentials once AP2 is switched on', async () => {
+    ap2.on = true
+    onTestFinished(() => void (ap2.on = false))
     const req = await createSkillRequest({
       skill: 'provision_credentials',
       params: {
