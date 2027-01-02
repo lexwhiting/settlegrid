@@ -1,10 +1,12 @@
 /**
  * The proxy refuses ACP and AP2, whichever keys and switches are set. The other AP2 routes stay
  * off until the AP2 switch is exactly "true". Real routes, adapters, credentials, queries and ledger on pglite, with a test-only SQL
- * fixture. Redis and the outside servers are stand-ins. No settlement switch or key is set in
+ * fixture, except that the table of the AP2 records is made by its own migration. Redis and the outside servers are stand-ins. No settlement switch or key is set in
  * the environment: lib/env's readers stand in for the keys, and for a switch that is on.
  */
 import { randomUUID } from 'node:crypto'
+import { readdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
@@ -47,6 +49,7 @@ vi.mock('@/lib/safe-egress', () => ({
 import { POST as proxy } from '@/app/api/proxy/[slug]/route'
 import { POST as skills } from '@/app/api/a2a/skills/route'
 import { GET as agentCard } from '@/app/api/a2a/route'
+import { GET as cleanUp } from '@/app/api/cron/data-retention/route'
 import { POST as verify } from '@/app/api/ap2/verify/route'
 import { POST as settle } from '@/app/api/ap2/settle/route'
 import { logger } from '@/lib/logger'
@@ -58,12 +61,13 @@ const DEV = '10000000-0000-4000-8000-000000000001'
 const TOOL = '20000000-0000-4000-8000-000000000001'
 const BUYER = '30000000-0000-4000-8000-000000000001'
 const pg = new PGlite()
+const WEB = path.resolve(__dirname, '../../../..')
 
 beforeAll(async () => {
   H.db = drizzle(pg)
   const row = `id uuid PRIMARY KEY DEFAULT gen_random_uuid(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz`
   await pg.exec(`
-    CREATE TABLE developers (${row}, balance_cents int DEFAULT 0);
+    CREATE TABLE developers (${row}, balance_cents int DEFAULT 0, log_retention_days int DEFAULT 90, webhook_log_retention_days int DEFAULT 30, audit_log_retention_days int DEFAULT 365);
     CREATE TABLE tools (${row}, developer_id uuid, slug text, name text, status text DEFAULT 'active', category text,
       proxy_endpoint text, pricing_config jsonb, total_invocations int DEFAULT 0, total_revenue_cents int DEFAULT 0);
     CREATE TABLE invocations (${row}, tool_id uuid, consumer_id uuid, api_key_id uuid, method text, cost_cents int,
@@ -74,8 +78,11 @@ beforeAll(async () => {
       metadata jsonb, tax_cents int NOT NULL DEFAULT 0, tax_jurisdiction text, session_id uuid, rail text, protocol text, take_bps int, take_cents int,
       settlement_status text, settled_at timestamptz, external_ref text, last_reconciled_at timestamptz, credited_at timestamptz,
       authorization_signals jsonb, authorization_artifact text);
-    CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text NOT NULL DEFAULT 'stripe', event_type text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now());
+    CREATE TABLE webhook_endpoints (${row}, developer_id uuid); CREATE TABLE webhook_deliveries (${row}, endpoint_id uuid);
+    CREATE TABLE audit_logs (${row}, developer_id uuid); CREATE TABLE tool_health_checks (${row}, checked_at timestamptz);
+    CREATE TABLE conversion_events (${row}); CREATE TABLE compliance_exports (${row}, request_type text, status text, completed_at timestamptz);
   `)
+  await pg.exec(readFileSync(path.join(WEB, 'drizzle/0004_processed_webhook_events.sql'), 'utf8'))
 }, 60_000)
 
 beforeEach(async () => {
@@ -183,6 +190,41 @@ describe('when the AP2 switch is on', () => {
     const row = (answer: typeof ok[0]) => ({ operationId: answer.operationId, toolId: TOOL, method: used.method, costCents: 200 })
     expect(await settledCalls()).toEqual([row(ok[0]), row(ok[1])].sort((a, b) => (a.operationId < b.operationId ? -1 : 1)))
     expect([H.called, await earned(), await callsRecorded()]).toEqual([[], 0, 0])
+  })
+
+  it('the longest method and key are kept whole, whatever they are written with', async () => {
+    const [method, idempotencyKey] = ['m"\\\n€', 'k😀"\\'].map((text) => text.repeat(40).slice(0, 200))
+    expect([method.length, idempotencyKey.length]).toEqual([200, 200])
+    const mine = { ...(await admitted(ap2Call('demo', method))), idempotencyKey }
+    const first = await settled(mine)
+    expect([first.is, await settled(mine), await settledCalls()]).toEqual(['settled', first, [{ operationId: first.operationId, toolId: TOOL, method, key: idempotencyKey, costCents: 200 }]])
+    for (const other of [{ idempotencyKey: `${idempotencyKey.slice(0, -1)}x` }, { method: `${method.slice(0, -1)}x` }]) expect((await settled({ ...mine, ...other })).http).toBe(409)
+    for (const tooLong of [{ idempotencyKey: `${idempotencyKey}x` }, { method: `${method}x` }]) expect((await settled({ ...mine, ...tooLong })).http).toBe(422)
+  })
+
+  it('years later the clean-up job has left the records, and a credential is still used up', async () => {
+    const [call, unsettled] = [await admitted(ap2Call()), await admitted(ap2Call())]
+    const mine = { ...call, idempotencyKey: randomUUID() }
+    const first = await settled(mine)
+    const records = () => pg.query('SELECT event_id, event_type, processed_at FROM processed_webhook_events ORDER BY event_id').then(({ rows }) => rows)
+    await pg.exec(`UPDATE processed_webhook_events SET processed_at = now() - interval '5 years';
+      INSERT INTO invocations (tool_id, created_at) VALUES ('${TOOL}', now() - interval '5 years');
+      INSERT INTO audit_logs (developer_id, created_at) VALUES ('${DEV}', now() - interval '5 years');
+      INSERT INTO conversion_events (created_at) VALUES (now() - interval '5 years');`)
+    const before = await records()
+    vi.stubEnv('CRON_SECRET', H.secret)
+    const report = await (await cleanUp(new NextRequest('https://settlegrid.ai/', { headers: { authorization: `Bearer ${H.secret}` } }))).json()
+    expect(report).toMatchObject({ invocations: 1, auditLogs: 1, conversionEvents: 1 })
+    expect([before.length, await records()]).toEqual([3, before])
+
+    const ask = async (body: object) => (await (await verify(post(body))).json()).code
+    expect([await ask(call), await ask(unsettled), await settled(mine), (await settled(call)).http]).toEqual(['AP2_CREDENTIAL_USED', 'AP2_CREDENTIAL_USED', first, 409])
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 5 * 365 * 24 * 3600_000 })
+    try {
+      expect([await ask(call), await ask(unsettled), await settled(mine), (await settled(call)).http, (await settled(unsettled)).http]).toEqual(['AP2_CREDENTIAL_EXPIRED', 'AP2_CREDENTIAL_EXPIRED', first, 402, 402])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('a credential is not settled if that cannot be recorded, and the same call can be settled after that', async () => {
@@ -339,4 +381,17 @@ it('the agent card lists no credential skill', async () => {
   const card = await (await agentCard(new NextRequest('https://settlegrid.ai/api/a2a'))).json()
   expect(card.skills).toEqual(['get_eligible_payment_methods', 'verify_intent_mandate', 'verify_cart_mandate'])
   expect(card.ap2_roles).toEqual([])
+})
+
+it('nothing deletes the AP2 records: all code that deletes from that table names one id, such as that of a Stripe event, and no AP2 code or migration does', () => {
+  const files = ['src', 'drizzle'].flatMap((folder) => readdirSync(path.join(WEB, folder), { recursive: true, encoding: 'utf8' }).map((file) => path.join(folder, file)))
+    .filter((file) => /\.(ts|tsx|sql)$/.test(file) && !/__tests__|\.test\./.test(file))
+  const found = files.flatMap((file) => {
+    const code = readFileSync(path.join(WEB, file), 'utf8')
+    const deletes = code.match(/\.delete\(\s*(\w+\.)?processedWebhookEvents\s*\)\s*\.where\(.*\)|(DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|ALTER\s+TABLE)[^;`]*processed_webhook_events/gi) ?? []
+    expect(code.match(/\.delete\(\s*(\w+\.)?processedWebhookEvents/g) ?? []).toHaveLength(deletes.length)
+    return deletes.map((text) => `${file} ${text.replace(/\s+/g, '')}`)
+  })
+  expect([files.length > 500, found.length > 0]).toEqual([true, true])
+  expect(found.filter((text) => !/^src\S+ \.delete\(processedWebhookEvents\)\.where\(eq\(processedWebhookEvents\.eventId,[\w.]+\)\)$/.test(text) || /ap2/i.test(text))).toEqual([])
 })
