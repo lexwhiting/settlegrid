@@ -1127,17 +1127,18 @@ describe('G3-7a — A2A discovery card no longer advertises the no-op process_pa
     expect(card.skills).not.toContain('process_payment')
   })
 
-  it('static agent-card.json keeps the 4 genuinely-backed skills + credentials-provider role', () => {
-    expect(card.skills).toHaveLength(4)
+  it('static agent-card.json lists the 3 skills that work, and no credentials while AP2 is off', () => {
+    expect(card.skills).toHaveLength(3)
     for (const skill of [
       'get_eligible_payment_methods',
-      'provision_credentials',
       'verify_intent_mandate',
       'verify_cart_mandate',
     ]) {
       expect(card.skills).toContain(skill)
     }
-    expect(card.ap2_roles).toContain('credentials-provider')
+    expect(card.skills).not.toContain('provision_credentials')
+    expect(card.ap2_roles).toEqual([])
+    expect(A2A_ROUTE_TS).not.toMatch(/provision_credentials|credentials-provider|credential-issuance/)
   })
 
   it('static agent-card.json description drops the unqualified "AI settlement layer" umbrella', () => {
