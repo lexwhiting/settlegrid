@@ -46,6 +46,8 @@ let server: ChildProcess
 let url: string
 /** Requests to Supabase that get no answer. */
 let failing: RegExp | undefined
+/** What happens at Supabase just before this request, and whether the answer to it is lost. */
+let before: { request: RegExp; run?: () => Promise<unknown>; isLost?: boolean } | undefined
 
 beforeAll(async () => {
   const program = process.env.SUPABASE_AUTH_PROGRAM
@@ -68,20 +70,23 @@ beforeAll(async () => {
   const env = {
     PATH: process.env.PATH, DATABASE_URL: `postgres://supabase_auth_admin@/postgres?host=${sql.options.host[0]}&sslmode=disable`, GOTRUE_DB_DRIVER: 'postgres', DB_NAMESPACE: 'auth',
     GOTRUE_JWT_SECRET: secret, GOTRUE_JWT_EXP: '3600', GOTRUE_JWT_AUD: 'authenticated', GOTRUE_JWT_DEFAULT_GROUP_NAME: 'authenticated', GOTRUE_JWT_ADMIN_ROLES: 'service_role',
-    API_EXTERNAL_URL: url, GOTRUE_SITE_URL: url, GOTRUE_API_HOST: '127.0.0.1', PORT: String(port), GOTRUE_LOG_LEVEL: 'error', GOTRUE_MAILER_AUTOCONFIRM: 'true',
-    GOTRUE_MFA_TOTP_ENROLL_ENABLED: 'true', GOTRUE_MFA_TOTP_VERIFY_ENABLED: 'true', GOTRUE_RATE_LIMIT_HEADER: '',
+    API_EXTERNAL_URL: url, GOTRUE_SITE_URL: url, GOTRUE_API_HOST: '127.0.0.1', PORT: String(port), GOTRUE_LOG_LEVEL: 'error',
   }
   execFileSync(program, ['migrate'], { env: env as unknown as NodeJS.ProcessEnv, cwd: tmpdir(), stdio: 'pipe' })
   server = spawn(program, ['serve'], { env: env as unknown as NodeJS.ProcessEnv, cwd: tmpdir(), stdio: 'ignore' })
 
   vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', url)
   vi.stubEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY', keyFor('anon'))
-  vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', keyFor('service_role'))
   const send = globalThis.fetch
   // A project serves this server under /auth/v1.
-  vi.stubGlobal('fetch', (to: string | URL, init?: RequestInit) => {
+  vi.stubGlobal('fetch', async (to: string | URL, init?: RequestInit) => {
     const request = `${init?.method ?? 'GET'} ${String(to).replace('/auth/v1', '')}`
-    return failing?.test(request) ? Promise.reject(new TypeError('no answer')) : send(request.split(' ')[1], init)
+    const special = before?.request.test(request) ? before : undefined
+    if (special) before = undefined
+    await special?.run?.()
+    const answer = failing?.test(request) ? undefined : await send(request.split(' ')[1], init)
+    if (!answer || special?.isLost) throw new TypeError('no answer')
+    return answer
   })
   await vi.waitFor(async () => expect((await send(`${url}/health`)).status).toBe(200), 20_000)
 }, 60_000)
@@ -89,14 +94,15 @@ afterAll(async () => {
   server?.kill()
   await postgres?.stop()
 })
-beforeEach(() => void (failing = undefined))
+beforeEach(() => void (failing = before = undefined))
 
 /** An account with two set-ups and sessions that gave a code for the second one: the newer, which the tests remove. */
 async function account() {
   const person = { email: `${randomUUID()}@example.com`, password: randomUUID() }
   const client = () => createClient(url, keyFor('anon'), { auth: { persistSession: false, autoRefreshToken: false } })
   const first = client()
-  const { data } = await first.auth.signUp(person)
+  const { data } = await createClient(url, keyFor('service_role'), { auth: { persistSession: false } }).auth.admin.createUser({ ...person, email_confirm: true })
+  await first.auth.signInWithPassword(person)
   await postgres.client`INSERT INTO developers (email, supabase_user_id) VALUES (${person.email}, ${data.user!.id})`
   await postgres.client`INSERT INTO consumers (email, supabase_user_id) VALUES (${person.email}, ${data.user!.id})`
   const setUps: { factorId: string; secret: string }[] = []
@@ -147,7 +153,7 @@ it('refuses every token from before at once, and keeps the other set-up', async 
   expect(await areSignedIn([await request(await signIn(setUps[0]))])).toEqual([true])
 }, 30_000)
 
-it.each([['the sessions could not be ended', /^POST .*logout\?scope=global/, [true, true]], ['it could not be removed', /^DELETE .*factors/, [false, false]]])(
+it.each([['the sessions could not be ended', /^POST .*logout\?scope=others/, [true, true]], ['it could not be removed', /^DELETE .*factors/, [false, false]]])(
   'leaves no session of a set-up that is gone when %s, and a second try removes it', async (_case, fails, signedInAfter) => {
     const { setUps, signIn, signedIn, names } = await account()
     const before = [await request(signedIn[0]), await request(signedIn[1])]
@@ -160,13 +166,31 @@ it.each([['the sessions could not be ended', /^POST .*logout\?scope=global/, [tr
     expect([await names(), await areSignedIn([...before, after])]).toEqual([['older'], [false, false, false]])
   }, 30_000)
 
+it('ends a session that gave a code for the set-up just before it was removed', async () => {
+  const { setUps, signIn, signedIn: [here], names } = await account()
+  let between: NextRequest | undefined
+  before = { request: /^DELETE .*factors/, run: async () => { between = await request(await signIn()); expect(await areSignedIn([between])).toEqual([true]) } }
+  expect((await DELETE(await request(here, setUps[1].factorId))).status).toBe(200)
+  expect([await names(), await areSignedIn([between!])]).toEqual([['older'], [false]])
+}, 30_000)
+
+it('knows that the last set-up is gone if only the answer to its removal was lost', async () => {
+  const { setUps, signIn, names } = await account()
+  expect((await DELETE(await request(await signIn(), setUps[1].factorId))).status).toBe(200)
+  const last = await signIn(setUps[0])
+  const sent = await request(last)
+  before = { request: /^DELETE .*factors/, isLost: true }
+  expect((await DELETE(await request(last, setUps[0].factorId))).status).toBe(200)
+  expect([await names(), await areSignedIn([sent])]).toEqual([[], [false]])
+}, 30_000)
+
 it('leaves the set-up of another account alone, and the sessions of both', async () => {
   const [mine, other] = [await account(), await account()]
   expect((await DELETE(await request(mine.signedIn[0], other.setUps[1].factorId))).status).toBe(404)
   expect([await other.names(), await areSignedIn([await request(mine.signedIn[0]), await request(other.signedIn[0])])]).toEqual([['older', 'newer'], [true, true]])
 }, 30_000)
 
-it('shows why the sessions end first: after a removal at Supabase alone, a token with a code for the removed set-up still counts', async () => {
+it('shows why the sessions end: after a removal at Supabase alone, a token with a code for the removed set-up still counts', async () => {
   const { setUps, signedIn: [here] } = await account()
   const before = await request(here)
   const supabase = createClient(url, keyFor('anon'), { auth: { persistSession: false, autoRefreshToken: false } })

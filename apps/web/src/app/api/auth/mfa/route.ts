@@ -6,7 +6,6 @@ import { successResponse, errorResponse, internalErrorResponse, parseBody } from
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { writeAuditLog } from '@/lib/audit'
 import { FACTOR_NAME, isEarlierSetUp } from '@/lib/auth/second-step'
-import { factorRemover } from '@/lib/supabase/admin'
 
 export const maxDuration = 30
 
@@ -241,21 +240,28 @@ export async function DELETE(request: NextRequest) {
     }
 
     // A code given for this set-up no longer counts, also not next to another one. Supabase takes it out of renewed tokens, but a token
-    // that is already out keeps it. So every session ends before the set-up is removed, this one too: then no failure leaves a session
-    // whose code was for a set-up that is gone. Without a session, only the service role can remove it.
-    const removeFactor = factorRemover(user.id)
+    // that is already out keeps it. So the other sessions end before the set-up is removed, and every session after it: this one, and
+    // any that gave a code for it in between.
     const { data: { session } } = await supabase.auth.getSession()
     // Not `auth.signOut()`, which doesn't report every refusal.
-    if (!session || (await supabase.auth.admin.signOut(session.access_token, 'global')).error) {
+    const endSessions = async (scope: 'others' | 'global') => !!session && !(await supabase.auth.admin.signOut(session.access_token, scope)).error
+    if (!(await endSessions('others'))) {
       return errorResponse('We couldn’t sign you out everywhere, so nothing was changed. Please try again.', 502, 'MFA_SIGN_OUT_ERROR')
     }
+    let isRemoved = !(await supabase.auth.mfa.unenroll({ factorId })).error
+    if (!isRemoved) {
+      // It may be gone all the same, if only the answer was lost.
+      const { data: now } = await supabase.auth.getUser()
+      isRemoved = !!now.user && !now.user.factors?.some((f) => f.id === factorId)
+    }
+    const isSignedOut = (await endSessions('global')) || (await endSessions('global'))
     await supabase.auth.signOut({ scope: 'local' }) // clears the cookies
     const withCookies = (response: NextResponse) => {
       sessionCookies.getAll().forEach((cookie) => response.cookies.set(cookie))
       return response
     }
-    if (!(await removeFactor(factorId))) {
-      return withCookies(errorResponse('You have been signed out, but two-factor is still on. Please sign in and try again.', 502, 'MFA_UNENROLL_ERROR'))
+    if (!isRemoved) {
+      return withCookies(errorResponse('We couldn’t confirm that two-factor was removed. Please sign in again and check it here.', 502, 'MFA_UNENROLL_ERROR'))
     }
 
     writeAuditLog({
@@ -268,6 +274,9 @@ export async function DELETE(request: NextRequest) {
       userAgent: request.headers.get('user-agent') ?? undefined,
     }).catch(() => {/* fire-and-forget */})
 
+    if (!isSignedOut) {
+      return withCookies(errorResponse('Two-factor was removed, but we couldn’t sign you out everywhere. Please sign out and sign in again.', 502, 'MFA_SIGN_OUT_ERROR'))
+    }
     return withCookies(successResponse({ unenrolled: true, factorId }))
   } catch (error) {
     return internalErrorResponse(error)

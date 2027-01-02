@@ -103,7 +103,6 @@ let pg: PGlite
 beforeAll(async () => {
   vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', SUPABASE)
   vi.stubEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY', 'anon')
-  vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service')
   pg = new PGlite()
   // Test-only tables with the columns these handlers read or write.
   await pg.exec(`
@@ -252,22 +251,19 @@ describe('/api/auth/mfa set-up', () => {
   })
   describe('removing one of two set-ups', () => {
     const SECOND = { ...VERIFIED, id: '99999999-9999-4999-8999-999999999999', created_at: '2026-03-01T00:00:00Z' }
-    const REMOVAL = `DELETE /admin/users/${USER_ID}/factors/${SECOND.id}`
+    const REMOVAL = `DELETE /factors/${SECOND.id}`
     /** An account with two set-ups and two sessions that gave a code. What Supabase does to them is as second-step.real-auth.ts shows. */
     const account = () => {
       const [here, there] = ['here', 'there'].map((name) => `${token('aal2')}${name}`)
       const [alive, factors] = [new Set([here, there]), [VERIFIED, SECOND]]
       const failing = new Set<string>()
       const answer = (key: string, run: () => { status?: number; body: unknown }) => {
-        auth[key] = () => (failing.has(key) ? { status: 500, body: { error_code: 'unexpected_failure', msg: 'down' } } : alive.has(bearer ?? '') || key === REMOVAL ? run() : { status: 403, body: { error_code: 'session_not_found', msg: 'gone' } })
+        auth[key] = () => (failing.has(key) ? { status: 500, body: { error_code: 'unexpected_failure', msg: 'down' } } : alive.has(bearer ?? '') ? run() : { status: 403, body: { error_code: 'session_not_found', msg: 'gone' } })
       }
       answer('GET /user', () => ({ body: userWith([...factors]) }))
+      answer('POST /logout?scope=others', () => { alive.clear(); alive.add(bearer!); return { body: {} } })
       for (const scope of ['global', 'local']) answer(`POST /logout?scope=${scope}`, () => { alive.clear(); return { body: {} } })
-      answer(REMOVAL, () => {
-        expect(bearer).toBe('service')
-        factors.pop()
-        return { body: { id: SECOND.id } }
-      })
+      answer(REMOVAL, () => { factors.pop(); return { body: { id: SECOND.id } } })
       const isSignedIn = async (accessToken: string) => {
         const cookie = cookieFor(session(accessToken))
         const answers = await Promise.all([requireDeveloper, requireConsumer].map((check) => check(request('/api/x', cookie)).then(() => true, () => false)))
@@ -290,29 +286,56 @@ describe('/api/auth/mfa set-up', () => {
       alive.add(renewed)
       expect(await isSignedIn(renewed)).toBe(false)
     })
+    it('ends a session that gave a code for it just before it was gone', async () => {
+      const { alive, factors, isSignedIn, remove } = account()
+      const between = `${token('aal2')}between`
+      const removal = auth[REMOVAL] as () => { body: unknown }
+      auth[REMOVAL] = () => { alive.add(between); return removal() }
+      expect([(await remove()).status, factors, alive.size, await isSignedIn(between)]).toEqual([200, [VERIFIED], 0, false])
+    })
     it('removes nothing if the sessions cannot be ended', async () => {
       const { here, there, factors, failing, isSignedIn, remove } = account()
-      failing.add('POST /logout?scope=global')
+      failing.add('POST /logout?scope=others')
       const res = await remove()
       expect([res.status, res.cookies.getAll(), factors.length, calls.includes(REMOVAL), await isSignedIn(here), await isSignedIn(there)]).toEqual([502, [], 2, false, true, true])
     })
     it('also if Supabase refuses to end them', async () => {
       const { factors, remove } = account()
-      auth['POST /logout?scope=global'] = { status: 403, body: { error_code: 'session_not_found', msg: 'gone' } }
+      auth['POST /logout?scope=others'] = { status: 403, body: { error_code: 'session_not_found', msg: 'gone' } }
       expect([(await remove()).status, factors.length, calls.includes(REMOVAL)]).toEqual([502, 2, false])
     })
-    it('leaves no session if it cannot be removed, and says that it is still on', async () => {
+    it('leaves no session if it cannot be removed, and does not say that it is', async () => {
       const { here, there, factors, failing, isSignedIn, remove } = account()
       failing.add(REMOVAL)
       const res = await remove()
-      expect([res.status, (await res.json()).error, factors.length, await isSignedIn(here), await isSignedIn(there)]).toEqual([502, expect.stringContaining('two-factor is still on'), 2, false, false])
+      expect([res.status, (await res.json()).error, factors.length, await isSignedIn(here), await isSignedIn(there)]).toEqual([502, expect.stringContaining('couldn’t confirm'), 2, false, false])
       expect(res.cookies.getAll().map((c) => c.value).join('')).toBe('')
     })
-    it('changes nothing without the service key, or if the set-up is not one of this account', async () => {
+    it('knows that it is gone if only the answer to that was lost, also for the last one', async () => {
+      const { factors, isSignedIn, here, remove } = account()
+      factors.shift()
+      auth[REMOVAL] = () => { factors.pop(); throw new TypeError('fetch failed') }
+      const res = await remove()
+      expect([res.status, factors, await isSignedIn(here)]).toEqual([200, [], false])
+    })
+    it('claims nothing if that cannot be looked up either', async () => {
+      const { factors, here, isSignedIn, remove } = account()
+      const user = auth['GET /user']
+      auth[REMOVAL] = () => { factors.pop(); auth['GET /user'] = { status: 500, body: { msg: 'down' } }; throw new TypeError('fetch failed') }
+      const res = await remove()
+      expect([res.status, (await res.json()).error]).toEqual([502, expect.stringContaining('couldn’t confirm')])
+      auth['GET /user'] = user
+      expect(await isSignedIn(here)).toBe(false)
+    })
+    it('tries again to end every session after it, and says so if that fails', async () => {
+      const { factors, failing, remove } = account()
+      failing.add('POST /logout?scope=global')
+      const res = await remove()
+      expect([res.status, (await res.json()).error, factors]).toEqual([502, expect.stringContaining('was removed, but'), [VERIFIED]])
+      expect(calls.filter((c) => c === 'POST /logout?scope=global')).toHaveLength(2)
+    })
+    it('changes nothing if the set-up is not one of this account', async () => {
       const { here, factors, isSignedIn, remove } = account()
-      vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', '')
-      expect((await remove()).status).toBe(500)
-      vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service')
       factors.pop()
       expect([(await remove()).status, await isSignedIn(here), new Set(calls)]).toEqual([404, true, new Set(['GET /user'])])
     })
