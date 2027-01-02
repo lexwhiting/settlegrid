@@ -58,7 +58,7 @@ vi.mock('@/lib/db', () => ({
 
 // No network: the deletion hard-deletes the Supabase auth user pre-txn.
 vi.mock('@/lib/supabase/admin', () => ({ deleteSupabaseAuthUser: mockAuthUserDelete }))
-vi.mock('@/lib/rails', () => ({ getStripeClient: () => ({ subscriptions: { search: async () => ({ data: [], has_more: false }) } }) }))
+vi.mock('@/lib/rails', () => ({ getStripeClient: () => { const none = async () => ({ data: [], has_more: false }); return { subscriptions: { search: none }, checkout: { sessions: { list: none } } } } }))
 vi.mock('@/lib/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
 vi.mock('@/lib/email', () => ({
   accountDeletedEmail: vi.fn(() => ({ subject: 's', html: 'h' })),

@@ -44,14 +44,19 @@ const H = vi.hoisted(() => {
   })
   const customer = vi.fn(async () => ({ id: 'cus_1' }))
   // A checkout that is open can be paid: then it has a subscription and an invoice, whose payment can be refunded.
-  const sessions = new Map<string, { id: string; customer: string; status: string; subscription?: string; invoice?: string }>()
+  const sessions = new Map<string, { id: string; customer: string | null; status: string; mode: string; metadata: object; created: number; subscription?: string; invoice?: string }>()
   const session = (id: string) => sessions.get(id) ?? (() => { throw missing() })()
-  const checkout = vi.fn(async ({ customer: of }: { customer: string }) => {
+  const checkout = vi.fn(async ({ customer: of, mode, metadata }: { customer: string; mode: string; metadata: object }) => {
     const id = `cs_${sessions.size + 1}`
-    sessions.set(id, { id, customer: of, status: 'open' })
+    sessions.set(id, { id, customer: of, status: 'open', mode, metadata, created: Math.floor(Date.now() / 1000) })
     return { id, url: `https://checkout.example/${id}` }
   })
-  const open = vi.fn(async (params: { customer: string; status: string }) => ({ data: [...sessions.values()].filter((s) => s.customer === params.customer && s.status === params.status).slice(0, 2) }))
+  // Those of everybody, two on a page, the newest first.
+  const open = vi.fn(async (params: { created: { gte: number }; starting_after?: string }) => {
+    const all = [...sessions.values()].filter((s) => s.created >= params.created.gte).reverse()
+    const from = all.findIndex((s) => s.id === params.starting_after) + 1
+    return { data: all.slice(from, from + 2), has_more: from + 2 < all.length }
+  })
   const expire = vi.fn(async (id: string) => {
     if (session(id).status !== 'open') throw Object.assign(new Error('Only open checkouts can be expired'), { type: 'StripeInvalidRequestError', statusCode: 400 })
     return Object.assign(session(id), { status: 'expired' })
@@ -156,6 +161,8 @@ const updated = (eventId: string) => sendEvent(eventId, 'customer.subscription.u
 
 const addSub = (id: string, status = 'active', customer = 'cus_1') => H.subs.set(id, { id, customer, status, developer: DEV })
 const status = (id: string) => H.subs.get(id)?.status
+/** Checkouts of other people, for plans and for credit that is used for this developer's tool. */
+const addOthers = () => [['subscription', 'dev-2'], ['payment', DEV], ['payment', DEV]].forEach(([mode, developerId], i) => H.sessions.set(`cs_other_${i}`, { id: `cs_other_${i}`, customer: null, status: 'open', mode, metadata: { developerId }, created: Math.floor(Date.now() / 1000) }))
 
 /** One person: a paying developer with a tool, and the buyer account with the same login. */
 async function seed(ids: { stripeCustomerId?: string | null; stripeSubscriptionId?: string | null } = {}) {
@@ -613,7 +620,7 @@ describe('an open checkout', () => {
   /** The person pays on Stripe's page. Gives a function that sends the event, which says when that was. */
   function pay(id: string, { amount = PRICE, at = Date.now(), isPaid = true } = {}) {
     const session = Object.assign(H.sessions.get(id)!, { status: 'complete', subscription: `sub_new_${id}`, invoice: `in_${id}` })
-    addSub(session.subscription, 'active', session.customer)
+    addSub(session.subscription, 'active', session.customer!)
     if (isPaid && amount) H.payments.set(`pi_in_${id}`, { paid: amount, refunded: 0 })
     const object = { ...session, mode: 'subscription', amount_total: amount, metadata: { developerId: DEV, plan: 'scale' } }
     return () => sendEvent(`evt_${id}`, 'checkout.session.completed', object, Math.floor(at / 1000))
@@ -633,6 +640,57 @@ describe('an open checkout', () => {
     await expectWiped()
   })
 
+  describe('from before the release, of a customer that is neither in the row nor written down, and that no search leads to', () => {
+    const legacy = async () => {
+      addOthers()
+      const id = await start()
+      addOthers()
+      await db.update(schema.developers).set({ stripeCustomerId: 'cus_9' })
+      await db.delete(schema.processedWebhookEvents)
+      return id
+    }
+    const others = () => [...H.sessions.values()].filter((s) => s.id.startsWith('cs_other')).map((s) => s.status)
+
+    it('can not be paid any more when the login is removed, and those of others can', async () => {
+      const id = await legacy()
+      H.deleteLogin.mockImplementationOnce(async () => expect(H.sessions.get(id)?.status).toBe('expired'))
+      expect([(await deleteDeveloper(deleteRequest())).status, others()]).toEqual([200, ['open', 'open', 'open']])
+      expect(H.deleteLogin).toHaveBeenCalledTimes(1)
+      await expectWiped()
+    })
+    it.each([
+      ['a minute before the deletion', async (id: string) => void pay(id)],
+      ['just before the deletion ends it', async (id: string) => void H.expire.mockImplementationOnce(async () => { pay(id); return EXPIRE(id) })],
+      ['after the deletion has looked at it, before the last look', async (id: string) => {
+        H.open.mockResolvedValueOnce({ data: [], has_more: false })
+        H.deleteLogin.mockImplementationOnce(async () => void pay(id))
+      }],
+      ['during the last look', async (id: string) => {
+        H.open.mockResolvedValueOnce({ data: [], has_more: false }).mockImplementationOnce(async (params) => {
+          const page = structuredClone(await OPEN(params))
+          pay(id)
+          return page
+        })
+      }],
+    ])('is paid %s, and no event comes: nothing is wiped while its subscription runs', async (_when, arrange) => {
+      const id = await legacy()
+      await arrange(id)
+      await deleteDeveloper(deleteRequest())
+      if (status(`sub_new_${id}`) !== 'canceled') expect([await deletionStatuses(), (await developer()).email]).toEqual([['failed'], 'person@example.com'])
+      await runCron()
+      expect([await deletionStatuses(), status(`sub_new_${id}`), others()]).toEqual([['completed'], 'canceled', ['open', 'open', 'open']])
+      await expectWiped()
+    })
+    it('leaves the deletion for a retry if Stripe does not give a page of the checkouts', async () => {
+      const id = await legacy()
+      H.open.mockImplementation((params) => (params.starting_after ? Promise.reject(new Error('Stripe is down')) : OPEN(params)))
+      expect([(await deleteDeveloper(deleteRequest())).status, await deletionStatuses(), H.deleteLogin.mock.calls.length]).toEqual([500, ['failed'], 0])
+      H.open.mockImplementation(OPEN)
+      await runCron()
+      expect([H.sessions.get(id)?.status, await deletionStatuses()]).toEqual(['expired', ['completed']])
+    })
+  })
+
   it('that Stripe fails to end leaves the deletion for a retry', async () => {
     const id = await start()
     H.expire.mockRejectedValueOnce(new Error('Stripe is down'))
@@ -644,7 +702,7 @@ describe('an open checkout', () => {
   it.each([
     ['just before the deletion ends it', async (id: string, paid: () => void) => void H.expire.mockImplementationOnce(async () => { paid(); return EXPIRE(id) })],
     ['while the login is removed, on a page that the deletion did not find', async (id: string, paid: () => void) => {
-      H.open.mockResolvedValue({ data: [] })
+      H.open.mockResolvedValue({ data: [], has_more: false })
       H.deleteLogin.mockImplementationOnce(async () => paid())
     }],
   ])('that is paid %s: no subscription is left, and the payment is given back once', async (_when, arrange) => {
@@ -666,7 +724,7 @@ describe('an open checkout', () => {
   ])('that is paid after a deletion was asked for, and %s: the whole payment is given back once', async (_case, arrange, answers) => {
     const id = await start()
     H.deleteLogin.mockRejectedValueOnce(new Error('login service is down'))
-    H.open.mockResolvedValue({ data: [] })
+    H.open.mockResolvedValue({ data: [], has_more: false })
     expect((await deleteDeveloper(deleteRequest())).status).toBe(500)
     const send = pay(id)
     arrange(id)
@@ -679,16 +737,44 @@ describe('an open checkout', () => {
     ['after it, for nothing', { amount: 0 }, []],
   ])('that is completed %s: the subscription is cancelled, and nothing is given back', async (_case, how, money) => {
     const id = await start()
-    H.open.mockResolvedValue({ data: [] })
+    H.open.mockResolvedValue({ data: [], has_more: false })
     await deleteDeveloper(deleteRequest())
     expect([(await pay(id, how)()).status, status(`sub_new_${id}`), paidAndRefunded(id)]).toEqual([200, 'canceled', money])
     expect([H.refund.mock.calls.length, vi.mocked(logger.error).mock.calls]).toEqual([0, []])
   })
 
+  it.each([
+    ['after it: the payment is given back once', 1, PRICE, 'event'],
+    ['after it, and the refund was noted before: the payment is given back once', 1, PRICE, 'noted'],
+    ['before it: nothing is given back', -1, 0, 'event'],
+  ])('whose event comes, or comes again, when the clean-up has removed the request for the deletion, completed %s', async (_case, seconds, refunded, before) => {
+    const id = await start()
+    H.open.mockResolvedValue({ data: [], has_more: false })
+    await deleteDeveloper(deleteRequest())
+    const asked = Date.now() - 32 * 86400_000
+    // Two requests: the first one counts, also if they are removed on different days.
+    await db.insert(schema.complianceExports).values({ requestType: 'data-deletion', entityType: 'provider', entityId: DEV, status: 'completed' })
+    const [first, second] = await db.select().from(schema.complianceExports)
+    const age = (row: typeof first, from: number) => db.update(schema.complianceExports).set({ createdAt: new Date(from), completedAt: new Date(from + 1000) }).where(eq(schema.complianceExports.id, row.id))
+    await age(second, asked + 86400_000 / 2)
+    await runCron()
+    expect(await deletionStatuses()).toEqual(['completed'])
+    await age(first, asked)
+    const send = pay(id, { at: asked + seconds * 60_000 })
+    if (before === 'noted') {
+      H.refund.mockRejectedValueOnce(new Error('Stripe is down'))
+      expect((await send()).status).toBe(500)
+    }
+    await runCron()
+    expect(await deletionStatuses()).toEqual([])
+    for (let i = 0; i < 2; i++) expect([(await send()).status, status(`sub_new_${id}`), paidAndRefunded(id)]).toEqual([200, 'canceled', [PRICE, refunded]])
+    expect(H.keys.size).toBe(refunded ? 1 : 0)
+  })
+
   // Stripe gives the time in whole seconds, and the request has a fraction.
   it.each([['the second before the request', -1, 0], ['the second of the request', 0, PRICE], ['the second after the request', 1, PRICE]])('that is completed in %s: given back is what the rule says', async (_when, seconds, refunded) => {
     const id = await start()
-    H.open.mockResolvedValue({ data: [] })
+    H.open.mockResolvedValue({ data: [], has_more: false })
     await deleteDeveloper(deleteRequest())
     const second = Math.floor(Date.now() / 1000) - 60
     for (const part of ['000', '001', '500', '999']) {
@@ -708,7 +794,7 @@ describe('an open checkout', () => {
     }
     const completed = async () => {
       const id = await start()
-      H.open.mockResolvedValue({ data: [] })
+      H.open.mockResolvedValue({ data: [], has_more: false })
       await deleteDeveloper(deleteRequest())
       return { id, send: pay(id, { isPaid: false }) }
     }

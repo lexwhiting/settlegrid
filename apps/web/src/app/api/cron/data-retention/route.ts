@@ -17,6 +17,7 @@ import { logger } from '@/lib/logger'
 import { verifyCronAuth } from '@/lib/cron-auth'
 import { apiLimiter, checkRateLimit, getClientIp } from '@/lib/rate-limit'
 import { processDataDeletion } from '@/lib/settlement/compliance'
+import { keepRequestTimes } from '@/lib/account-subscriptions'
 import {
   effectiveRetentionDays,
   MIN_LOG_RETENTION_DAYS,
@@ -269,9 +270,11 @@ export async function GET(request: NextRequest) {
         if (idsToDelete.length === 0) break
         deleted = idsToDelete.length
 
-        await db
-          .delete(complianceExports)
-          .where(inArray(complianceExports.id, idsToDelete.map((r) => r.id)))
+        const ids = idsToDelete.map((r) => r.id)
+        await db.transaction(async (tx) => {
+          await keepRequestTimes(tx, ids)
+          await tx.delete(complianceExports).where(inArray(complianceExports.id, ids))
+        })
 
         totals.complianceExports += deleted
       }

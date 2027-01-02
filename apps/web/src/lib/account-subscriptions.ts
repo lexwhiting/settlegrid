@@ -4,7 +4,7 @@
  *
  * SERVER-ONLY: reaches Stripe through the shared client in lib/rails.ts.
  */
-import { and, eq, sql } from 'drizzle-orm'
+import { eq, inArray, sql } from 'drizzle-orm'
 import type Stripe from 'stripe'
 import { db } from '@/lib/db'
 import { complianceExports, developers, processedWebhookEvents } from '@/lib/db/schema'
@@ -183,6 +183,7 @@ function stripeCalls(budgetMs: number) {
 
 type Run = ReturnType<typeof stripeCalls>
 type Found = (Stripe.Subscription | null)[]
+type Owned = ({ customer: Stripe.Subscription['customer'] | null } | null)[]
 /** `noted`: what `notedCustomers` gives. */
 type Account = { developerId: string; customerId?: string | null; subscriptionId?: string | null; noted?: string | null }
 
@@ -206,9 +207,9 @@ async function retrieveStored({ subscriptionId }: Account, run: Run): Promise<Fo
   return subscriptionId ? [await run((options) => getStripeClient().subscriptions.retrieve(subscriptionId, {}, options))] : []
 }
 
-/** The customers of these subscriptions, ended or not, and those we know: the stored one, and the ones that are written down. */
-function customersOf(found: Found, { customerId, noted }: Partial<Account> = {}): string[] {
-  const owners = found.map((s) => (typeof s?.customer === 'string' ? s.customer : s?.customer.id))
+/** The customers of these subscriptions and checkouts, ended or not, and those we know: the stored one, and the ones that are written down. */
+function customersOf(found: Owned, { customerId, noted }: Partial<Account> = {}): string[] {
+  const owners = found.map((s) => (typeof s?.customer === 'string' ? s.customer : s?.customer?.id))
   return [...new Set([customerId, ...(noted?.split(',') ?? []), ...owners])].filter((id) => typeof id === 'string')
 }
 
@@ -225,11 +226,25 @@ async function listRunning(customers: string[], run: Run): Promise<string[]> {
   return (await Promise.all(found)).flat()
 }
 
-/** The checkouts of these customers that can still be paid, up to 100 of each. */
-async function listOpenCheckouts(customers: string[], run: Run): Promise<string[]> {
-  const pages = await Promise.all(customers.map((customer) => run((options) => getStripeClient().checkout.sessions.list({ customer, status: 'open', limit: 100 }, options))))
-  return pages.flatMap((page) => page?.data.map(({ id }) => id) ?? [])
+/** A checkout can be paid for 24 hours at most, and a search at Stripe shows a subscription some minutes after that. */
+const CHECKOUTS_SINCE_S = 25 * 3600
+
+/**
+ * The plan checkouts of this account from that time, paid or not. Each names its customer, also one that nothing else leads
+ * to. So these are read from all checkouts that Stripe has from that time: it can't list them by our developer id.
+ */
+async function listRecentCheckouts(developerId: string, run: Run): Promise<Stripe.Checkout.Session[]> {
+  const ours: Stripe.Checkout.Session[] = []
+  const created = { gte: Math.floor(Date.now() / 1000) - CHECKOUTS_SINCE_S }
+  for (let after: string | undefined; ; ) {
+    const page = await run((options) => getStripeClient().checkout.sessions.list({ created, limit: 100, starting_after: after }, options))
+    if (!page) throw new Error('Stripe did not give every checkout of this account')
+    ours.push(...page.data.filter((s) => s.mode === 'subscription' && s.metadata?.developerId === developerId))
+    if (!page.has_more) return ours
+    after = page.data[page.data.length - 1].id
+  }
 }
+const openIn = (checkouts: Stripe.Checkout.Session[]) => checkouts.flatMap(({ id, status }) => (status === 'open' ? [id] : []))
 
 /** Ends a checkout, so that it can't be paid any more. Stripe refuses that for one that is completed or has expired: then it counts as done. */
 async function closeCheckout(id: string, run: Run) {
@@ -243,11 +258,12 @@ async function closeCheckout(id: string, run: Run) {
 
 /**
  * Ends every open checkout of this account, and cancels, immediately and without a refund, every subscription that has not
- * ended, until Stripe has none left. A checkout that is paid in between leaves a subscription, which `assertNoSubscriptions` finds.
+ * ended, until Stripe has none left.
  *
  * Each step cancels what it finds before the next one looks for more: first those we know and all others of their customers
- * and of the stored customer, then those that a search shows as running, then the customers of the ended ones, page by
- * page. So a slow or failed search holds up nothing that was found without it, and a retry finds only what is left.
+ * and of the stored customer, then the open checkouts, and the subscriptions of their customers, as one can be paid just
+ * before, then those that a search shows as running, then the customers of the ended ones, page by page. So a slow or
+ * failed search holds up nothing that was found without it, and a retry finds only what is left.
  *
  * Safe to repeat: an ended or missing subscription counts as done. Any other Stripe error, or running out of time, is
  * thrown, so the caller can stop and retry later.
@@ -262,20 +278,22 @@ export async function cancelSubscriptions(account: Account): Promise<void> {
       logger.info('billing.account_deletion.subscription_ended', { subscriptionId: id })
     }
   }
+  const empty = async (customers: string[]) => {
+    for (let ids = await listRunning(customers, run); ids.length > 0; ids = await listRunning(customers, run)) await cancel(ids)
+    customers.forEach((id) => emptied.add(id))
+  }
   const cancelWithCustomers = async (found: Found, known?: Account) => {
     await cancel(runningIn(found).filter((id) => !cancelled.has(id))) // a search can be behind
-    const customers = customersOf(found, known).filter((id) => !emptied.has(id))
-    const look = () => Promise.all([listRunning(customers, run), listOpenCheckouts(customers, run)])
-    for (let [ids, open] = await look(); ids.length + open.length > 0; [ids, open] = await look()) {
-      for (const id of open) await closeCheckout(id, run)
-      await cancel(ids)
-    }
-    customers.forEach((id) => emptied.add(id))
+    await empty(customersOf(found, known).filter((id) => !emptied.has(id)))
   }
 
   const search = Promise.all(RUNNING.map(async (status) => (await searchOurs(account.developerId, run, status).next()).value ?? []))
-  search.catch(() => {}) // thrown below, after those we know are cancelled
+  const recent = listRecentCheckouts(account.developerId, run)
+  for (const work of [search, recent]) work.catch(() => {}) // thrown below, after those we know are cancelled
   await cancelWithCustomers(await retrieveStored(account, run), account)
+  const checkouts = await recent
+  for (const id of openIn(checkouts)) await closeCheckout(id, run)
+  await empty(customersOf(checkouts))
   await cancelWithCustomers((await search).flat())
   for await (const page of searchOurs(account.developerId, run)) await cancelWithCustomers(page)
 }
@@ -288,11 +306,24 @@ export async function assertNoSubscriptions(account: Account): Promise<void> {
     for await (const page of searchOurs(account.developerId, run)) all.push(...page)
     return all
   }
-  const [stored, ours] = await Promise.all([retrieveStored(account, run), searchAll()])
-  const customers = customersOf([...stored, ...ours], account)
-  const ids = new Set([...runningIn(stored), ...(await Promise.all([listRunning(customers, run), listOpenCheckouts(customers, run)])).flat()])
+  const [stored, ours, checkouts] = await Promise.all([retrieveStored(account, run), searchAll(), listRecentCheckouts(account.developerId, run)])
+  // In this order: one that is paid meanwhile was open before, or has its subscription now.
+  const running = await listRunning(customersOf([...stored, ...ours, ...checkouts], account), run)
+  const ids = new Set([...runningIn(stored), ...openIn(checkouts), ...running])
   if (ids.size > 0) throw new Error(`Subscriptions or checkouts were added during the deletion: ${[...ids].join(', ')}`)
 }
+
+/** When the deletion of this account was asked for, once the request itself is removed. */
+const askedId = 'plan-deletion-asked:'
+/**
+ * The clean-up removes requests after a while. This keeps the time of those for a deletion, in the same transaction, since
+ * an event of a checkout can come later.
+ */
+export const keepRequestTimes = (tx: Transaction, requestIds: string[]) => tx.execute(sql`
+  INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at)
+  SELECT ${askedId}::text || entity_id, 'settlegrid', 'plan.deletion_asked', min(created_at) FROM compliance_exports
+  WHERE ${inArray(complianceExports.id, requestIds)} AND request_type = 'data-deletion' GROUP BY entity_id
+  ON CONFLICT (event_id) DO UPDATE SET processed_at = least(processed_webhook_events.processed_at, excluded.processed_at)`)
 
 /** Written down, under this id, before the invoice is read: so one that is paid meanwhile, or days later, is given back too. */
 const refundDueId = (invoiceId: string) => `plan-refund-due:${invoiceId}`
@@ -303,9 +334,11 @@ const refundDueId = (invoiceId: string) => `plan-refund-due:${invoiceId}`
  */
 export async function refundIfLate(developerId: string, session: Stripe.Checkout.Session, completedAt: number): Promise<void> {
   const [{ askedAt }] = await db
-    .select({ askedAt: sql<number | null>`extract(epoch FROM min(${complianceExports.createdAt}))::float8` })
-    .from(complianceExports)
-    .where(and(eq(complianceExports.entityId, developerId), eq(complianceExports.requestType, 'data-deletion')))
+    .select({ askedAt: sql<number | null>`extract(epoch FROM least(
+      (SELECT min(c.created_at) FROM compliance_exports c WHERE c.entity_id = ${developerId} AND c.request_type = 'data-deletion'),
+      (SELECT e.processed_at FROM processed_webhook_events e WHERE e.event_id = ${askedId + developerId})))::float8` })
+    .from(developers)
+    .where(isRow(developerId))
   if (askedAt === null || completedAt + 1 <= askedAt || session.amount_total === 0) return
   const invoiceId = typeof session.invoice === 'string' ? session.invoice : session.invoice?.id
   if (!invoiceId) return logger.error('billing.account_deletion.refund_by_hand', { sessionId: session.id })
