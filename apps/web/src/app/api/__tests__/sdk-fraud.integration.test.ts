@@ -3,9 +3,10 @@
  * pglite. Redis is a stand-in that expires keys by the faked clock. Rate limits, key hashing, email and logging are faked.
  */
 import { randomUUID } from 'node:crypto'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
+import { drizzle as drizzleServer } from 'drizzle-orm/postgres-js'
 import { NextRequest } from 'next/server'
 
 const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, stuckResults: 0, sendsTwice: false, late: null as (() => void)[] | null, hold: null as Promise<void> | null, entries: new Map<string, { value: unknown; until: number }>() }))
@@ -108,6 +109,7 @@ import { closeFraudCheck } from '@/lib/fraud-check'
 import { safeFetch } from '@/lib/safe-egress'
 import { logger } from '@/lib/logger'
 import { sendNotificationEmail } from '@/lib/notifications'
+import { startPostgres } from '@/test-utils/real-postgres'
 
 const id = (n: number) => `${n}0000000-0000-4000-8000-000000000001`
 const [DEV, TOOL, BUYER, KEY_ID] = [1, 2, 3, 4].map(id)
@@ -115,10 +117,14 @@ const KEY = 'sg_live_fraud_check_test_key'
 let start = new Date('2026-01-05T10:00:00Z').getTime()
 let pg: PGlite
 
-beforeAll(async () => {
-  pg = new PGlite()
-  holder.db = drizzle(pg)
-  await pg.exec(`
+const ROWS = `
+    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, processed_webhook_events, invocations;
+    INSERT INTO developers (id) VALUES ('${DEV}'); INSERT INTO consumers (id, email) VALUES ('${BUYER}', 'buyer@example.com');
+    INSERT INTO tools (id, developer_id, slug, pricing_config) VALUES ('${TOOL}', '${DEV}', 'my-tool', '{"defaultCostCents":5}');
+    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
+    INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 10000);
+  `
+const TABLES = `
     CREATE TABLE developers (id uuid PRIMARY KEY, slug text, tier text DEFAULT 'free', is_founding_member boolean DEFAULT false, balance_cents integer NOT NULL DEFAULT 0, updated_at timestamptz);
     CREATE TABLE tools (id uuid PRIMARY KEY, developer_id uuid, slug text, name text, category text, proxy_endpoint text, status text DEFAULT 'active', pricing_config jsonb,
       total_invocations integer DEFAULT 0, total_revenue_cents integer DEFAULT 0, verified boolean DEFAULT false, updated_at timestamptz);
@@ -130,7 +136,11 @@ beforeAll(async () => {
     CREATE TABLE invocations (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tool_id uuid, consumer_id uuid, api_key_id uuid,
       method text, cost_cents integer, latency_ms integer, status text, session_id text, is_test boolean DEFAULT false,
       referral_code text, is_flagged boolean DEFAULT false, metadata jsonb, created_at timestamptz DEFAULT now());
-  `)
+  `
+beforeAll(async () => {
+  pg = new PGlite()
+  holder.db = drizzle(pg)
+  await pg.exec(TABLES)
 }, 60_000)
 afterAll(() => pg?.close())
 
@@ -140,13 +150,7 @@ beforeEach(async () => {
   holder.entries.clear()
   Object.assign(holder, { isStoreDown: false, isStoreSilent: false, sendsTwice: false, late: null, hold: null, stuckResults: 0 })
   vi.mocked(sendNotificationEmail).mockClear()
-  await pg.exec(`
-    TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, processed_webhook_events, invocations;
-    INSERT INTO developers (id) VALUES ('${DEV}'); INSERT INTO consumers (id, email) VALUES ('${BUYER}', 'buyer@example.com');
-    INSERT INTO tools (id, developer_id, slug, pricing_config) VALUES ('${TOOL}', '${DEV}', 'my-tool', '{"defaultCostCents":5}');
-    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
-    INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents) VALUES ('${BUYER}', '${TOOL}', 10000);
-  `)
+  await pg.exec(ROWS)
 })
 afterEach(() => void vi.unstubAllGlobals().useRealTimers())
 
@@ -687,6 +691,68 @@ describe('a paid charge needs a key that passed a check', () => {
     expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
     expect([close.mock.calls.length, await send(path)]).toEqual([1, [429, 'FRAUD_DETECTED']])
     expect(await books()).toMatchObject({ buyer: 10000 - 50 * 5, developer: 50 * 5, calls: 1 + 50 })
+  })
+
+  describe('a key check that passes after a refusal is decided and before it is stored', () => {
+    const CALL = id(8)
+    const addCall = `INSERT INTO invocations (id, tool_id, consumer_id, api_key_id, method, cost_cents, metadata) VALUES ('${CALL}', '${TOOL}', '${BUYER}', '${KEY_ID}', 'search', 1100, '{"settlegrid":{"id":"${CALL}","fraudCheck":{}}}')`
+    const refuseUntil = (until: number) => closeFraudCheck({ ...call, id: CALL, developerId: DEV }, { flagged: true, riskScore: 96, reasons: [], signals: [] }, until)
+    const expectLimit = async () => {
+      for (let i = 0; i < 25; i++) for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([200, true])
+      for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
+    }
+
+    it.each([['in full', ''], ['only as a note with the call', `WHEN (NEW.event_id LIKE 'key-checks-refused:%')`]])('did not see it: 50 charges are taken until the next check, also if the refusal is stored %s', async (_how, failing) => {
+      holder.isStoreDown = true
+      await pg.exec(addCall)
+      const decidedAt = Date.now()
+      pass(4)
+      expect((await checkKey()).status).toBe(200)
+      if (failing) await pg.exec(`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'connection lost'; END $$; CREATE TRIGGER refuse BEFORE INSERT ON processed_webhook_events FOR EACH ROW ${failing} EXECUTE FUNCTION refuse()`)
+      onTestFinished(async () => void (await pg.exec('DROP FUNCTION IF EXISTS refuse CASCADE')))
+      await refuseUntil(decidedAt + 60_000).catch(() => {})
+      await expectLimit()
+      await expectKeyChecks([59, 429])
+      expect(await send('meter')).toEqual([429, 'FRAUD_DETECTED'])
+      await expectKeyChecks([1, 200])
+      expect(await send('meter')).toEqual([200, false])
+    })
+
+    describe('on a PostgreSQL server, both at the same time', () => {
+      let server: Awaited<ReturnType<typeof startPostgres>>
+      beforeAll(async () => {
+        server = await startPostgres()
+        // Storing a refusal or a check waits here while a test holds lock 1.
+        await server.client.unsafe(`${TABLES} CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN NEW; END $$;
+          CREATE TRIGGER wait BEFORE INSERT ON processed_webhook_events FOR EACH ROW EXECUTE FUNCTION wait()`)
+      }, 60_000)
+      afterAll(() => server?.stop())
+
+      it.each([['the refusal is being stored: the check waits, and is refused', 'refusal', 429], ['the check is being stored: the refusal waits, and comes after it', 'check', 200]] as const)('%s', async (_what, first, status) => {
+        vi.useRealTimers()
+        const pglite = holder.db
+        holder.db = drizzleServer(server.client)
+        holder.isStoreDown = true
+        await server.client.unsafe(`${ROWS} ${addCall}`)
+        const hold = await server.client.reserve()
+        await hold`SELECT pg_advisory_lock(1)`
+        const letGo = () => hold`SELECT pg_advisory_unlock_all()`
+        onTestFinished(async () => { await letGo(); hold.release(); holder.db = pglite })
+        /** Until so many of them wait for a lock. Without the turns, the second one doesn't wait. */
+        const waiting = (count: number) => vi.waitFor(async () => expect(await server.client`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).toHaveLength(count), { timeout: 3_000 })
+        const decidedAt = Date.now() - 1
+        const work = { refusal: () => refuseUntil(decidedAt + 60_000), check: checkKey }
+        const one = work[first]()
+        await waiting(1)
+        const other = work[first === 'check' ? 'refusal' : 'check']()
+        await waiting(2).catch(() => {})
+        await letGo()
+        const answers = await Promise.all([one, other])
+        expect(answers.find((answer) => answer instanceof Response)?.status).toBe(status)
+        if (status === 200) await expectLimit()
+        else expect(await server.client`SELECT 1 FROM processed_webhook_events WHERE event_id LIKE 'key-check:%'`).toHaveLength(0)
+      }, 30_000)
+    })
   })
 
   it('a check that the scheduled job does later flags the call, and refuses nothing', async () => {

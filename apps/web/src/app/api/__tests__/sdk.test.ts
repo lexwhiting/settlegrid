@@ -105,11 +105,13 @@ vi.mock('@/lib/rate-limit', () => ({
   checkTieredRateLimit: mockCheckTieredRateLimit,
 }))
 
-vi.mock('drizzle-orm', () => ({
+// The rows here are made up. That a check is stored, or refused, is tested on a database in sdk-fraud.integration.test.ts.
+vi.mock('@/lib/key-checks', async (original) => ({ ...(await original<typeof import('@/lib/key-checks')>()), storeKeyCheck: vi.fn(async () => true) }))
+vi.mock('drizzle-orm', async (original) => ({
+  ...(await original<typeof import('drizzle-orm')>()),
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   inArray: vi.fn().mockImplementation((col: unknown, vals: unknown[]) => ({ inArray: [col, vals] })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
-  ...{ exists: vi.fn(), lte: vi.fn(), or: vi.fn() },
   sql: Object.assign(
     vi.fn().mockImplementation((strings: TemplateStringsArray, ...values: unknown[]) => ({
       sql: strings,
@@ -136,7 +138,7 @@ vi.mock('@/lib/fraud', () => ({
   detectFraud: mockDetectFraud,
   isIpBlocked: vi.fn().mockResolvedValue(false),
   trackFailedAuth: vi.fn().mockResolvedValue(undefined),
-  areKeyChecksRefused: vi.fn().mockResolvedValue(false), refuseKeyChecks: vi.fn().mockResolvedValue(undefined), claimDailyWarning: vi.fn().mockResolvedValue(false), REFUSED_SECONDS: 60,
+  areKeyChecksRefused: vi.fn().mockResolvedValue(false), areKeyChecksRefusedInRedis: vi.fn().mockResolvedValue(false), refuseKeyChecks: vi.fn().mockResolvedValue(undefined), claimDailyWarning: vi.fn().mockResolvedValue(false), REFUSED_SECONDS: 60,
 }))
 
 vi.mock('@/lib/logger', () => ({

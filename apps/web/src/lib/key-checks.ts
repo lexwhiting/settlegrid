@@ -1,7 +1,7 @@
-import { and, eq, exists, gt, lte, or, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
+import { and, eq, exists, lte, or, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
 import { errorResponse } from './api'
 import { db } from './db'
-import { consumers, invocations, processedWebhookEvents } from './db/schema'
+import { consumers, invocations } from './db/schema'
 
 /**
  * A paid call on the SDK path is charged after the tool has run, and the key is checked before it. So a charge is taken only
@@ -28,8 +28,10 @@ export const isOwn = ({ id, metadata }: Record<'id' | 'metadata', SQLWrapper>) =
 const passedId = (keyId: string) => `key-check:${keyId}`
 const refusedId = (consumerId: string) => `key-checks-refused:${consumerId}`
 const SOURCE = { source: 'settlegrid', eventType: 'sdk.key_check' }
+const at = (id: string) => sql`(SELECT processed_at FROM processed_webhook_events WHERE event_id = ${id})`
 
 type Tx = Pick<typeof db, 'select'>
+type Change = Pick<typeof db, 'execute'>
 export type NotAdmitted = 'KEY_CHECK_REQUIRED' | 'FRAUD_DETECTED'
 
 /** Whether a new paid charge is taken. If so, `notes` are stored with it, and with `checkAgain` the caller is told to check the key
@@ -54,7 +56,6 @@ export async function admitCharge(tx: Tx, consumerId: string, keyId: string, las
  * the call to the refusal. So this is one statement, which sees both as of one moment: two could miss it in both places. */
 async function keyState(tx: Tx, consumerId: string, keyId: string, lastUsedAt: Date | null | undefined, now: number) {
   const { metadata, createdAt } = invocations
-  const at = (id: string) => sql`(SELECT processed_at FROM processed_webhook_events WHERE event_id = ${id})`
   // Without a time of its own, the key has not been used since the release that stores it: then its last use was before that.
   const key = sql`(SELECT coalesce(${at(passedId(keyId))}, ${lastUsedAt?.toISOString() ?? null}::timestamptz, 'epoch') AS checked_at) AS key`
   const minutesBefore = (minutes: number) => sql`${createdAt} >= key.checked_at - ${minutes}::int * interval '1 minute'`
@@ -78,34 +79,65 @@ export const notAdmitted = (code: NotAdmitted) =>
 const LATER_STAYS = sql`(event_id) DO UPDATE SET processed_at = greatest(processed_webhook_events.processed_at, excluded.processed_at)`
 const time = (at: Date) => sql`${at.toISOString()}::timestamptz`
 
-/** Whether the stored refusal of the buyer's key checks lasts until later than now. */
-export const isRefusalStored = async (consumerId: string) => (await db.select({ id: processedWebhookEvents.eventId }).from(processedWebhookEvents)
-  .where(and(eq(processedWebhookEvents.eventId, refusedId(consumerId)), gt(processedWebhookEvents.processedAt, new Date()))).limit(1)).length > 0
+/** Whether the database refuses the buyer's key checks now: by the stored refusal, or by a call, since either may be missing. A call is scored
+ * within the minute that /sdk/meter can run, and the refusal lasts a minute from then: so only calls of the last two minutes matter. */
+export async function isRefused(from: Tx, consumerId: string): Promise<boolean> {
+  const { metadata, createdAt } = invocations
+  const now = Date.now()
+  const refuses = sql`${metadata} #> '{settlegrid,refusedUntil}' > to_jsonb(${now}::bigint) OR (${metadata} #>> '{settlegrid,fraudCheck,until}')::float8 > ${now}::float8`
+  const byCall = exists(from.select({ id: invocations.id }).from(invocations).where(and(eq(invocations.consumerId, consumerId), sql`${createdAt} > now() - interval '2 minutes'`, isOwn(invocations), sql`(${refuses})`)))
+  const [buyer] = await from.select({ isRefused: sql<boolean>`coalesce(${at(refusedId(consumerId))} > ${time(new Date(now))}, false) OR ${byCall}` }).from(consumers).where(eq(consumers.id, consumerId)).limit(1)
+  return buyer?.isRefused === true
+}
 
-/** Stores until when the buyer's key checks are refused: in the transaction that stores the result of the fraud check, or on its own if that fails. */
-export const storeRefusal = (to: Pick<typeof db, 'execute'>, consumerId: string, until: number) =>
-  to.execute(sql`INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at)
-    VALUES (${refusedId(consumerId)}, ${SOURCE.source}, ${SOURCE.eventType}, ${time(new Date(until))}) ON CONFLICT ${LATER_STAYS}`)
+/** Key checks of a buyer and a refusal of them take turns. So a check has either seen the refusal, or is stored before it: then the
+ * refusal comes after it, as `refusalTime` says. Checks don't wait for each other. Held until the transaction ends. */
+const takeTurns = (tx: Change, consumerId: string, kind: 'check' | 'refusal') =>
+  tx.execute(sql`SELECT ${sql.raw(kind === 'check' ? 'pg_advisory_xact_lock_shared' : 'pg_advisory_xact_lock')}(hashtextextended(${`key-checks:${consumerId}`}, 0))`)
+
+/** Until when a refusal lasts that is decided in time. A key of the buyer may have passed a check after that was decided, and before
+ * it is stored. That check didn't see it, so it lasts at least a minute from then. */
+const refusalTime = (consumerId: string, until: number) => sql`greatest(${time(new Date(until))}, (
+  SELECT max(coalesce(e.processed_at, k.last_used_at)) + ${REFUSED_MS}::int * interval '1 millisecond' FROM api_keys k
+  LEFT JOIN processed_webhook_events e ON e.event_id = ${passedId('')} || k.id WHERE k.consumer_id = ${consumerId}))`
+
+/** Stores until when the buyer's key checks are refused: in the transaction that stores the result of the fraud check, or in one of its own if
+ * that fails. With `isLate`, a later job has found it: then it is as of the call, and a check that the key has passed since counts. */
+export async function storeRefusal(tx: Change, consumerId: string, until: number, isLate = false): Promise<void> {
+  await takeTurns(tx, consumerId, 'refusal')
+  await tx.execute(sql`INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at)
+    VALUES (${refusedId(consumerId)}, ${SOURCE.source}, ${SOURCE.eventType}, ${isLate ? time(new Date(until)) : refusalTime(consumerId, until)}) ON CONFLICT ${LATER_STAYS}`)
+}
+
+/** The same time, in milliseconds, for a note with the call. */
+export async function notedRefusal(tx: Change, consumerId: string, until: number): Promise<SQL> {
+  await takeTurns(tx, consumerId, 'refusal')
+  return sql`to_jsonb(ceil(extract(epoch FROM ${refusalTime(consumerId, until)}) * 1000))`
+}
 
 /** Stores when the key was used, and the time of its last check. It is one statement: if one of them can't be stored, neither is.
  * So a new time of use, which counts for a key without a time of its last check, never stands alone. */
-const storeUse = (keyId: string, usedAt: Date, checkedAt: SQL, ifStored: SQL) =>
-  db.execute(sql`
+const storeUse = (to: Change, keyId: string, usedAt: Date, checkedAt: SQL, ifStored: SQL) =>
+  to.execute(sql`
     WITH checked AS (
       INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at)
       SELECT ${passedId(keyId)}, ${SOURCE.source}, ${SOURCE.eventType}, ${checkedAt} FROM api_keys WHERE id = ${keyId} ON CONFLICT ${ifStored})
     UPDATE api_keys SET last_used_at = ${time(usedAt)} WHERE id = ${keyId}`)
 
-/** Stores that the key passed a check, as of when it began: a refusal since then comes after it. */
-export async function storeKeyCheck(keyId: string, began: Date): Promise<void> {
-  await storeUse(keyId, began, time(began), LATER_STAYS)
-}
+/** Stores that the key passed a check, as of when it began, unless the buyer's key checks are refused: then it returns false. */
+export const storeKeyCheck = (consumerId: string, keyId: string, began: Date): Promise<boolean> =>
+  db.transaction(async (tx) => {
+    await takeTurns(tx, consumerId, 'check')
+    if (await isRefused(tx, consumerId)) return false
+    await storeUse(tx, keyId, began, time(began), LATER_STAYS)
+    return true
+  })
 
 /** Stores, after the reply, that the key was used in another way. That is not a check: a key without a time of its last check
  * first gets one, of its last use until now, or of long ago. */
 export async function storeKeyUse(keyId: string): Promise<void> {
   try {
-    await storeUse(keyId, new Date(), sql`coalesce(last_used_at, 'epoch')`, sql`DO NOTHING`)
+    await storeUse(db, keyId, new Date(), sql`coalesce(last_used_at, 'epoch')`, sql`DO NOTHING`)
   } catch {
     // As before: it is only shown, and the next use stores it.
   }

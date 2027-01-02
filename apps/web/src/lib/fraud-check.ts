@@ -5,7 +5,7 @@ import { db } from './db'
 import { apiKeys, consumers, developers, invocations, tools } from './db/schema'
 import { suspiciousActivityEmail } from './email'
 import { claimDailyWarning, detectFraud, planLimit, type FraudResult, type PastUsage, type Plan } from './fraud'
-import { isOwn, ownNotes, refusedUntil, storeRefusal } from './key-checks'
+import { isOwn, notedRefusal, ownNotes, refusedUntil, storeRefusal } from './key-checks'
 import { logger } from './logger'
 import { sendNotificationEmail } from './notifications'
 
@@ -22,7 +22,7 @@ type Call = Record<'id' | 'consumerId' | 'toolId' | 'developerId', string> & { c
  * That is stored in the same transaction. If it can't be, the check stays open, and the refusal and a note of `until` are stored each
  * on its own, if they can be: a later check can score the call lower, since it doesn't know everything that this one does, and
  * charges are limited from now on by either of them (see admitCharge), not only when that check is done. */
-export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, until?: number): Promise<void> {
+export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons }: FraudResult, until?: number, isLate = false): Promise<void> {
   if (riskScore > 80) {
     logger.warn('fraud.flagged', { ...call, riskScore, reasons })
     finishAfterReply('sdk.fraud_warning', warnBuyer(call, riskScore, reasons))
@@ -33,11 +33,14 @@ export async function closeFraudCheck(call: Call, { flagged, riskScore, reasons 
   if (!until) return void (await change(db, result, flagged))
   try {
     await db.transaction(async (tx) => {
+      await storeRefusal(tx, call.consumerId, until, isLate)
       await change(tx, result, true)
-      await storeRefusal(tx, call.consumerId, until)
     })
   } catch (err) {
-    await Promise.allSettled([storeRefusal(db, call.consumerId, until), change(db, sql`jsonb_set(${invocations.metadata}, '{settlegrid,fraudCheck,until}', ${String(until)}::jsonb)`)])
+    await Promise.allSettled([
+      db.transaction((tx) => storeRefusal(tx, call.consumerId, until, isLate)),
+      db.transaction(async (tx) => change(tx, sql`jsonb_set(${invocations.metadata}, '{settlegrid,fraudCheck,until}', ${isLate ? sql`${String(until)}::jsonb` : await notedRefusal(tx, call.consumerId, until)})`)),
+    ])
     throw err
   }
 }
@@ -72,7 +75,7 @@ export async function doOpenFraudChecks(): Promise<number> {
         const check = detectFraud({ ...call, keyCreatedAt, keyLastUsedAt: keyLastUsedAt ? new Date(keyLastUsedAt) : null, plan, past })
         // A refusal that was decided then, or is now, as of the call. It is over, so it only counts for charges with a key that
         // has passed no check since.
-        await inTime(check.then((result) => closeFraudCheck(call, result, until ?? refusedUntil(result.riskScore, createdAt.getTime()))))
+        await inTime(check.then((result) => closeFraudCheck(call, result, until ?? refusedUntil(result.riskScore, createdAt.getTime()), true)))
         done++
       } catch (err) {
         failed.push(call.id)

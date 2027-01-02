@@ -70,11 +70,11 @@ vi.mock('@/lib/rate-limit', () => ({
   checkRateLimit: mockCheckRateLimit,
 }))
 
-vi.mock('drizzle-orm', () => ({
+vi.mock('drizzle-orm', async (original) => ({
+  ...(await original<typeof import('drizzle-orm')>()),
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   inArray: vi.fn().mockImplementation((col: unknown, vals: unknown[]) => ({ inArray: [col, vals] })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
-  ...{ exists: vi.fn(), lte: vi.fn(), or: vi.fn() },
   sql: vi.fn(),
 }))
 

@@ -3,7 +3,7 @@ import { and, eq, sql } from 'drizzle-orm'
 import { db } from './db'
 import { invocations } from './db/schema'
 import { getRedis, tryRedis as tryRedisForLong } from './redis'
-import { isRefusalStored, REFUSED_MS } from './key-checks'
+import { isRefused, REFUSED_MS } from './key-checks'
 import { logger } from './logger'
 import { getTierLimits } from './rate-limit'
 import { accountLockedEmail, sendEmail } from './email'
@@ -346,16 +346,13 @@ export async function refuseKeyChecks(consumerId: string, until: number): Promis
   await getRedis().pipeline().zremrangebyscore(key, 0, Date.now() - REFUSED_SECONDS * 1000).zadd(key, { score: until, member: until }).expire(key, 2 * REFUSED_SECONDS).exec()
 }
 
-/** Whether Redis, a stored call or the stored refusal says so, since each may have missed it. Fails if the last two can't be read. A call is
- * scored within the minute that /sdk/meter can run, and the refusal lasts a minute from then: so only calls of the last two minutes matter. */
+/** Whether Redis says so. It may have missed a refusal, so a check is also refused by what the database has: see `storeKeyCheck`. */
+export const areKeyChecksRefusedInRedis = async (consumerId: string): Promise<boolean> =>
+  ((await tryRedis(() => getRedis().zcount(`fraud:refused:${consumerId}`, `(${Date.now()}`, '+inf'))) ?? 0) > 0
+
+/** Whether either of them says so. Fails if the database can't be read. */
 export async function areKeyChecksRefused(consumerId: string): Promise<boolean> {
-  const refuses = sql`${invocations.createdAt} > now() - interval '2 minutes' AND ${invocations.metadata} #>> '{settlegrid,id}' = ${invocations.id}::text AND (${invocations.metadata} #> '{settlegrid,refusedUntil}' > to_jsonb(${Date.now()}::bigint) OR (${invocations.metadata} #>> '{settlegrid,fraudCheck,until}')::float8 > ${Date.now()}::float8)`
-  const [inRedis, calls, isStored] = await Promise.all([
-    tryRedis(() => getRedis().zcount(`fraud:refused:${consumerId}`, `(${Date.now()}`, '+inf')),
-    db.select({ id: invocations.id }).from(invocations).where(and(eq(invocations.consumerId, consumerId), refuses)).limit(1),
-    isRefusalStored(consumerId),
-  ])
-  return (inRedis ?? 0) > 0 || calls.length > 0 || isStored
+  return (await Promise.all([areKeyChecksRefusedInRedis(consumerId), isRefused(db, consumerId)])).includes(true)
 }
 
 /** True once a day per buyer: whether to send the warning email now. */

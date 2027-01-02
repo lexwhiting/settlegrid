@@ -23,7 +23,7 @@ vi.mock('@/lib/fraud', () => ({
   detectFraud: vi.fn(async () => ({ flagged: false, reasons: [], signals: [], riskScore: 0 })),
   isIpBlocked: vi.fn(async () => false),
   trackFailedAuth: vi.fn(async () => undefined),
-  areKeyChecksRefused: vi.fn(async () => false), refuseKeyChecks: vi.fn(async () => undefined), claimDailyWarning: vi.fn(async () => false), REFUSED_SECONDS: 60,
+  areKeyChecksRefused: vi.fn(async () => false), areKeyChecksRefusedInRedis: vi.fn(async () => false), refuseKeyChecks: vi.fn(async () => undefined), claimDailyWarning: vi.fn(async () => false), REFUSED_SECONDS: 60,
 }))
 vi.mock('@/lib/rate-limit', () => ({
   sdkLimiter: {},
