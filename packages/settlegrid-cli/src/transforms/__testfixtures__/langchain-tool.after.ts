@@ -20,8 +20,8 @@ class SearchTool extends StructuredTool {
     return sg.wrap(async (): Promise<string> => {
       return `result for ${input.query}`
     }, { method: this.name })({}, {
-      // The caller's API key: tool.invoke(input, { configurable: { settlegridKey } })
-      headers: { 'x-api-key': arguments[2]?.configurable?.settlegridKey },
+      // The caller's API key: tool.invoke(input, { configurable: { settlegridKey: () => key } }). A function, so that no trace has it.
+      headers: { 'x-api-key': arguments[2]?.configurable?.settlegridKey?.() },
     });
   }
 }

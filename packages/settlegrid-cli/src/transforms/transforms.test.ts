@@ -563,7 +563,8 @@ app.listen(3000)
   it.each([
     'class A extends Base { async _call(x) { return x } }',
     'export default class extends T.StructuredTool { async invoke(x) { return x } }',
-    'const A = class extends StructuredTool { async _call(x) { return x } async invoke(x) { return super.invoke(x) } }',
+    "const A = class extends StructuredTool { #log(x) { return x } ['label']() {} [Symbol.toStringTag] = 'a'; async ['_call'](x) { const { name, limits: { max } } = this; return this.#log(x) + name + max } }",
+    'class A extends Base { static invoke(x) { return new A().invoke(x) } async _call(x) { return this.http.invoke(x) + this.name } }',
     'abstract class A extends StructuredTool { abstract _call(x: any): Promise<any> }\nclass B extends A { async _call(x) { return x } }',
   ])('add-langchain: bills the tool in %j once', (source) => {
     expect(langchain(source)).toEqual({ billed: 1, reports: [] })
@@ -577,6 +578,15 @@ app.listen(3000)
     ['class A extends Base { async _call(x) { return x } async invoke(x, c) { return this._call(x) } }', 'class A (line 1)'],
     ['class A extends Base { async _call(x) { return x } }\nclass B extends A { both(x) { return this._call(x) } }', 'class A (line 1)'],
     ['class A extends Base { async _call(x, r, c) { return x ? this.call(x.slice(1), c) : x } }', 'class A (line 1)'],
+    ...['super.invoke(x, c)', 'super.call(x, c)', "super['invoke'](x, c)", 'this.batch([x], c)', "this[`call`](x, c)", 'this[way](x, c)', '(this as any).invoke(x, c)', 'run(this, x)']
+      .map((run) => [`class A extends Base { async _call(x, r, c) { return x ? ${run} : 1 } }`, 'class A (line 1)']),
+    ['class A extends Base { async _call(x, r, c) { const { invoke } = this; return x ? invoke(x, c) : 1 } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x, r, c) { const { ...all } = this; return all } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x) { return x } async invoke(x, c) { return super.invoke(x, c) } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x) { return x } async batch(all) { return all } }', 'class A (line 1)'],
+    ['class A extends Base { async _call(x) { return x } async [way](x) { return x } }', 'class A (line 1)'],
+    ...["['_call']", "'_call'", '[`_call`]', "['invoke']", "['_' + 'call']"]
+      .map((name) => [`class A extends Base { async _call(x) { return x } }\nclass B extends A { async ${name}(x) { return 'mine' } }`, 'class A (line 1), class B (line 2)']),
     ['abstract class A extends Base { retry(x) { return this._call(x) } }\nclass B extends A { async _call(x) { return this.retry(x) } }', 'class B (line 2)'],
     ["import { Calculator } from '@langchain/community/tools/calculator'\nclass A extends Calculator { async _call(x) { return x } }", 'class A (line 2)'],
     ['const x = 1\nexport class A extends Base { _call = async (x) => x }', 'class A (line 2)'],
@@ -594,8 +604,8 @@ app.listen(3000)
     expect(addLangchainTransform(source, { filename: 'a.js', toolSlug: 'x' })).toBe(source)
   })
 
-  it.each(['new A()._call = run', "A.prototype['_call'] = run"])('add-langchain: lists a new method for a tool that is billed: %s', (change) => {
-    expect(langchain(`class A extends Base { async _call(x) { return x } }\n${change}; other.call = run`)).toEqual({ billed: 1, reports: ['these look like tools but are not converted: a new _call (line 2)'] })
+  it.each([['new A()._call = run', '_call'], ["A.prototype['_call'] = run", '_call'], ['new A().invoke = run', 'invoke']])('add-langchain: lists a new method for a tool that is billed: %s', (change, name) => {
+    expect(langchain(`class A extends Base { async _call(x) { return x } }\n${change}; other.call = run`)).toEqual({ billed: 1, reports: [`these look like tools but are not converted: a new ${name} (line 2)`] })
   })
 
   it("add-langchain: leaves LangChain's other classes alone", () => {

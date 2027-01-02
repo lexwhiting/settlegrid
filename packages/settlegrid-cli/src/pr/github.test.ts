@@ -626,8 +626,8 @@ describe('renderPrBody — deterministic snapshot', () => {
         [pricing docs](https://settlegrid.ai/docs/pricing)).
       - Callers send their SettleGrid API key in the \`x-api-key\` header (REST),
         as \`settlegrid-api-key\` in \`_meta\` (MCP; over HTTP also \`x-api-key\`), or as
-        \`configurable.settlegridKey\` (LangChain). A call without a valid key is
-        refused before your handler runs; over REST it gets a 401.
+        \`configurable: { settlegridKey: () => key }\` (LangChain). A call without a
+        valid key is refused before your handler runs; over REST it gets a 401.
 
       ### How to remove SettleGrid
 
