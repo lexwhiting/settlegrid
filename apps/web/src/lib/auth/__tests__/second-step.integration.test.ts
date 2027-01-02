@@ -2,7 +2,7 @@
  * The second sign-in step, run through the real @supabase/ssr client, the real
  * auth helpers, middleware and route handlers, with PGlite as the database. Only
  * the HTTP layer is replaced: `fetch` answers as Supabase Auth would. Tokens are
- * unsigned, so what Supabase itself accepts is not proven here.
+ * unsigned. What Supabase itself accepts is shown in second-step.real-auth.ts.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
@@ -103,6 +103,7 @@ let pg: PGlite
 beforeAll(async () => {
   vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', SUPABASE)
   vi.stubEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY', 'anon')
+  vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service')
   pg = new PGlite()
   // Test-only tables with the columns these handlers read or write.
   await pg.exec(`
@@ -250,20 +251,20 @@ describe('/api/auth/mfa set-up', () => {
     expect(new Set(calls)).toEqual(new Set(['GET /user']))
   })
   describe('removing one of two set-ups', () => {
-    const SECOND = { ...VERIFIED, id: 'factor-9', created_at: '2026-03-01T00:00:00Z' }
-    /** An account with two set-ups and two sessions that gave a code. What Supabase does to them is as in its source. */
+    const SECOND = { ...VERIFIED, id: '99999999-9999-4999-8999-999999999999', created_at: '2026-03-01T00:00:00Z' }
+    const REMOVAL = `DELETE /admin/users/${USER_ID}/factors/${SECOND.id}`
+    /** An account with two set-ups and two sessions that gave a code. What Supabase does to them is as second-step.real-auth.ts shows. */
     const account = () => {
       const [here, there] = ['here', 'there'].map((name) => `${token('aal2')}${name}`)
       const [alive, factors] = [new Set([here, there]), [VERIFIED, SECOND]]
       const failing = new Set<string>()
       const answer = (key: string, run: () => { status?: number; body: unknown }) => {
-        auth[key] = () => (failing.has(key) ? { status: 500, body: { error_code: 'unexpected_failure', msg: 'down' } } : alive.has(bearer ?? '') ? run() : { status: 403, body: { error_code: 'session_not_found', msg: 'gone' } })
+        auth[key] = () => (failing.has(key) ? { status: 500, body: { error_code: 'unexpected_failure', msg: 'down' } } : alive.has(bearer ?? '') || key === REMOVAL ? run() : { status: 403, body: { error_code: 'session_not_found', msg: 'gone' } })
       }
       answer('GET /user', () => ({ body: userWith([...factors]) }))
-      answer('POST /logout?scope=others', () => { alive.forEach((t) => t !== bearer && alive.delete(t)); return { body: {} } })
-      answer('POST /logout?scope=global', () => { alive.clear(); return { body: {} } })
-      answer(`DELETE /factors/${SECOND.id}`, () => {
-        if (!factors.includes(SECOND)) return { status: 404, body: { error_code: 'mfa_factor_not_found', msg: 'Factor not found' } }
+      for (const scope of ['global', 'local']) answer(`POST /logout?scope=${scope}`, () => { alive.clear(); return { body: {} } })
+      answer(REMOVAL, () => {
+        expect(bearer).toBe('service')
         factors.pop()
         return { body: { id: SECOND.id } }
       })
@@ -289,23 +290,31 @@ describe('/api/auth/mfa set-up', () => {
       alive.add(renewed)
       expect(await isSignedIn(renewed)).toBe(false)
     })
-    it('removes nothing if the other sessions cannot be ended', async () => {
-      const { here, factors, failing, isSignedIn, remove } = account()
-      failing.add('POST /logout?scope=others')
-      expect([(await remove()).status, factors.length, calls.some((c) => c.startsWith('DELETE')), await isSignedIn(here)]).toEqual([502, 2, false, true])
-    })
-    it('can be tried again if only this session could not be ended', async () => {
+    it('removes nothing if the sessions cannot be ended', async () => {
       const { here, there, factors, failing, isSignedIn, remove } = account()
       failing.add('POST /logout?scope=global')
       const res = await remove()
-      expect([res.status, res.cookies.getAll(), factors, await isSignedIn(there)]).toEqual([502, [], [VERIFIED], false])
-      failing.clear()
-      expect([(await remove()).status, await isSignedIn(here)]).toEqual([200, false])
+      expect([res.status, res.cookies.getAll(), factors.length, calls.includes(REMOVAL), await isSignedIn(here), await isSignedIn(there)]).toEqual([502, [], 2, false, true, true])
     })
-    it('ends the other sessions and keeps this one if Supabase refuses to remove it', async () => {
+    it('also if Supabase refuses to end them', async () => {
+      const { factors, remove } = account()
+      auth['POST /logout?scope=global'] = { status: 403, body: { error_code: 'session_not_found', msg: 'gone' } }
+      expect([(await remove()).status, factors.length, calls.includes(REMOVAL)]).toEqual([502, 2, false])
+    })
+    it('leaves no session if it cannot be removed, and says that it is still on', async () => {
       const { here, there, factors, failing, isSignedIn, remove } = account()
-      failing.add(`DELETE /factors/${SECOND.id}`)
-      expect([(await remove()).status, factors.length, await isSignedIn(here), await isSignedIn(there)]).toEqual([400, 2, true, false])
+      failing.add(REMOVAL)
+      const res = await remove()
+      expect([res.status, (await res.json()).error, factors.length, await isSignedIn(here), await isSignedIn(there)]).toEqual([502, expect.stringContaining('two-factor is still on'), 2, false, false])
+      expect(res.cookies.getAll().map((c) => c.value).join('')).toBe('')
+    })
+    it('changes nothing without the service key, or if the set-up is not one of this account', async () => {
+      const { here, factors, isSignedIn, remove } = account()
+      vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', '')
+      expect((await remove()).status).toBe(500)
+      vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service')
+      factors.pop()
+      expect([(await remove()).status, await isSignedIn(here), new Set(calls)]).toEqual([404, true, new Set(['GET /user'])])
     })
   })
   it('does not switch on a set-up that the earlier page began', async () => {

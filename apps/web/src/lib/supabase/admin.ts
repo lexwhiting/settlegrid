@@ -11,7 +11,8 @@
 //      reachable on every call (FAIL-CLOSED, never a silent no-op);
 //   2. the admin client constructor (`getAdminClient`) is module-private — it is
 //      NOT exported, so no caller can obtain a general god-mode client. The ONLY
-//      exported surface is `deleteSupabaseAuthUser`, narrowly scoped to one verb.
+//      exported surface is `deleteSupabaseAuthUser` and `factorRemover`, each
+//      narrowly scoped to one verb.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
@@ -71,5 +72,17 @@ export async function deleteSupabaseAuthUser(userId: string): Promise<void> {
       return
     }
     throw error
+  }
+}
+
+/**
+ * Removes one two-factor set-up of this user, without a session of theirs. Gives the function that does it, so that a missing
+ * service-role key throws here, before the caller has ended any session. False: it couldn't be removed.
+ */
+export function factorRemover(userId: string): (factorId: string) => Promise<boolean> {
+  const admin = getAdminClient()
+  return async (id) => {
+    const { error } = await admin.auth.admin.mfa.deleteFactor({ id, userId })
+    return !error || error.status === 404
   }
 }
