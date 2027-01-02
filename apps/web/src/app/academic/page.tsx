@@ -3,8 +3,8 @@ import Link from 'next/link'
 import { Navbar } from '@/components/marketing/navbar'
 import { Footer } from '@/components/marketing/footer'
 import { createServerSupabaseClient } from '@/lib/supabase/server'
-import { needsSecondStep } from '@/lib/auth/second-step'
 import { AcademicSignupForm } from './academic-signup-form'
+import { needsSecondStep } from '@/lib/auth/second-step'
 
 // Reads the session (cookies) to gate the claim form → dynamic render.
 export const dynamic = 'force-dynamic'

@@ -15,6 +15,7 @@ const { mockDb, mockCheckRateLimit, mockCheckTieredRateLimit, mockDetectFraud } 
     innerJoin: vi.fn(),
     transaction: vi.fn(),
     onConflictDoNothing: vi.fn(),
+    execute: vi.fn(),
     for: vi.fn(),
     then: vi.fn(),
     catch: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock('@/lib/db', () => ({
 }))
 
 vi.mock('@/lib/db/schema', () => ({
+  processedWebhookEvents: { eventId: 'event_id', processedAt: 'processed_at' },
   consumers: { id: 'id', globalBalanceCents: 'global_balance_cents' },
   apiKeys: {
     id: 'id',
@@ -103,7 +105,10 @@ vi.mock('@/lib/rate-limit', () => ({
   checkTieredRateLimit: mockCheckTieredRateLimit,
 }))
 
-vi.mock('drizzle-orm', () => ({
+// The rows here are made up. That a check is stored, or refused, is tested on a database in sdk-fraud.integration.test.ts.
+vi.mock('@/lib/key-checks', async (original) => ({ ...(await original<typeof import('@/lib/key-checks')>()), storeKeyCheck: vi.fn(async () => true) }))
+vi.mock('drizzle-orm', async (original) => ({
+  ...(await original<typeof import('drizzle-orm')>()),
   eq: vi.fn().mockImplementation((a: unknown, b: unknown) => ({ field: a, value: b })),
   inArray: vi.fn().mockImplementation((col: unknown, vals: unknown[]) => ({ inArray: [col, vals] })),
   and: vi.fn().mockImplementation((...args: unknown[]) => ({ and: args })),
@@ -133,7 +138,7 @@ vi.mock('@/lib/fraud', () => ({
   detectFraud: mockDetectFraud,
   isIpBlocked: vi.fn().mockResolvedValue(false),
   trackFailedAuth: vi.fn().mockResolvedValue(undefined),
-  areKeyChecksRefused: vi.fn().mockResolvedValue(false), refuseKeyChecks: vi.fn().mockResolvedValue(undefined), claimDailyWarning: vi.fn().mockResolvedValue(false), REFUSED_SECONDS: 60,
+  areKeyChecksRefused: vi.fn().mockResolvedValue(false), areKeyChecksRefusedInRedis: vi.fn().mockResolvedValue(false), refuseKeyChecks: vi.fn().mockResolvedValue(undefined), claimDailyWarning: vi.fn().mockResolvedValue(false), REFUSED_SECONDS: 60,
 }))
 
 vi.mock('@/lib/logger', () => ({
@@ -380,7 +385,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
-      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }]) // key createdAt
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }]) // key, and its state: checked just now, no refusal since
 
     mockDb.for.mockResolvedValueOnce([{ balanceCents: 5000, limitCents: null, spentCents: 0, resetAt: null }])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }]) // invocation insert
@@ -406,7 +411,8 @@ describe('Meter (POST /api/sdk/meter)', () => {
   it('closes the check of a call with a high score without an error', async () => {
     const [consumerId, toolId, keyId] = [0, 1, 2].map((n) => `550e8400-e29b-41d4-a716-44665544000${n}`)
     mockDetectFraud.mockResolvedValue({ flagged: true, reasons: ['r'], signals: [], riskScore: 96 })
-    for (const row of [{ id: keyId, consumerId, toolId, status: 'active' }, { developerId: 'dev-1' }, { createdAt: new Date() }]) mockDb.limit.mockResolvedValueOnce([row])
+    for (const row of [{ id: keyId, consumerId, toolId, status: 'active' }, { developerId: 'dev-1' }, { lastUsedAt: new Date() }]) mockDb.limit.mockResolvedValueOnce([row])
+    mockDb.limit.mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }])
     mockDb.for.mockResolvedValueOnce([{ balanceCents: 5000, limitCents: null, spentCents: 0, resetAt: null }])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
     const reply = await meter(makeRequest('/api/sdk/meter', { toolSlug: 'my-tool', consumerId, toolId, keyId, method: 'm', costCents: 5 }, { 'x-api-key': 'sg_live_meter_test_key_000000000' }))
@@ -420,7 +426,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'standard', developerIsFoundingMember: true }])
-      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }]) // key createdAt
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }]) // key, and its state: checked just now, no refusal since
     mockDb.for.mockResolvedValueOnce([{ balanceCents: 5000, limitCents: null, spentCents: 0, resetAt: null }])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }]) // invocation insert
 
@@ -445,7 +451,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
-      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }])
     mockDb.for.mockResolvedValueOnce([{ balanceCents: 4, limitCents: null, spentCents: 0, resetAt: null }]).mockResolvedValueOnce([])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 
@@ -469,7 +475,7 @@ describe('Meter (POST /api/sdk/meter)', () => {
     mockDb.limit
       .mockResolvedValueOnce([{ id: '550e8400-e29b-41d4-a716-446655440002', consumerId: '550e8400-e29b-41d4-a716-446655440000', toolId: '550e8400-e29b-41d4-a716-446655440001', status: 'active' }]) // F2 auth row
       .mockResolvedValueOnce([{ developerId: 'dev-1', revenueSharePct: 95, developerTier: 'starter' }])
-      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000) }])
+      .mockResolvedValueOnce([{ createdAt: new Date(Date.now() - 48 * 60 * 60 * 1000), lastUsedAt: new Date() }]).mockResolvedValueOnce([{ checkedAt: Date.now(), isRefused: false }])
     mockDb.for.mockResolvedValueOnce([]).mockResolvedValueOnce([])
     mockDb.returning.mockResolvedValueOnce([{ id: 'inv-1' }])
 

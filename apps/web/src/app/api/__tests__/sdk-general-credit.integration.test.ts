@@ -83,7 +83,7 @@ vi.mock('@/lib/fraud', () => ({
   detectFraud: vi.fn(async () => ({ flagged: false, reasons: [], signals: [], riskScore: 0 })),
   isIpBlocked: vi.fn(async () => false),
   trackFailedAuth: vi.fn(async () => undefined),
-  areKeyChecksRefused: vi.fn(async () => false), refuseKeyChecks: vi.fn(async () => undefined), claimDailyWarning: vi.fn(async () => false), REFUSED_SECONDS: 60,
+  areKeyChecksRefused: vi.fn(async () => false), areKeyChecksRefusedInRedis: vi.fn(async () => false), refuseKeyChecks: vi.fn(async () => undefined), claimDailyWarning: vi.fn(async () => false), REFUSED_SECONDS: 60,
 }))
 vi.mock('@/lib/rate-limit', () => ({
   sdkLimiter: {},
@@ -164,6 +164,7 @@ beforeAll(async () => {
       current_period_spend_cents integer NOT NULL DEFAULT 0, period_reset_at timestamptz,
       UNIQUE (consumer_id, tool_id)
     );
+    CREATE TABLE processed_webhook_events (event_id text PRIMARY KEY, source text NOT NULL, event_type text NOT NULL, processed_at timestamptz NOT NULL DEFAULT now());
     CREATE TABLE api_keys (
       id uuid PRIMARY KEY, consumer_id uuid NOT NULL, tool_id uuid NOT NULL, key_hash text NOT NULL,
       status text NOT NULL DEFAULT 'active', is_test_key boolean NOT NULL DEFAULT false,
@@ -192,12 +193,12 @@ async function setup(opts: { tool?: number | null; general?: number; pricing?: u
   redis.store.clear()
   redis.afterCommand = undefined
   redis.sendsTwice = false
-  await pg.exec('TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, invocations, referrals')
+  await pg.exec('TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, processed_webhook_events, invocations, referrals')
   await pg.exec(`
     INSERT INTO developers (id) VALUES ('${DEV}');
     INSERT INTO tools (id, developer_id, slug) VALUES ('${TOOL}', '${DEV}', 'my-tool');
     INSERT INTO consumers VALUES ('${BUYER}', ${general}), ('${OTHER_BUYER}', 700);
-    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}');
+    INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES ('${KEY_ID}', '${BUYER}', '${TOOL}', '${KEY}', now());
     INSERT INTO consumer_tool_balances (consumer_id, tool_id, balance_cents, spending_limit_cents)
       SELECT '${BUYER}', '${TOOL}', ${tool}, ${limit} WHERE ${tool !== null};
     INSERT INTO referrals (referral_code, commission_pct, status) VALUES ('REF1', 20, 'active'), ('OLD', 20, 'revoked');
@@ -812,7 +813,7 @@ describe('SDK charges above a rate limit', () => {
     vi.mocked(checkRateLimit).mockResolvedValue(ALLOWED)
     expect((await checkKey()).status).toBe(200)
     for (const { buyer, apiKey } of others) {
-      await pg.exec(`INSERT INTO api_keys (id, consumer_id, tool_id, key_hash) VALUES (gen_random_uuid(), '${buyer}', '${TOOL}', '${apiKey}')`)
+      await pg.exec(`INSERT INTO api_keys (id, consumer_id, tool_id, key_hash, last_used_at) VALUES (gen_random_uuid(), '${buyer}', '${TOOL}', '${apiKey}', now())`)
       expect((await validateKey(request('/api/sdk/validate-key', { apiKey, toolSlug: 'my-tool' }))).status).toBe(200)
     }
     vi.mocked(checkRateLimit).mockResolvedValue(REFUSED)
