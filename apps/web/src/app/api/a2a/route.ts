@@ -7,16 +7,16 @@ export const maxDuration = 5
 const AGENT_CARD: AP2AgentCard = {
   name: 'SettleGrid Settlement',
   description:
-    'AI payment-method and credential-issuance layer for autonomous agent commerce.',
+    'AI payment-method and mandate-check layer for autonomous agent commerce.',
   url: 'https://api.settlegrid.ai/a2a',
   skills: [
     'get_eligible_payment_methods',
-    'provision_credentials',
     'verify_intent_mandate',
     'verify_cart_mandate',
   ],
   extensions: ['https://github.com/google-agentic-commerce/ap2/tree/v0.1'],
-  ap2_roles: ['credentials-provider'],
+  // No role while AP2 credentials are off.
+  ap2_roles: [],
 }
 
 export async function GET(req: NextRequest) {
