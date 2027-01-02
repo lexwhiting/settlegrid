@@ -1,4 +1,4 @@
-import { and, eq, gt, gte, inArray, lte, or, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
+import { and, eq, exists, gt, lte, or, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
 import { errorResponse } from './api'
 import { db } from './db'
 import { consumers, invocations, processedWebhookEvents } from './db/schema'
@@ -36,14 +36,9 @@ export type NotAdmitted = 'KEY_CHECK_REQUIRED' | 'FRAUD_DETECTED'
  * before its next call. Runs in the transaction of the charge, after the buyer's balance for the tool is locked. */
 export async function admitCharge(tx: Tx, consumerId: string, keyId: string, lastUsedAt?: Date | null): Promise<{ refused?: NotAdmitted; notes?: object; checkAgain?: boolean }> {
   const now = Date.now()
-  const stored = await tx.select({ id: processedWebhookEvents.eventId, at: processedWebhookEvents.processedAt }).from(processedWebhookEvents)
-    .where(inArray(processedWebhookEvents.eventId, [passedId(keyId), refusedId(consumerId)])).limit(2)
-  const timeOf = (id: string) => stored.find((row) => row.id === id)?.at.getTime()
-  // Without a time of its own, the key has not been used since the release that stores it: then its last use was before that.
-  const checkedAt = timeOf(passedId(keyId)) ?? lastUsedAt?.getTime() ?? 0
+  const { checkedAt, isRefused } = await keyState(tx, consumerId, keyId, lastUsedAt, now)
   if (now - checkedAt > HOUR) return { refused: 'KEY_CHECK_REQUIRED' }
-  const isRefusedSince = (timeOf(refusedId(consumerId)) ?? 0) >= checkedAt + REFUSED_MS
-  if (!isRefusedSince && !(await hasUnsettledCheck(tx, consumerId, checkedAt, now))) return { checkAgain: now - checkedAt > HOUR / 2 }
+  if (!isRefused) return { checkAgain: now - checkedAt > HOUR / 2 }
   // Locked until the charge is stored, so that charges at several tools are counted one after another.
   await tx.select({ id: consumers.id }).from(consumers).where(eq(consumers.id, consumerId)).for('no key update')
   const isCounted = and(eq(invocations.consumerId, consumerId), sql`${invocations.createdAt} > now() - interval '62 minutes'`, isOwn(invocations),
@@ -53,17 +48,25 @@ export async function admitCharge(tx: Tx, consumerId: string, keyId: string, las
   return { notes: { afterRefusal: now }, checkAgain: true }
 }
 
-/** Whether the refusal may be missing: a call of the buyer since the key's check has a note that it was refused, which closeFraudCheck
- * leaves if it can't store the refusal, or its fraud check should have had a result by now. Nobody knows that one, so it counts as a refusal. */
-async function hasUnsettledCheck(tx: Tx, consumerId: string, checkedAt: number, now: number): Promise<boolean> {
+/** When the key last passed a check, and whether the buyer may have been refused since. That is so if the refusal is stored, or may be
+ * missing: a call of the buyer has a note that it was refused, which closeFraudCheck leaves if it can't store the refusal, or its fraud
+ * check should have had a result by now. Nobody knows that one, so it counts as a refusal. Closing a fraud check moves the evidence from
+ * the call to the refusal. So this is one statement, which sees both as of one moment: two could miss it in both places. */
+async function keyState(tx: Tx, consumerId: string, keyId: string, lastUsedAt: Date | null | undefined, now: number) {
   const { metadata, createdAt } = invocations
-  const isOverdue = and(gte(createdAt, new Date(checkedAt)), lte(createdAt, new Date(now - RESULT_MS)))
-  const isRefused = sql`(${metadata} #>> '{settlegrid,fraudCheck,until}')::float8 >= ${checkedAt + REFUSED_MS}::float8`
-  const found = await tx.select({ id: invocations.id }).from(invocations)
-    // The request of a call that was refused since the key's check may have begun a little before it.
-    .where(and(eq(invocations.consumerId, consumerId), gte(createdAt, new Date(checkedAt - 2 * MINUTE)), isOwn(invocations),
-      sql`${metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`, or(isRefused, isOverdue))).limit(1)
-  return found.length > 0
+  const at = (id: string) => sql`(SELECT processed_at FROM processed_webhook_events WHERE event_id = ${id})`
+  // Without a time of its own, the key has not been used since the release that stores it: then its last use was before that.
+  const key = sql`(SELECT coalesce(${at(passedId(keyId))}, ${lastUsedAt?.toISOString() ?? null}::timestamptz, 'epoch') AS checked_at) AS key`
+  const minutesBefore = (minutes: number) => sql`${createdAt} >= key.checked_at - ${sql.raw(`interval '${minutes} minutes'`)}`
+  const checkedMs = sql<number>`round(extract(epoch FROM key.checked_at) * 1000)::float8`
+  const isNoted = sql`(${metadata} #>> '{settlegrid,fraudCheck,until}')::float8 >= ${checkedMs} + ${REFUSED_MS}::float8`
+  // The check of a call from up to a minute before can still have been at work when the key passed: a request runs for a minute at most.
+  const isOverdue = and(minutesBefore(1), lte(createdAt, new Date(now - RESULT_MS)))
+  const isUnsettled = exists(tx.select({ id: invocations.id }).from(invocations)
+    .where(and(eq(invocations.consumerId, consumerId), minutesBefore(2), isOwn(invocations), sql`${metadata} #> '{settlegrid,fraudCheck}' IS NOT NULL`, or(isNoted, isOverdue))))
+  const isStored = sql`coalesce(${at(refusedId(consumerId))} >= key.checked_at + ${sql.raw(`interval '${REFUSED_MS} milliseconds'`)}, false)`
+  const [state] = await tx.select({ checkedAt: checkedMs, isRefused: sql<boolean>`${isStored} OR ${isUnsettled}` }).from(key)
+  return state
 }
 
 /** What the caller is told if a charge is not taken. The SDK doesn't send the charge again for either. */

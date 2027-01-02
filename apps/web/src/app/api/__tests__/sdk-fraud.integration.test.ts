@@ -8,7 +8,7 @@ import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { NextRequest } from 'next/server'
 
-const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, stuckResults: 0, sendsTwice: false, late: null as (() => void)[] | null, entries: new Map<string, { value: unknown; until: number }>() }))
+const holder = vi.hoisted(() => ({ db: null as unknown, isStoreDown: false, isStoreSilent: false, stuckResults: 0, sendsTwice: false, late: null as (() => void)[] | null, hold: null as Promise<void> | null, entries: new Map<string, { value: unknown; until: number }>() }))
 
 vi.mock('@/lib/db', () => ({
   get db() {
@@ -82,6 +82,10 @@ vi.mock('@/lib/redis', () => {
   }
   return { getRedis: () => client, tryRedis: (run: () => Promise<unknown>) => run().catch(() => null) }
 })
+vi.mock('@/lib/fraud', async (original) => {
+  const real = await original<typeof import('@/lib/fraud')>()
+  return { ...real, detectFraud: async (call: Parameters<typeof real.detectFraud>[0]) => real.detectFraud(call).then(async (result) => { await holder.hold; return result }) }
+})
 vi.mock('@/lib/crypto', () => ({ apiKeyHashCandidates: (key: string) => [key] }))
 const allow = vi.hoisted(() => async () => ({ success: true }))
 vi.mock('@/lib/rate-limit', async (original) => ({ getTierLimits: (await original<typeof import('@/lib/rate-limit')>()).getTierLimits, sdkLimiter: {}, apiLimiter: {}, checkRateLimit: allow, checkTieredRateLimit: allow, getClientIp: () => '203.0.113.9' }))
@@ -134,7 +138,7 @@ beforeEach(async () => {
   start += 7 * 24 * 3600_000 // later than what the server remembers of the last test
   vi.useFakeTimers({ toFake: ['Date'], now: start })
   holder.entries.clear()
-  Object.assign(holder, { isStoreDown: false, isStoreSilent: false, sendsTwice: false, late: null, stuckResults: 0 })
+  Object.assign(holder, { isStoreDown: false, isStoreSilent: false, sendsTwice: false, late: null, hold: null, stuckResults: 0 })
   vi.mocked(sendNotificationEmail).mockClear()
   await pg.exec(`
     TRUNCATE developers, tools, consumers, consumer_tool_balances, api_keys, processed_webhook_events, invocations;
@@ -654,8 +658,35 @@ describe('a paid charge needs a key that passed a check', () => {
     pass(1)
     for (let i = 0; i < 50; i++) expect(await send(path)).toEqual([200, true])
     expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
-    await checkKey()
+    await expectKeyChecks([54, 200]) // a minute after the call: until then, its check could still be at work
+    expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
+    await expectKeyChecks([2, 200])
     expect(await send(path)).toEqual([200, false])
+  })
+
+  eachRoute('/sdk/%s takes no more than the 50 if the fraud check is closed while it looks', async (path) => {
+    await checkKey()
+    pass(1)
+    await pg.exec(`INSERT INTO invocations (tool_id, consumer_id, api_key_id, method, cost_cents) VALUES ('${TOOL}', '${BUYER}', '${KEY_ID}', 'search', 1100);
+      UPDATE invocations SET metadata = jsonb_build_object('settlegrid', jsonb_build_object('id', id, 'fraudCheck', '{}'::jsonb))`)
+    pass(5)
+    for (let i = 0; i < 50; i++) expect(await send(path)).toEqual([200, true])
+    // What closeFraudCheck stores, committed between two statements of the charge: each statement sees what is committed before it.
+    const until = Date.now() + 60_000
+    const close = vi.fn((tx: Pick<PGlite, 'exec'>) => tx.exec(`UPDATE invocations SET is_flagged = true, metadata = jsonb_build_object('settlegrid', jsonb_build_object('id', id, 'refusedUntil', ${until})) WHERE cost_cents = 1100;
+      INSERT INTO processed_webhook_events (event_id, source, event_type, processed_at) VALUES ('key-checks-refused:${BUYER}', 'settlegrid', 'sdk.key_check', to_timestamp(${until / 1000}))`))
+    const begin = pg.transaction.bind(pg)
+    vi.spyOn(pg, 'transaction').mockImplementationOnce((work) => begin((tx) => {
+      const query: typeof tx.query = async (text, ...rest) => {
+        const answer = await tx.query(text, ...rest)
+        if (/^select.*processed_webhook_events/i.test(text) && close.mock.calls.length === 0) await close(tx)
+        return answer as never
+      }
+      return work(new Proxy(tx, { get: (_tx, name) => (name === 'query' ? query : Reflect.get(tx, name, tx)) }))
+    }))
+    expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
+    expect([close.mock.calls.length, await send(path)]).toEqual([1, [429, 'FRAUD_DETECTED']])
+    expect(await books()).toMatchObject({ buyer: 10000 - 50 * 5, developer: 50 * 5, calls: 1 + 50 })
   })
 
   it('a check that the scheduled job does later flags the call, and refuses nothing', async () => {
@@ -721,6 +752,25 @@ describe('a paid charge needs a key that passed a check', () => {
       await limited() // no key check has been passed since the call
       await expectKeyChecks([61, 200])
       expect(await send('meter')).toEqual([200, false])
+    })
+
+    it('any record of a refusal, for a call that was being checked while the key passed a check: 50 charges are taken', async () => {
+      await checkKey()
+      await wholeMinute(1100)
+      for (const [table, which] of [REFUSAL, RESULT, NOTE]) await refuse(table, which)
+      let release = () => {}
+      holder.hold = new Promise((done) => { release = done })
+      expect(await send('meter', { costCents: 1100 })).toEqual([200, true])
+      pass(1)
+      expect([(await checkKey()).status, await lastCheck()]).toEqual([200, Date.now()])
+      vi.mocked(logger.error).mockClear()
+      release()
+      await vi.waitFor(() => expect(vi.mocked(logger.error).mock.calls.some(([, what]) => (what as { what?: string })?.what === 'sdk.close_fraud_check')).toBe(true))
+      expect(await records()).toEqual([1, 0, 0])
+      pass(5)
+      for (let i = 0; i < 25; i++) for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([200, true])
+      for (const path of ['meter', 'meter-with-metadata'] as const) expect(await send(path)).toEqual([429, 'FRAUD_DETECTED'])
+      expect(await books()).toMatchObject({ buyer: 10000 - 1100 - 50 * 5, developer: 1100 + 50 * 5 })
     })
 
     it.each([
